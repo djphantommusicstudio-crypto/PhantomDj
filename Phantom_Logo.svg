@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="1200" viewBox="0 0 1200 1200" role="img" aria-label="Phantom DJ logo">
+  <rect width="1200" height="1200" rx="0" fill="#090B13"/>
+  <defs>
+    <g id="mark">
+      <path d="M-173 77 A190 190 0 0 1 -72 -176" fill="none" stroke="#9B6DFF" stroke-width="16" stroke-linecap="square"/>
+      <path d="M72 176 A190 190 0 0 0 173 -77" fill="none" stroke="#9B6DFF" stroke-width="16" stroke-linecap="square"/>
+      <path fill="#F1F3F7" fill-rule="evenodd" d="M-115 137 L-115 -119 L43 -119 L119 -43 L119 24 L53 90 L-35 90 L-35 57 L-73 95 L-73 179 Z M-35 -50 L-35 22 L26 22 L53 -5 L53 -23 L26 -50 Z"/>
+      <path fill="#9B6DFF" d="M-115 137 L-73 95 L-73 179 L-115 221 Z"/>
+    </g>
+  </defs>
+  <use xlink:href="#mark" x="600" y="475"/>
+  <!-- Bespoke geometric line lettering, no fonts required. -->
+  <g fill="none" stroke="#F1F3F7" stroke-width="13.5" stroke-linecap="square" stroke-linejoin="bevel" transform="translate(176 771)">
+    <path d="M0 78V0H65L83 18V34L65 52H0"/>
+    <path transform="translate(126 0)" d="M0 0V78 M83 0V78 M0 39H83"/>
+    <path transform="translate(252 0)" d="M0 78L41.5 0L83 78 M19 48H64"/>
+    <path transform="translate(378 0)" d="M0 78V0L83 78V0"/>
+    <path transform="translate(504 0)" d="M0 0H83 M41.5 0V78"/>
+    <path transform="translate(630 0)" d="M18 0H65L83 18V60L65 78H18L0 60V18Z"/>
+    <path transform="translate(756 0)" d="M0 78V0L41.5 47L83 0V78"/>
+  </g>
+  <rect x="549" y="902" width="102" height="5" fill="#9B6DFF"/>
+</svg>
