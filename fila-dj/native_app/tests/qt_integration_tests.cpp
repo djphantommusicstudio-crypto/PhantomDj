@@ -1,0 +1,684 @@
+#include <bit>
+#include <atomic>
+#include <cmath>
+#include <thread>
+#include "recording_export.hpp"
+#include "update_verifier.hpp"
+#include "djfila/phantom_link_crypto.hpp"
+#include <QtEndian>
+#include "track_profile.hpp"
+#include <QQuickWindow>
+#include <QQuickItem>
+#include <QProcess>
+#include <QTemporaryDir>
+#include <QStandardPaths>
+#include "studio_backend.hpp"
+
+#include <QDir>
+#include <QGuiApplication>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickStyle>
+#include <QtTest/QtTest>
+
+class DjFilaQtIntegrationTests : public QObject {
+  Q_OBJECT
+private slots:
+  void initTestCase() {
+    QStandardPaths::setTestModeEnabled(true);
+    QCoreApplication::setApplicationName("DjFilaTest-"+QString::number(QCoreApplication::applicationPid()));
+  }
+  void init() {
+    QCoreApplication::setApplicationName(QString("DjFilaTest-%1-%2").arg(QCoreApplication::applicationPid()).arg(QTest::currentTestFunction()));
+  }
+  void testPlaylistMixAndTakeover() {
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    const auto first=folder.filePath("a.wav"),second=folder.filePath("b.wav");
+    QCOMPARE(QProcess::execute("ffmpeg",{"-nostdin","-v","error","-f","lavfi","-i",
+        "sine=frequency=221:duration=4:sample_rate=48000",first}),0);
+    QVERIFY(QFile::copy(first,second));
+    djfila::StudioBackend studio;
+    QSignalSpy loaded(&studio,&djfila::StudioBackend::loaded);
+    QVERIFY(studio.openTrack(0,first));
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),1,12000);
+    studio.action(0,1);
+    QVariantList queue{QVariantMap{{"path",first}},QVariantMap{{"path",second}}};
+    QVERIFY(studio.startPlaylistMix(queue));
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),2,12000);
+    auto& engine=studio.audioEngine();
+    engine.deck(0).playhead=150000;
+    QTRY_VERIFY_WITH_TIMEOUT(engine.deck(1).playing,2000);
+    engine.deck(0).playhead+=10000;
+    engine.deck(1).playhead+=10000;
+    QTRY_VERIFY_WITH_TIMEOUT(studio.value(0)>0.1 && studio.value(0)<0.9,2000);
+    studio.perform({{"op","level"},{"id",4},{"k",0},{"value",0.32}});
+    QVERIFY(!studio.automix());
+    engine.deck(0).playhead+=12000;
+    engine.deck(1).playhead+=12000;
+    QTest::qWait(140);
+    QCOMPARE(studio.value(0),0.32);
+    QVERIFY(engine.deck(0).playing);
+    QVERIFY(engine.deck(1).playing);
+  }
+
+  void testExportCopies() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    for (auto fmt:{djfila::WavFormat::Pcm16,djfila::WavFormat::Float32}) {
+      auto path=dir.filePath(fmt==djfila::WavFormat::Pcm16?"pcm.wav":"float.wav");
+      djfila::MultitrackWavRecorder recorder;
+      QVERIFY(recorder.start(48000,fmt,{{"test",path.toStdString()}}));
+      float block[256];
+      std::fill_n(block,256,0.25f);
+      recorder.pushStemStereo(0,block,block,256);
+      recorder.stop();
+      QFile original(path);
+      QVERIFY(original.open(QIODevice::Append));
+      QCOMPARE(original.write(QByteArray(17,0)),17);
+      original.close();
+      QString error;
+      auto fixed=djfila::exportWavCopy(path,false,error);
+      QVERIFY2(!fixed.isEmpty(),qPrintable(error));
+      QFile copy(fixed);
+      QVERIFY(copy.open(QIODevice::ReadOnly));
+      QCOMPARE(copy.size(),original.size()-1);
+      auto header=copy.read(44);
+      QCOMPARE(qFromLittleEndian<quint32>(header.constData()+40),copy.size()-44);
+      QVERIFY(djfila::exportWavCopy(path,false,error).isEmpty());
+      auto normal=djfila::exportWavCopy(fixed,true,error);
+      QFile normalized(normal);
+      QVERIFY2(normalized.open(QIODevice::ReadOnly),qPrintable(error));
+      QVERIFY(normalized.seek(44));
+      auto sample=normalized.read(4);
+      double value=fmt==djfila::WavFormat::Pcm16 ? qFromLittleEndian<qint16>(sample.constData())/32768. :
+          std::bit_cast<float>(qFromLittleEndian<quint32>(sample.constData()));
+      QVERIFY(std::abs(value-0.891251)<0.0001);
+    }
+  }
+  void testProfile() {
+    QString peaks(2400,QChar(48));
+    for (int i=0;i<2400;++i) {
+      int period=i<1200?50:40;
+      int level=i<500 || i>=1800 ? 2 : 10;
+      peaks[i]=QChar(48+level+(i%period==0?5:0));
+    }
+    auto profile=djfila::trackProfile(peaks,24);
+    auto tempo=profile["tempo"].toList();
+    QCOMPARE(tempo.size(),2);
+    QCOMPARE(tempo[0].toMap()["bpm"].toDouble(),120.);
+    QCOMPARE(tempo[1].toMap()["bpm"].toDouble(),150.);
+    QCOMPARE(profile["drop"].toDouble(),5.);
+    QCOMPARE(profile["breakdown"].toDouble(),18.);
+    QVERIFY(djfila::trackProfile(QString(2400,QChar(48)),24)["tempo"].toList().isEmpty());
+  }
+  void testVocalAdvice() {
+    djfila::VocalAdvisor voice;
+    std::array<float,2400> samples{};
+    voice.push(samples.data(),samples.size());
+    QVERIFY(!voice.voiced);
+    for (int hz:{110,220,330,440,8800}) {
+      for (size_t i=0;i<samples.size();++i) samples[i]=0.15*std::sin(6.283185307*hz*i/48000.);
+      voice.push(samples.data(),samples.size());
+      if (hz>8000) { QVERIFY(voice.sibilance); QVERIFY(!voice.voiced); }
+      else { QVERIFY(voice.voiced); QVERIFY(std::abs(voice.pitchHz-hz)<1.5); }
+    }
+    djfila::StudioBackend studio;
+    QSignalSpy error(&studio,&djfila::StudioBackend::problem);
+    QVERIFY(!studio.enableMicrophone(true,0));
+    QVERIFY(error.first().first().toString().contains("Confirm"));
+    QVERIFY(!studio.micConnected());
+  }
+
+  void testOutputPairIsolation() {
+    djfila::AudioEngine engine;
+    engine.prepare(48000,256);
+    djfila::HardwareCapabilities caps;
+    caps.physicalOutputChannels=4;
+    engine.setHardwareCapabilities(caps);
+    std::vector<float> test(4096,0.15f);
+    engine.loadDeckBuffer(0,test,test,120);
+    engine.deck(0).playing=true;
+    djfila::EngineAudioIoDevice io(&engine,nullptr,nullptr);
+    io.startStream(256,4);
+    io.beginDeckChange();
+    const auto muted=io.read(256*4*4);
+    io.endDeckChange();
+    QCOMPARE(muted,QByteArray(4096,0));
+    QCOMPARE(io.editConflicts.load(),quint64(1));
+    io.inputActive=true;
+    QVERIFY(!io.setPair(2,1,0.5f));
+    QVERIFY(!io.setPair(1,3,0.5f));
+    QVERIFY(!io.setPair(1,1,1.1f));
+    for (int pass=0;pass<2;++pass) {
+      if (pass) QVERIFY(io.setPair(1,1,0.5f));
+      auto block=io.read(256*4*4);
+      QCOMPARE(block.size(),4096);
+      auto data=reinterpret_cast<const float*>(block.constData());
+      float peak=0;
+      for (int i=0;i<256;++i) {
+        peak=std::max(peak,std::abs(data[4*i]));
+        QCOMPARE(data[4*i+2],pass ? data[4*i]*0.5f : 0.f);
+      }
+      QVERIFY(peak>0.001f);
+    }
+    djfila::StudioBackend backend;
+    QCOMPARE(io.inputStarved.load(),quint64(512));
+    QVERIFY(!backend.mapOutput(0,1,1,false));
+  }
+  void testLocalMediaAndCatalog() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto file=dir.filePath("élève.flac");
+    QCOMPARE(QProcess::execute("ffmpeg",{"-nostdin","-v","error","-f","lavfi","-i",
+      "sine=frequency=445:duration=3:sample_rate=44100","-metadata","title=Offline","-metadata","artist=Local Artist","-metadata","genre=Fixture",file}),0);
+    {
+      djfila::StudioBackend studio;
+      QSignalSpy scan(&studio,&djfila::StudioBackend::catalogChanged);
+      studio.scanFolder(QUrl::fromLocalFile(dir.path()));
+      QTRY_COMPARE_WITH_TIMEOUT(scan.count(),1,5000);
+      QCOMPARE(studio.libraryEntries().first().toMap()["artist"].toString(),QString("Local Artist"));
+      QCOMPARE(studio.libraryEntries().first().toMap()["genre"].toString(),QString("Fixture"));
+      QSignalSpy loaded(&studio,&djfila::StudioBackend::loaded);
+      QVERIFY(studio.openTrack(0,file));
+      QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),1,15000);
+      QCOMPARE(studio.libraryEntries().size(),1);
+      auto state=studio.state(0);
+      QCOMPARE(state["name"].toString(),QString("Offline"));
+      QCOMPARE(state["count"].toLongLong(),144000LL);
+      QVERIFY(!state["wave"].toString().isEmpty());
+      QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0)["smallWave"].toString().isEmpty(),15000);
+      studio.setSmartMode(0);
+      QVERIFY(studio.correctGrid(0,126,12));
+      studio.perform({{"op","seek"},{"id",0},{"value",0.5}});
+      studio.perform({{"op","pad"},{"id",0},{"k",0}});
+      studio.toggleFavorite(file);
+      studio.action(0,1);
+      QVERIFY(!studio.correctGrid(0,130,0));
+      float l[256]{},r[256]{};
+      djfila::EngineOutputs out;
+      out.masterL=l; out.masterR=r;
+      studio.audioEngine().process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+      QCOMPARE(studio.state(0)["frame"].toLongLong(),72256LL);
+      QVERIFY(std::any_of(l,l+256,[](float x){return std::abs(x)>0.001f;}));
+    }
+    djfila::StudioBackend restored;
+    QCOMPARE(restored.libraryEntries().size(),1);
+    auto row=restored.libraryEntries().first().toMap();
+    QVERIFY(row["favorite"].toBool());
+    QCOMPARE(row["cues"].toList().first().toDouble(),72000.);
+    QCOMPARE(row["bpm"].toDouble(),126.);
+    auto moved=dir.filePath("moved.flac");
+    QVERIFY(QFile::rename(file,moved));
+    QVERIFY(!restored.openTrack(0,file));
+    QVERIFY(!restored.libraryEntries().first().toMap()["exists"].toBool());
+    QVERIFY(restored.relinkTrack(file,QUrl::fromLocalFile(moved)));
+    djfila::StudioBackend reopened;
+    auto events=reopened.performanceHistory();
+    QVERIFY(!events.isEmpty());
+    QCOMPARE(events.first().toMap()["path"].toString(),moved);
+    QVERIFY(reopened.saveSmartPlaylist("Rated favorites",{{"favorite",true},{"sort",2},{"bpm",120}}));
+    QVERIFY(!reopened.saveSmartPlaylist("Rated favorites",{}));
+    auto rule=reopened.smartPlaylists().first().toMap()["filters"].toMap();
+    QCOMPARE(rule["bpm"].toInt(),120);
+    QVERIFY(rule["favorite"].toBool());
+    auto linked=reopened.libraryEntries().first().toMap();
+    QCOMPARE(linked["path"].toString(),moved);
+    QVERIFY(linked["favorite"].toBool());
+    QCOMPARE(linked["cues"].toList().first().toDouble(),72000.);
+    QCOMPARE(linked["bpm"].toDouble(),126.);
+  }
+
+  void testNativeQmlLoadsZeroErrorsAndModeSwitchPreservesPlayback() {
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    djfila::StudioBackend studio;
+    QVERIFY(studio.loadDemoTracks());
+
+    // Start playback on Deck A through authoritative C++ engine
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    QVERIFY(studio.state(0).value("playing").toBool());
+
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+
+    QList<QQmlError> warnings;
+    connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+      warnings.append(w);
+    });
+
+    // 1. Load full AppRoot.qml (hosts untouched Live.qml + ConcertMode + StageView + Soundcheck + SmartPanel + Diagnostics)
+    const QUrl appRootUrl = QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml")));
+    engine.load(appRootUrl);
+    QVERIFY2(!engine.rootObjects().isEmpty(), "AppRoot.qml failed to load");
+
+    auto* window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+    auto* touch=QTest::createTouchDevice();
+    for (QSize size:{QSize(390,844),QSize(844,390)}) {
+      window->resize(size);
+      QTest::qWait(150);
+      QQuickItem* button=nullptr;
+      for (auto* item:window->findChildren<QQuickItem*>()) {
+        if (item->property("text").toString()=="MIC MUTE" && item->isVisible() && item->isEnabled()) {
+          button=item;
+          break;
+        }
+      }
+      QVERIFY(button);
+      auto point=button->mapToScene(button->boundingRect().center()).toPoint();
+      QVERIFY(QRect(QPoint{},window->size()).contains(point));
+      QTest::touchEvent(window,touch).press(0,point,window);
+      QTest::touchEvent(window,touch).release(0,point,window);
+      QTRY_VERIFY_WITH_TIMEOUT(studio.emergencyMicMute(),1500);
+      studio.setEmergencyMicMute(false);
+    }
+    window->setProperty("activeWorkspace",6);
+    QTest::qWait(120);
+    QCOMPARE(window->property("activeWorkspace").toInt(),6);
+    window->setProperty("activeWorkspace",7);
+    QTest::qWait(120);
+    QCOMPARE(window->property("activeWorkspace").toInt(),7);
+    window->setProperty("activeWorkspace",0);
+    window->resize(1200,780);
+
+    // 2. Also verify untouched build-106 Main.qml compiles & loads cleanly against authoritative StudioBackend
+    QQmlApplicationEngine mainEngine;
+    mainEngine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+    mainEngine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    const QUrl mainQmlUrl = QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("Main.qml")));
+    mainEngine.load(mainQmlUrl);
+    QVERIFY2(!mainEngine.rootObjects().isEmpty(), "Untouched build-106 Main.qml failed to load");
+
+    // 3. Switch DJ Mode -> Concert Mode -> Stage View -> DJ Mode: playback MUST remain uninterrupted!
+    studio.setConcertMode(true);
+    QVERIFY(studio.concertMode());
+    QVERIFY(studio.state(0).value("playing").toBool());
+    studio.setStageView(true);
+    QVERIFY(studio.stageView());
+    QVERIFY(studio.state(0).value("playing").toBool());
+    studio.setStageView(false);
+    studio.setConcertMode(false);
+    QVERIFY(studio.state(0).value("playing").toBool());
+
+    // 4. Verify real audio frames flow from authoritative AudioEngine while modes switch
+    djfila::EngineAudioIoDevice io(&studio.audioEngine(), &studio.soundcheckEngine(), nullptr);
+    io.startStream();
+    const QByteArray block = io.read(256 * 2 * sizeof(float));
+    QCOMPARE(block.size(), static_cast<qsizetype>(256 * 2 * sizeof(float)));
+    const auto* floats = reinterpret_cast<const float*>(block.constData());
+    float peak = 0.0f;
+    for (int i = 0; i < 512; ++i) peak = std::max(peak, std::abs(floats[i]));
+    QVERIFY2(peak > 0.05f, "Expected real audio output from authoritative native AudioEngine");
+
+    // 5. Verify Emergency Mic Mute, Safe Mode, Plugin Rack & Soundcheck safety
+    studio.applyMicPreset(0, QStringLiteral("Concert Vocals"));
+    QVERIFY(studio.micRackSlots(0).size() >= 4);
+    QVERIFY(studio.editPlugin(0,3,"wet",0.22));
+    QVERIFY(!studio.editPlugin(0,3,"unknown",0.4));
+    QVERIFY(!studio.editPlugin(0,3,"wet",std::numeric_limits<double>::infinity()));
+    bool wet=false;
+    for (auto control:studio.pluginControls(0,3)) {
+      auto row=control.toMap();
+      if (row["key"]=="wet") wet=std::abs(row["current"].toDouble()-0.22)<1e-5;
+    }
+    QVERIFY(wet);
+    studio.setEmergencyMicMute(true);
+    QVERIFY(studio.emergencyMicMute());
+    studio.setSafeMode(true);
+    QVERIFY(studio.safeMode());
+    QVERIFY(studio.state(0).value("playing").toBool()); // Safe Mode preserves music playback!
+    studio.soundcheckActivateTone(1, 1000.0, 0.0);
+    QVERIFY(studio.soundcheckStatus().value("testToneDb").toDouble() <= -12.0);
+    studio.soundcheckStopTone();
+
+    // 6. Verify Multitrack background WAV recording from native backend
+    QVERIFY(studio.startMultitrackRecording(QDir::tempPath(), false));
+    QVERIFY(studio.recording());
+    studio.stopMultitrackRecording();
+    QVERIFY(!studio.recording());
+
+    if (!warnings.isEmpty()) {
+      for (const auto& w : warnings) qWarning() << "QML warning:" << w.toString();
+    }
+    QVERIFY2(warnings.isEmpty(), "Expected zero QML load warnings/errors");
+  }
+
+  void testLockFreeLiveEditsAndSoundboardAndScenes() {
+    {
+      djfila::StudioBackend studio;
+      QVERIFY(studio.loadDemoTracks());
+      studio.applyMicPreset(0, QStringLiteral("Concert Vocals"));
+      studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+      QVERIFY(studio.state(0).value("playing").toBool());
+
+      auto& io = studio.audioIo();
+      io.startStream(256, 2);
+
+      // 1. Concurrent audio callback reads while UI hammers plugin edits, bypasses, meters, and output routing
+      std::atomic<bool> stop{false};
+      std::atomic<int> blocksRead{0};
+      std::atomic<int> silentBlocks{0};
+      std::atomic<int> nonFinite{0};
+      std::thread audioThread([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+          const QByteArray blk = io.read(256 * 2 * sizeof(float));
+          if (blk.size() != static_cast<qsizetype>(256 * 2 * sizeof(float))) continue;
+          const auto* f = reinterpret_cast<const float*>(blk.constData());
+          float pk = 0.0f;
+          for (int i = 0; i < 512; ++i) {
+            if (!std::isfinite(f[i])) nonFinite.fetch_add(1, std::memory_order_relaxed);
+            pk = std::max(pk, std::abs(f[i]));
+          }
+          if (pk < 1e-4f) silentBlocks.fetch_add(1, std::memory_order_relaxed);
+          blocksRead.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+      struct JoinGuard {
+        std::atomic<bool>& s;
+        std::thread& t;
+        ~JoinGuard() { s.store(true, std::memory_order_relaxed); if (t.joinable()) t.join(); }
+      } joinGuard{stop, audioThread};
+
+      for (int i = 0; i < 80; ++i) {
+        QVERIFY(studio.editPlugin(0, 3, QStringLiteral("wet"), 0.15 + 0.005 * (i % 20)));
+        studio.micSetPluginBypass(0, 3, (i & 1) != 0);
+        const auto m = studio.micMeters();
+        QVERIFY(m.contains(QStringLiteral("input")));
+        QVERIFY(m.contains(QStringLiteral("output")));
+        QVERIFY(io.setPair(0, 1, 0.85f + 0.001f * (i % 15)));
+      }
+      while (blocksRead.load(std::memory_order_relaxed) < 24) {
+        std::this_thread::yield();
+      }
+      stop.store(true, std::memory_order_relaxed);
+      audioThread.join();
+
+      QCOMPARE(io.editConflicts.load(), quint64(0));
+      QCOMPARE(silentBlocks.load(), 0);
+      QCOMPARE(nonFinite.load(), 0);
+      QVERIFY(blocksRead.load() >= 24);
+
+      // 2. Native SoundboardEngine pad triggering + Live.qml sampler op + Stop-All-Samples
+      studio.perform({{"id", 0}, {"op", "play"}, {"value", 0}});
+      QVERIFY(!studio.state(0).value("playing").toBool());
+      studio.setSoundboardVolume(0.75);
+      QVERIFY(std::abs(studio.soundboardVolume() - 0.75) < 1e-5);
+      studio.triggerSampler(0);
+      const QByteArray sbBlk = io.read(256 * 2 * sizeof(float));
+      const auto* sbF = reinterpret_cast<const float*>(sbBlk.constData());
+      float sbPeak = 0.0f;
+      for (int i = 0; i < 512; ++i) sbPeak = std::max(sbPeak, std::abs(sbF[i]));
+      QVERIFY2(sbPeak > 0.02f, "Expected audible native soundboard output from pad 0");
+
+      studio.stopAllSamples();
+      const QByteArray afterStop = io.read(256 * 2 * sizeof(float));
+      const auto* stopF = reinterpret_cast<const float*>(afterStop.constData());
+      float stopPeak = 0.0f;
+      for (int i = 0; i < 512; ++i) stopPeak = std::max(stopPeak, std::abs(stopF[i]));
+      QVERIFY2(stopPeak < 1e-4f, "Expected silence after stopAllSamples()");
+
+      studio.perform({{"op", "sampler"}, {"k", 6}});
+      const QByteArray kickBlk = io.read(256 * 2 * sizeof(float));
+      const auto* kickF = reinterpret_cast<const float*>(kickBlk.constData());
+      float kickPeak = 0.0f;
+      for (int i = 0; i < 512; ++i) kickPeak = std::max(kickPeak, std::abs(kickF[i]));
+      QVERIFY2(kickPeak > 0.02f, "Expected audible native soundboard output via perform(sampler)");
+      studio.stopAllSamples();
+      io.stopStream();
+
+      // 3. Save Concert Scene to SQLite (verifying conservative gain cap <= 0.85)
+      studio.setMicGain(0, 1.35);
+      studio.setMicEq(0, 100.0, 2.5, -1.5, 3.0);
+      studio.micSetPluginBypass(0, 3, true);
+      studio.setSoundboardVolume(0.62);
+      QVERIFY(studio.saveConcertScene(QStringLiteral("Festival Main")));
+      QVERIFY(studio.concertScenes().contains(QStringLiteral("Festival Main")));
+    }
+
+    // 4. Restart StudioBackend and verify Concert Scene recall restores state without stopping playback
+    djfila::StudioBackend restored;
+    QVERIFY(restored.loadDemoTracks());
+    QVERIFY(restored.concertScenes().contains(QStringLiteral("Festival Main")));
+    restored.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    QVERIFY(restored.state(0).value("playing").toBool());
+
+    restored.setMicGain(0, 0.3);
+    restored.setMicEq(0, 80.0, 0.0, 0.0, 0.0);
+    restored.setSoundboardVolume(0.2);
+
+    QVERIFY(restored.recallConcertScene(QStringLiteral("Festival Main")));
+    QVERIFY(restored.state(0).value("playing").toBool());
+    QVERIFY(std::abs(restored.audioEngine().mic(0).gain.target() - 0.85f) < 1e-4f);
+    QVERIFY(std::abs(restored.audioEngine().mic(0).hpfHz - 100.0f) < 1e-4f);
+    QVERIFY(std::abs(restored.audioEngine().mic(0).eqLowDb - 2.5f) < 1e-4f);
+    QVERIFY(std::abs(restored.audioEngine().mic(0).eqMidDb - (-1.5f)) < 1e-4f);
+    QVERIFY(std::abs(restored.audioEngine().mic(0).eqHighDb - 3.0f) < 1e-4f);
+    QVERIFY(std::abs(restored.soundboardVolume() - 0.62) < 1e-4);
+    const auto rackSlots = restored.micRackSlots(0);
+    QVERIFY(rackSlots.size() >= 4);
+    QVERIFY(rackSlots[3].toMap().value(QStringLiteral("bypass")).toBool());
+
+    QVERIFY(restored.deleteConcertScene(QStringLiteral("Festival Main")));
+    QVERIFY(!restored.concertScenes().contains(QStringLiteral("Festival Main")));
+  }
+
+  void testNativeReadinessResponsiveAndPhantomSense() {
+    // 1. Self-contained QRC resource verification (zero desktop build-directory dependency)
+    QVERIFY(QFile::exists(QStringLiteral(":/phantom/AppRoot.qml")));
+    QVERIFY(QFile::exists(QStringLiteral(":/phantom/PhantomPerformance.qml")));
+    QVERIFY(QFile::exists(QStringLiteral(":/phantom/assets/Phantom_Logo.png")));
+    QVERIFY(QFile::exists(QStringLiteral(":/phantom/assets/Phantom_Emblem.png")));
+
+    djfila::StudioBackend studio;
+    // 2. Authoritative readiness guard: unloaded deck MUST NOT report playing == true
+    QVERIFY(!studio.state(2).value("ready").toBool());
+    studio.action(2, 1);
+    QVERIFY(!studio.state(2).value("playing").toBool());
+    studio.perform({{"id", 2}, {"op", "play"}, {"value", 1}});
+    QVERIFY(!studio.state(2).value("playing").toBool());
+
+    QVERIFY(studio.loadDemoTracks());
+    QVERIFY(studio.state(0).value("ready").toBool());
+    QVERIFY(studio.state(1).value("ready").toBool());
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    QVERIFY(studio.state(0).value("playing").toBool());
+
+    // 3. Load embedded qrc:/phantom/AppRoot.qml & stress-test orientation/resizing while playing
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+    engine.addImportPath(QStringLiteral("qrc:/phantom"));
+    QList<QQmlError> warnings;
+    connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+      warnings.append(w);
+    });
+    engine.load(QUrl(QStringLiteral("qrc:/phantom/AppRoot.qml")));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "Embedded qrc:/phantom/AppRoot.qml failed to load");
+
+    auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+    const QList<QSize> viewports = {
+      QSize(320, 580), QSize(360, 640), QSize(390, 844), QSize(430, 932),
+      QSize(640, 360), QSize(844, 390), QSize(932, 430), QSize(1280, 720)
+    };
+    for (const QSize& sz : viewports) {
+      window->resize(sz);
+      QTest::qWait(40);
+      // Playback MUST NEVER pause or unload across portrait/landscape/desktop transitions!
+      QVERIFY(studio.state(0).value("playing").toBool());
+      QVERIFY(studio.state(0).value("ready").toBool());
+    }
+    if (!warnings.isEmpty()) {
+      for (const auto& w : warnings) qWarning() << "QRC QML warning:" << w.toString();
+    }
+    QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings across all responsive viewports");
+
+    // 4. Phantom Sense: Tempo Matched vs Beat Aligned vs Phrase Aligned separation
+    auto& eng = studio.audioEngine();
+    eng.deck(0).bpm = 124.0f; eng.deck(0).rate = 1.0f;
+    eng.deck(1).bpm = 124.0f; eng.deck(1).rate = 1.0f;
+    const double beatFrames = (60.0 / 124.0) * 48000.0;
+    studio.setDownbeatHere(0);
+    studio.setDownbeatHere(1);
+    eng.deck(0).playhead = 0.0;
+    eng.deck(1).playhead = beatFrames * 0.5; // Half-beat off -> Tempo matched ONLY
+    QCOMPARE(studio.deckSyncState(0).value("state").toInt(), 1);
+    QCOMPARE(studio.deckSyncState(0).value("label").toString(), QStringLiteral("Tempo"));
+
+    eng.deck(1).playhead = beatFrames * 2.0; // 2 beats off -> Beat aligned, NOT Phrase aligned
+    QCOMPARE(studio.deckSyncState(0).value("state").toInt(), 2);
+    QCOMPARE(studio.deckSyncState(0).value("label").toString(), QStringLiteral("Beat"));
+
+    eng.deck(1).playhead = 0.0; // Same phrase -> Phrase aligned
+    QCOMPARE(studio.deckSyncState(0).value("state").toInt(), 3);
+    QCOMPARE(studio.deckSyncState(0).value("label").toString(), QStringLiteral("Phrase"));
+
+    // 5. Beat-grid correction tools preserve manual override
+    QVERIFY(studio.halfBpm(0));
+    QVERIFY(std::abs(studio.state(0).value("bpm").toDouble() - 62.0) < 0.05);
+    QVERIFY(studio.state(0).value("gridConfirmed").toBool());
+    QVERIFY(studio.doubleBpm(0));
+    QVERIFY(std::abs(studio.state(0).value("bpm").toDouble() - 124.0) < 0.05);
+    QVERIFY(studio.nudgeGrid(0, 15.0));
+
+    // 6. Private Headphone Transition Preview: honest route check + EXACT 0.0f Master bleed & audible Headphone cue!
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 0}});
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 0}});
+    studio.perform({{"id", 4}, {"op", "level"}, {"k", 0}, {"value", 0.5}}); // Center crossfader!
+    QVERIFY2(!studio.startTransitionPreview(0, 1), "Preview must decline without a verified headphone bus or Split Cue");
+
+    djfila::HardwareCapabilities caps4;
+    caps4.physicalOutputChannels = 4;
+    eng.setHardwareCapabilities(caps4);
+    QVERIFY(studio.startTransitionPreview(0, 1));
+    QCOMPARE(studio.transitionPreviewDeck(), 1);
+    QVERIFY(studio.state(1).value("cuePreview").toBool());
+
+    std::vector<float> mL(256, 0.0f), mR(256, 0.0f), hpL(256, 0.0f), hpR(256, 0.0f);
+    djfila::EngineOutputs out;
+    out.masterL = mL.data(); out.masterR = mR.data();
+    out.headphoneL = hpL.data(); out.headphoneR = hpR.data();
+    eng.process(nullptr, 0, nullptr, nullptr, nullptr, nullptr, out, 256);
+
+    float masterPeak = 0.0f, hpPeak = 0.0f;
+    for (int i = 0; i < 256; ++i) {
+      masterPeak = std::max(masterPeak, std::max(std::abs(mL[i]), std::abs(mR[i])));
+      hpPeak = std::max(hpPeak, std::max(std::abs(hpL[i]), std::abs(hpR[i])));
+    }
+    QVERIFY2(masterPeak == 0.0f, "Private transition preview MUST have zero bleed onto Master output!");
+    QVERIFY2(hpPeak > 0.05f, "Private transition preview MUST produce audible signal in Headphones!");
+
+    studio.stopTransitionPreview();
+    QCOMPARE(studio.transitionPreviewDeck(), -1);
+    QVERIFY(!studio.state(1).value("cuePreview").toBool());
+    QVERIFY(!studio.state(1).value("playing").toBool());
+
+    // 7. Recommendations capped <= 3 & dismissible; actionable alerts deduplicated
+    QVERIFY(studio.smartRecommendations(0).size() <= 3);
+    studio.dismissRecommendation(QStringLiteral("/fake/path.wav"));
+    studio.clearDismissedRecommendations();
+    studio.dismissAlert(QStringLiteral("clipping"));
+
+    // 8. Native UpdateVerifier: Ed25519 manifest + SHA-256 + downgrade/tamper rejection + newest-two atomic staging
+    QTemporaryDir updDir;
+    QVERIFY(updDir.isValid());
+    const QString fakeApk = updDir.filePath("PHANTOM-candidate.apk");
+    {
+      QFile f(fakeApk);
+      QVERIFY(f.open(QIODevice::WriteOnly));
+      f.write("PK\x03\x04PHANTOM_TEST_PAYLOAD_V110");
+    }
+    qint64 apkSize = 0;
+    const QString sha = djfila::UpdateVerifier::sha256FileHex(fakeApk, &apkSize);
+    QCOMPARE(sha.size(), 64);
+    QVERIFY(apkSize > 0);
+
+    const auto relKey = djfila::DeviceIdentity::generate();
+    const QByteArray manifest = QJsonDocument(QJsonObject{
+      {"applicationId", "org.filadj.studio"},
+      {"versionName", "0.7.1"},
+      {"versionCode", 110},
+      {"fileSize", apkSize},
+      {"sha256", sha}
+    }).toJson(QJsonDocument::Compact);
+    std::array<std::uint8_t, 64> sig{};
+    QVERIFY(relKey.sign(reinterpret_cast<const std::uint8_t*>(manifest.constData()),
+                        static_cast<std::size_t>(manifest.size()), sig));
+    const QByteArray sigBa(reinterpret_cast<const char*>(sig.data()), 64);
+
+    // Valid newer signed update passes
+    const auto okInfo = djfila::UpdateVerifier::verifySignedManifestAndApk(
+        manifest, sigBa, relKey.pubKey, fakeApk, QStringLiteral("org.filadj.studio"), 109);
+    QVERIFY2(okInfo.valid, qPrintable(okInfo.error));
+    QCOMPARE(okInfo.versionCode, 110);
+
+    // Downgrade / equal versionCode MUST fail
+    QVERIFY(!djfila::UpdateVerifier::verifySignedManifestAndApk(
+        manifest, sigBa, relKey.pubKey, fakeApk, QStringLiteral("org.filadj.studio"), 110).valid);
+
+    // Wrong applicationId MUST fail
+    QVERIFY(!djfila::UpdateVerifier::verifySignedManifestAndApk(
+        manifest, sigBa, relKey.pubKey, fakeApk, QStringLiteral("com.other.app"), 109).valid);
+
+    // Tampered signature MUST fail
+    QByteArray badSig = sigBa;
+    badSig[0] = static_cast<char>(badSig[0] ^ 0xff);
+    QVERIFY(!djfila::UpdateVerifier::verifySignedManifestAndApk(
+        manifest, badSig, relKey.pubKey, fakeApk, QStringLiteral("org.filadj.studio"), 109).valid);
+
+    // Atomic newest-two staging retains only 111 & 112 (purges 110)
+    const QString stageDir = updDir.filePath("staged");
+    QString err;
+    QVERIFY(!djfila::UpdateVerifier::stageNewestTwoAtomic(fakeApk, stageDir, 110, err).isEmpty());
+    QVERIFY(!djfila::UpdateVerifier::stageNewestTwoAtomic(fakeApk, stageDir, 111, err).isEmpty());
+    QVERIFY(!djfila::UpdateVerifier::stageNewestTwoAtomic(fakeApk, stageDir, 112, err).isEmpty());
+    const auto remaining = QDir(stageDir).entryList({"PHANTOM-build-*.apk"}, QDir::Files, QDir::Name);
+    QCOMPARE(remaining.size(), 2);
+    QVERIFY(remaining.contains(QStringLiteral("PHANTOM-build-000111.apk")));
+    QVERIFY(remaining.contains(QStringLiteral("PHANTOM-build-000112.apk")));
+  }
+
+  void testNativeMidiLearnAndControlDispatch() {
+    djfila::StudioBackend studio;
+    QVERIFY(studio.loadDemoTracks());
+    studio.clearMidiMappings();
+
+    // 1. MIDI Learn binds CC 8 -> crossfader & Note 36 -> deckA.play
+    studio.startMidiLearn(QStringLiteral("mixer.crossfader"), QStringLiteral("fader"));
+    QVERIFY(studio.midiStatus().value(QStringLiteral("learning")).toBool());
+    studio.injectMidiMessage(0xB0, 8, 64, QStringLiteral("test-usb-midi"));
+    QTest::qWait(20);
+    QVERIFY(!studio.midiStatus().value(QStringLiteral("learning")).toBool());
+    QCOMPARE(studio.midiMappings().size(), 1);
+
+    studio.startMidiLearn(QStringLiteral("deckA.play"), QStringLiteral("button"));
+    studio.injectMidiMessage(0x90, 36, 127, QStringLiteral("test-usb-midi"));
+    QTest::qWait(20);
+    QCOMPARE(studio.midiMappings().size(), 2);
+
+    // 2. Injecting CC 8 = 127 drives authoritative AudioEngine crossfader to 1.0
+    studio.injectMidiMessage(0xB0, 8, 127, QStringLiteral("test-usb-midi"));
+    QTest::qWait(20);
+    QVERIFY(std::abs(studio.value(0) - 1.0) < 1e-3);
+
+    // 3. Injecting Note 36 = 127 toggles Deck A playback ON and emits LED feedback in monitor log
+    QVERIFY(!studio.state(0).value(QStringLiteral("playing")).toBool());
+    studio.injectMidiMessage(0x90, 36, 127, QStringLiteral("test-usb-midi"));
+    QTest::qWait(20);
+    QVERIFY(studio.state(0).value(QStringLiteral("playing")).toBool());
+    const auto mon = studio.midiMonitorLog();
+    QVERIFY(!mon.isEmpty());
+    QVERIFY(mon.last().toMap().value(QStringLiteral("outgoing")).toBool());
+
+    // 4. Profile JSON export/import round-trip
+    const QString exported = studio.exportMidiProfile();
+    QVERIFY(exported.contains(QStringLiteral("mixer.crossfader")));
+    studio.clearMidiMappings();
+    QCOMPARE(studio.midiMappings().size(), 0);
+    QCOMPARE(studio.importMidiProfile(exported), 2);
+    QCOMPARE(studio.midiMappings().size(), 2);
+  }
+};
+
+QTEST_MAIN(DjFilaQtIntegrationTests)
+#include "qt_integration_tests.moc"

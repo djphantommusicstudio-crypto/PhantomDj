@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#090B13">
+  <meta name="application-name" content="PHANTOM (DjFila)">
+  <title>PHANTOM — Command the Sound</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" href="/assets/Phantom_App_Icon.png">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/performance-ui.css">
+  <link rel="stylesheet" href="/concert-ui.css">
+</head>
+<body class="ws-professional" data-theme="electric" data-finish="vinyl">
+  <div id="notice" role="status" aria-live="polite"></div>
+
+  <div class="studio-main">
+    <!-- TOPBAR -->
+    <header class="topbar">
+      <div class="brand-lockup" title="PHANTOM — Command the Sound (DjFila Core)">
+        <img class="brand-thumb" src="/assets/Phantom_Emblem.png" alt="PHANTOM">
+        <span><b style="color:#F1F3F7;letter-spacing:.12em">PHAN</b><b style="color:#9B6DFF;letter-spacing:.12em">TOM</b></span>
+      </div>
+
+      <div class="toolbar-group" role="group" aria-label="Workspace">
+        <button type="button" data-ws="professional" class="active">Studio</button>
+        <button type="button" data-ws="performance">Perform</button>
+        <button type="button" data-ws="library">Library</button>
+        <button id="mode" type="button">4 Decks</button>
+        <button id="fx-toggle" type="button" aria-pressed="false">FX</button>
+        <button id="waves-toggle" type="button" class="active" aria-pressed="true">Waves</button>
+        <button id="automix" type="button" aria-pressed="false">AutoMix</button>
+        <button id="demo-load" type="button" title="Load built-in 124 BPM demo tracks">♫ Demo</button>
+        <button id="concert-mode-btn" type="button" title="Open Concert Mode without interrupting playback">🎤 Concert</button>
+        <button id="smart-btn" type="button" title="Open PHANTOM Quantum DSP · Smart Engine">🧠 Smart</button>
+        <button id="diag-btn" type="button" title="Open Audio Diagnostics & Recording">📊 Diag</button>
+        <button id="signature" type="button" aria-expanded="false" title="Signature Discs">Discs</button>
+      </div>
+
+      <div class="toolbar-right">
+        <select id="theme-select" aria-label="Theme">
+          <option value="electric">Electric</option>
+          <option value="acid">Acid</option>
+          <option value="daylight">Daylight</option>
+        </select>
+        <button id="split-cue" type="button" aria-pressed="false">Split Cue</button>
+        <label class="cue-mix-lbl">Cue <input id="cue-mix" type="range" min="0" max="100" value="25" title="Cue blend"></label>
+        <button id="midi-btn" type="button">MIDI</button>
+        <button id="record" type="button">● Rec</button>
+        <button id="lock-ui" type="button" aria-pressed="false">Lock</button>
+        <button id="full" type="button">Full screen</button>
+        <button id="awake" type="button">Keep awake</button>
+        <div class="master-inline">
+          <span id="gr-pill" class="pill">GR 0%</span>
+          <span id="clip-badge" class="clip-badge" hidden>CLIP</span>
+        </div>
+        <span id="offline-pill" class="pill ok">Online</span>
+        <span id="viewport-badge" class="pill"></span>
+      </div>
+    </header>
+
+    <!-- SIGNATURE DISC PREFERENCES -->
+    <section id="disc-prefs" hidden aria-label="Signature disc preferences">
+      <strong>Signature Discs</strong>
+      <label>Finish
+        <select data-disc="finish">
+          <option value="vinyl" selected>Vinyl</option>
+          <option value="carbon">Carbon</option>
+          <option value="neon">Neon</option>
+          <option value="minimal">Minimal</option>
+        </select>
+      </label>
+      <label><input type="checkbox" data-disc="grooves" checked> Grooves</label>
+      <label><input type="checkbox" data-disc="marker" checked> Needle</label>
+      <label>Depth <input type="range" data-disc="depth" min="2" max="14" value="6"></label>
+      <label>LED <input type="range" data-disc="led" min="0" max="100" value="60"></label>
+      <label>RPM <input type="range" data-disc="rpm" min="33" max="45" value="33"></label>
+      <label>Sens <input type="range" data-disc="sensitivity" min="0.5" max="2" step="0.1" value="1"></label>
+      <label>Drag <input type="range" data-disc="drag" min="40" max="400" value="140"></label>
+      <label><input type="checkbox" data-disc="pulse" checked> Pulse</label>
+      <label><input type="checkbox" data-disc="reduce"> Reduce</label>
+      <label id="vibration"><input type="checkbox" data-disc="buzz"> Haptics</label>
+      <label>A <input type="color" data-disc="a" value="#00a8e8"></label>
+      <label>B <input type="color" data-disc="b" value="#fd8b00"></label>
+      <label>C <input type="color" data-disc="c" value="#4ae176"></label>
+      <label>D <input type="color" data-disc="d" value="#83cfff"></label>
+      <button id="choose-art" type="button">Artwork</button>
+      <input id="upload-art" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+      <button id="reset-art" type="button">Reset Art</button>
+    </section>
+
+    <!-- FX RACK -->
+    <section id="fx-rack" class="fx-rack" hidden aria-label="FX Rack">
+      <div class="fx-bank" data-bank="0">
+        <strong>FX1</strong>
+        <div class="fx-assign">
+          <button type="button" data-target="0" class="active">A</button>
+          <button type="button" data-target="1">B</button>
+          <button type="button" data-target="2">C</button>
+          <button type="button" data-target="3">D</button>
+        </div>
+        <select class="fx-type" aria-label="FX1 type">
+          <option value="echo" selected>Echo</option>
+          <option value="delay">Delay</option>
+          <option value="filter-lp">LP Filter</option>
+          <option value="filter-hp">HP Filter</option>
+        </select>
+        <select class="fx-div" aria-label="FX1 beat division">
+          <option value="0.25">1/4</option>
+          <option value="0.5">1/2</option>
+          <option value="0.75">3/4</option>
+          <option value="1" selected>1</option>
+          <option value="2">2</option>
+        </select>
+        <input class="fx-wet" type="range" min="0" max="100" value="0" aria-label="FX1 wet">
+        <button type="button" class="fx-on" aria-pressed="false">On</button>
+        <button type="button" class="fx-tap">Tap</button>
+      </div>
+      <div class="fx-bank" data-bank="1">
+        <strong>FX2</strong>
+        <div class="fx-assign">
+          <button type="button" data-target="0">A</button>
+          <button type="button" data-target="1" class="active">B</button>
+          <button type="button" data-target="2">C</button>
+          <button type="button" data-target="3">D</button>
+        </div>
+        <select class="fx-type" aria-label="FX2 type">
+          <option value="echo" selected>Echo</option>
+          <option value="delay">Delay</option>
+          <option value="filter-lp">LP Filter</option>
+          <option value="filter-hp">HP Filter</option>
+        </select>
+        <select class="fx-div" aria-label="FX2 beat division">
+          <option value="0.25">1/4</option>
+          <option value="0.5" selected>1/2</option>
+          <option value="0.75">3/4</option>
+          <option value="1">1</option>
+          <option value="2">2</option>
+        </select>
+        <input class="fx-wet" type="range" min="0" max="100" value="0" aria-label="FX2 wet">
+        <button type="button" class="fx-on" aria-pressed="false">On</button>
+        <button type="button" class="fx-tap">Tap</button>
+      </div>
+    </section>
+
+    <!-- STACKED WAVEFORMS -->
+    <section class="waves-wrap" aria-label="Performance waveforms">
+      <div class="waves-tools">
+        <span>Waveforms</span>
+        <button id="zoom-out" type="button" aria-label="Zoom out">−</button>
+        <b id="zoom-val">1×</b>
+        <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
+      </div>
+      <div id="waves"></div>
+    </section>
+
+    <!-- MOBILE DECK NAV -->
+    <nav id="deck-nav" aria-label="Deck selection"></nav>
+
+    <!-- CONSOLE: DECK A | MIXER | DECK B -->
+    <main class="console">
+      <div id="slot-a"></div>
+      <div class="mixer">
+        <div class="mixer-cols">
+          <div class="mx-ch" data-ch="0">
+            <div class="mx-ch-lbl">CH A</div>
+            <label class="mx-knob">Gain <input data-mx="gain" type="range" min="0" max="150" value="100"></label>
+            <label class="mx-knob">Hi <input data-mx="high" type="range" min="-24" max="12" value="0"></label>
+            <label class="mx-knob">Mid <input data-mx="mid" type="range" min="-24" max="12" value="0"></label>
+            <label class="mx-knob">Lo <input data-mx="low" type="range" min="-24" max="12" value="0"></label>
+            <label class="mx-knob">Flt <input data-mx="flt" type="range" min="-100" max="100" value="0"></label>
+            <div class="mx-fader-row">
+              <input data-mx="vol" type="range" min="0" max="100" value="85">
+              <meter id="meter-a" min="0" max="1" value="0"></meter>
+            </div>
+          </div>
+          <div class="mx-ch" data-ch="1">
+            <div class="mx-ch-lbl">CH B</div>
+            <label class="mx-knob">Gain <input data-mx="gain" type="range" min="0" max="150" value="100"></label>
+            <label class="mx-knob">Hi <input data-mx="high" type="range" min="-24" max="12" value="0"></label>
+            <label class="mx-knob">Mid <input data-mx="mid" type="range" min="-24" max="12" value="0"></label>
+            <label class="mx-knob">Lo <input data-mx="low" type="range" min="-24" max="12" value="0"></label>
+            <label class="mx-knob">Flt <input data-mx="flt" type="range" min="-100" max="100" value="0"></label>
+            <div class="mx-fader-row">
+              <input data-mx="vol" type="range" min="0" max="100" value="85">
+              <meter id="meter-b" min="0" max="1" value="0"></meter>
+            </div>
+          </div>
+        </div>
+        <div id="mix-dock">
+          <div class="mx-master">
+            <label>Master <input id="master" type="range" min="0" max="100" value="80"></label>
+            <meter id="level" min="0" max="1" value="0"></meter>
+          </div>
+          <div class="xfade-box">
+            <div class="xfade-top">
+              <span>A</span>
+              <select id="xfade-curve" aria-label="Crossfader curve">
+                <option value="smooth" selected>Smooth</option>
+                <option value="linear">Linear</option>
+                <option value="sharp">Sharp</option>
+              </select>
+              <span>B</span>
+            </div>
+            <input id="cross" type="range" min="0" max="100" value="50" aria-label="Crossfader">
+            <button id="center" type="button">Center</button>
+          </div>
+        </div>
+      </div>
+      <div id="slot-b"></div>
+    </main>
+
+    <!-- EXTRA DECKS: DECK C | CD MIXER | DECK D -->
+    <section id="extra-decks" class="extra-decks" hidden aria-label="Decks C and D">
+      <div id="slot-c"></div>
+      <div class="mixer">
+        <div id="cd-mixer" class="mixer-cols"></div>
+      </div>
+      <div id="slot-d"></div>
+    </section>
+
+    <!-- LIBRARY & SFX SAMPLER -->
+    <section id="library-dock" class="library-dock" aria-label="Track library and sampler">
+      <div class="lib-nav">
+        <button type="button" data-filter="all" class="active">All Tracks</button>
+        <button type="button" data-filter="favorite">Favorites</button>
+        <button type="button" data-filter="offline">Offline Copies</button>
+        <span id="storage-pill" class="pill">0.0 MB</span>
+      </div>
+      <div class="lib-main">
+        <div class="lib-toolbar">
+          <input id="lib-search" type="search" placeholder="Search tracks, BPM, key…">
+          <label class="inline-chk"><input id="opfs-copy" type="checkbox"> Store offline copy</label>
+          <span id="lib-count" class="pill">0 tracks</span>
+        </div>
+        <div class="table-wrap">
+          <table class="lib-table">
+            <thead>
+              <tr>
+                <th data-sort="name">Title</th>
+                <th data-sort="bpm">BPM</th>
+                <th data-sort="key">Key</th>
+                <th data-sort="duration">Length</th>
+                <th data-sort="cues">Cues</th>
+                <th>Load</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="lib-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <aside class="sfx-pane">
+        <div class="sfx-head">
+          <h3>SFX Sampler</h3>
+          <button id="import-sample" type="button">+ Sample</button>
+          <input id="sample-file" type="file" accept="audio/*" hidden>
+        </div>
+        <div id="sfx-grid" class="sfx-grid"></div>
+        <p id="midi-status" class="mini-status">MIDI idle</p>
+      </aside>
+    </section>
+
+    <!-- STATUS / RECORDINGS STRIP -->
+    <footer class="status-strip">
+      <span id="app-version">__PHANTOM_VERSION__</span>
+      <div id="takes"></div>
+    </footer>
+  </div>
+
+  <!-- DECK TEMPLATE -->
+  <template id="deck-tpl">
+    <article class="deck">
+      <div class="deck-head">
+        <span class="deck-id">A</span>
+        <div class="deck-title-wrap">
+          <h2>Load a track</h2>
+          <div class="deck-sub">
+            <span class="orig-bpm">— BPM</span>
+            <span class="key-pill">—</span>
+            <span class="time-readout">00:00 / 00:00</span>
+          </div>
+        </div>
+        <div class="deck-metrics">
+          <span class="bpm-readout">—</span>
+          <button type="button" data-act="load">＋ Import</button>
+        </div>
+      </div>
+      <canvas class="overview"></canvas>
+      <input type="file" accept="audio/*" hidden>
+      <fieldset disabled>
+        <div class="deck-body">
+          <div class="deck-controls">
+            <div class="row">
+              <button type="button" class="btn-play" data-act="play">▶ PLAY</button>
+              <button type="button" class="btn-cue" data-act="cue">CUE</button>
+              <button type="button" data-act="set">SET</button>
+              <button type="button" data-act="stop">■</button>
+              <button type="button" class="btn-sync" data-act="match">SYNC</button>
+              <button type="button" class="btn-slip" data-act="slip" aria-pressed="false">SLIP</button>
+            </div>
+            <div class="row">
+              <button type="button" class="btn-mt" data-act="mt" aria-pressed="false">MT</button>
+              <button type="button" class="btn-pfl" data-act="pfl" aria-pressed="false">PFL</button>
+              <button type="button" data-act="loop">LOOP 4</button>
+              <button type="button" data-act="in">IN</button>
+              <button type="button" data-act="out">OUT</button>
+              <div class="grid-nudge">
+                <button type="button" data-act="grid-l" title="Nudge grid left">◀</button>
+                <button type="button" data-act="grid-r" title="Nudge grid right">▶</button>
+              </div>
+            </div>
+            <div class="row">
+              <button type="button" data-act="back">◀ 4B</button>
+              <button type="button" data-act="next">4B ▶</button>
+            </div>
+            <div class="pad-bar">
+              <select data-act="pad-mode" aria-label="Pad mode">
+                <option value="cue" selected>CUES</option>
+                <option value="loop">LOOPS</option>
+                <option value="roll">ROLL</option>
+                <option value="jump">JUMP</option>
+                <option value="fx">FX</option>
+                <option value="sampler">SMPL</option>
+              </select>
+            </div>
+            <div class="pads"></div>
+          </div>
+          <div class="jog-col">
+            <div class="jog" tabindex="0" role="slider" aria-label="Jog platter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div class="steel"></div>
+              <div class="strobe"></div>
+              <div class="record-face"></div>
+              <div class="needle"><i></i></div>
+              <em>
+                <img src="/assets/Phantom_Emblem.svg" alt="PHANTOM" draggable="false">
+                <b class="jog-bpm">—.—</b>
+                <span class="jog-info">BPM</span>
+                <div class="cue-ticks"></div>
+              </em>
+              <i></i>
+            </div>
+            <div class="platter-actions">
+              <button type="button" data-act="vinyl" aria-pressed="true">Vinyl</button>
+              <button type="button" data-act="expand">Expand</button>
+            </div>
+            <div class="pitch-row">
+              <button type="button" data-act="reset" title="Reset tempo">0%</button>
+              <input data-act="tempo" type="range" min="50" max="150" value="100" aria-label="Tempo">
+              <span class="pitch-lbl">100.0%</span>
+            </div>
+          </div>
+        </div>
+      </fieldset>
+    </article>
+  </template>
+
+  <script type="module" src="/studio.js"></script>
+  <script type="module" src="/performance-ui.js"></script>
+  <script type="module" src="/concert-ui.js"></script>
+</body>
+</html>

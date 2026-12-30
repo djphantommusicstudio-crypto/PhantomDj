@@ -1,0 +1,51 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 20, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "linux-release",
+      "displayName": "Linux Native Qt 6.8 (Ninja Release)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build/native_app_linux",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "windows-msvc",
+      "displayName": "Windows 10/11 x64 Qt 6.8 (MSVC 2022 / WASAPI)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build/native_app_windows_x64",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_PREFIX_PATH": "$env{QT6_WIN_DIR}",
+        "DJFILA_LIBAV": "ON"
+      }
+    },
+    {
+      "name": "macos-universal",
+      "displayName": "macOS Qt 6.8 (CoreAudio)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build/native_app_macos",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "arm64;x86_64",
+        "CMAKE_PREFIX_PATH": "$env{QT6_MACOS_DIR}"
+      }
+    },
+    {
+      "name": "android-arm64",
+      "displayName": "Android arm64-v8a Qt 6.8 (Requires Android SDK/NDK)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build/native_app_android_arm64",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_TOOLCHAIN_FILE": "$env{ANDROID_NDK_ROOT}/build/cmake/android.toolchain.cmake",
+        "ANDROID_ABI": "arm64-v8a",
+        "ANDROID_PLATFORM": "android-28",
+        "QT_HOST_PATH": "$env{QT6_HOST_DIR}",
+        "CMAKE_PREFIX_PATH": "$env{QT6_ANDROID_ARM64_DIR}"
+      }
+    }
+  ]
+}

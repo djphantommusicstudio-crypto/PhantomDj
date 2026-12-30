@@ -1,0 +1,146 @@
+﻿<#
+.SYNOPSIS
+  PHANTOM — Reproducible Local Windows 10/11 x64 Native Release Build, Test & Packaging Script.
+.DESCRIPTION
+  Builds PHANTOM.exe (C++20 Phantom Core + Qt 6.8 QML + OpenSSL 3 + SQLite3 + FFmpeg)
+  using MSVC 2022 x64, deploys all Qt/QML/multimedia/WASAPI/runtime DLLs via windeployqt,
+  runs native regression tests and a clean-PATH startup verification, and produces:
+    - dist\PHANTOM-Portable-x64.zip
+    - dist\PHANTOM-Setup-x64.exe (via Inno Setup 6)
+    - dist\PHANTOM-Windows-x64.sha256
+    - dist\PHANTOM-Windows-x64.json
+.EXAMPLE
+  # From a "x64 Native Tools Command Prompt for VS 2022" or PowerShell with MSVC x64 loaded:
+  $env:QT6_WIN_DIR = "C:\Qt\6.8.3\msvc2022_64"
+  $env:VCPKG_ROOT  = "C:\vcpkg"
+  pwsh -File scripts\build-windows-x64.ps1
+#>
+
+[CmdletBinding()]
+param(
+  [string]$QtDir = $env:QT6_WIN_DIR,
+  [string]$VcpkgRoot = $env:VCPKG_ROOT,
+  [string]$InnoSetup = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+  [switch]$SkipTests
+)
+
+$ErrorActionPreference = "Stop"
+$Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$BuildDir = Join-Path $Root "build\native_app_windows_x64"
+$StageDir = Join-Path $Root "build\windows-stage\PHANTOM"
+$DistDir = Join-Path $Root "dist"
+
+Write-Host "=== 1. Preflight Toolchain Verification (Windows x64) ===" -ForegroundColor Cyan
+if (-not [Environment]::Is64BitOperatingSystem) { throw "Windows x64 host required." }
+if (-not $QtDir -or -not (Test-Path (Join-Path $QtDir "bin\windeployqt.exe"))) {
+  throw "Set -QtDir or QT6_WIN_DIR to Qt 6.8.x msvc2022_64 (missing bin\windeployqt.exe)."
+}
+foreach ($tool in @("cl", "cmake", "ninja")) {
+  if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+    throw "Required tool '$tool' not found in PATH. Run from VS 2022 x64 Native Tools Prompt."
+  }
+}
+
+$VcpkgInstalled = if ($VcpkgRoot) { Join-Path $VcpkgRoot "installed\x64-windows" } else { "" }
+$ToolchainArgs = @()
+if ($VcpkgRoot -and (Test-Path (Join-Path $VcpkgRoot "scripts\buildsystems\vcpkg.cmake"))) {
+  $ToolchainArgs += "-DCMAKE_TOOLCHAIN_FILE=$VcpkgRoot\scripts\buildsystems\vcpkg.cmake"
+  $ToolchainArgs += "-DVCPKG_TARGET_TRIPLET=x64-windows"
+}
+
+Write-Host "=== 2. Configure & Build Native PHANTOM.exe (MSVC 2022 x64 Release) ===" -ForegroundColor Cyan
+$PrefixPath = if ($VcpkgInstalled -and (Test-Path $VcpkgInstalled)) { "$QtDir;$VcpkgInstalled" } else { $QtDir }
+& cmake -S (Join-Path $Root "native_app") -B $BuildDir -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  "-DCMAKE_PREFIX_PATH=$PrefixPath" `
+  -DDJFILA_LIBAV=ON `
+  @ToolchainArgs
+if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
+
+& cmake --build $BuildDir
+if ($LASTEXITCODE -ne 0) { throw "Native Windows build failed." }
+
+$ExePath = Join-Path $BuildDir "PHANTOM.exe"
+if (-not (Test-Path $ExePath)) { throw "Expected executable not found at $ExePath" }
+
+if (-not $SkipTests) {
+  Write-Host "=== 3. Run Native C++20, Qt Integration, Phantom Link & Media Tests ===" -ForegroundColor Cyan
+  $env:PATH = "$QtDir\bin;$VcpkgInstalled\bin;$env:PATH"
+  & ctest --test-dir $BuildDir -R "djfila_qt_integration|djfila_phantom_link|djfila_media" --output-on-failure
+  if ($LASTEXITCODE -ne 0) { throw "Native Qt/Phantom Link/Media tests failed." }
+  & (Join-Path $BuildDir "native_core\djfila_audio_tests.exe")
+  if ($LASTEXITCODE -ne 0) { throw "Native C++20 audio/crypto suite failed." }
+}
+
+Write-Host "=== 4. Deploy Standalone PHANTOM Bundle via windeployqt ===" -ForegroundColor Cyan
+if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+Copy-Item $ExePath (Join-Path $StageDir "PHANTOM.exe")
+Copy-Item (Join-Path $Root "docs\THIRD_PARTY_LICENSES.txt") (Join-Path $StageDir "THIRD_PARTY_LICENSES.txt")
+
+& (Join-Path $QtDir "bin\windeployqt.exe") `
+  --release `
+  --compiler-runtime `
+  --qmldir (Join-Path $Root "native_app\qml") `
+  (Join-Path $StageDir "PHANTOM.exe")
+if ($LASTEXITCODE -ne 0) { throw "windeployqt failed." }
+
+# Bundle OpenSSL 3, SQLite3 & FFmpeg x64 DLLs from vcpkg/build dir so clean Windows PCs need zero dev tools
+if ($VcpkgInstalled -and (Test-Path (Join-Path $VcpkgInstalled "bin"))) {
+  Get-ChildItem (Join-Path $VcpkgInstalled "bin\*.dll") | Copy-Item -Destination $StageDir -Force
+}
+
+Write-Host "=== 5. Clean-Environment Standalone Startup Verification ===" -ForegroundColor Cyan
+$SavedPath = $env:PATH
+try {
+  $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+  $env:QT_QPA_PLATFORM = "offscreen"
+  & (Join-Path $StageDir "PHANTOM.exe") --check-startup
+  if ($LASTEXITCODE -ne 0) { throw "Standalone PHANTOM.exe --check-startup failed with clean PATH (missing DLL!)." }
+} finally {
+  $env:PATH = $SavedPath
+  Remove-Item Env:\QT_QPA_PLATFORM -ErrorAction SilentlyContinue
+}
+
+Write-Host "=== 6. Package Portable ZIP & Offline Inno Setup Installer ===" -ForegroundColor Cyan
+New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
+$PortableZip = Join-Path $DistDir "PHANTOM-Portable-x64.zip"
+if (Test-Path $PortableZip) { Remove-Item -Force $PortableZip }
+Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $PortableZip -CompressionLevel Optimal
+
+$SetupExe = Join-Path $DistDir "PHANTOM-Setup-x64.exe"
+if (Test-Path $InnoSetup) {
+  & $InnoSetup (Join-Path $Root "scripts\windows\phantom-setup.iss")
+  if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
+} else {
+  Write-Warning "Inno Setup 6 (ISCC.exe) not found at '$InnoSetup' — Portable ZIP built, Setup EXE skipped."
+}
+
+Write-Host "=== 7. Generate SHA-256 Checksums & Version Metadata ===" -ForegroundColor Cyan
+$Artifacts = @()
+$HashLines = @()
+foreach ($file in @($SetupExe, $PortableZip)) {
+  if (Test-Path $file) {
+    $h = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()
+    $fi = Get-Item $file
+    $HashLines += "$h  dist/$($fi.Name)"
+    $Artifacts += [ordered]@{
+      file = $fi.Name
+      bytes = $fi.Length
+      sha256 = $h
+    }
+  }
+}
+$HashLines | Set-Content -Encoding ascii (Join-Path $DistDir "PHANTOM-Windows-x64.sha256")
+([ordered]@{
+  name = "PHANTOM"
+  tagline = "Command the Sound."
+  version = "0.7.0"
+  build = 109
+  platform = "windows-x64"
+  builtAtUtc = (Get-Date).ToUniversalTime().ToString("o")
+  artifacts = $Artifacts
+} | ConvertTo-Json -Depth 4) | Set-Content -Encoding utf8 (Join-Path $DistDir "PHANTOM-Windows-x64.json")
+
+Write-Host "DONE. Verified Windows x64 artifacts in $DistDir:" -ForegroundColor Green
+$HashLines | ForEach-Object { Write-Host "  $_" }

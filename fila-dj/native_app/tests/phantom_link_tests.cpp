@@ -1,0 +1,344 @@
+#include "phantom_link.hpp"
+#include "studio_backend.hpp"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QProcess>
+#include <QSignalSpy>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QtTest/QtTest>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <iostream>
+
+class PhantomLinkTests : public QObject {
+  Q_OBJECT
+
+private slots:
+  void initTestCase() {
+    QStandardPaths::setTestModeEnabled(true);
+    QCoreApplication::setApplicationName(
+        QStringLiteral("PhantomLinkTest-%1").arg(QCoreApplication::applicationPid()));
+  }
+
+  void init() {
+    QCoreApplication::setApplicationName(
+        QStringLiteral("PhantomLinkTest-%1-%2")
+            .arg(QCoreApplication::applicationPid())
+            .arg(QTest::currentTestFunction()));
+  }
+
+  void testPairingSecurityRateLimitAndRevocation() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    djfila::StudioBackend host;
+    QVERIFY(host.loadDemoTracks());
+    // Load Deck C with real audio so authoritative readiness guard allows Controller 2 playback
+    std::vector<float> deckCBuf(48000, 0.25f);
+    host.audioEngine().loadDeckBuffer(2, deckCBuf, deckCBuf, 124.0f);
+    host.linkStartHost(static_cast<int>(djfila::LinkOperatingMode::RemoteController),
+                       QStringLiteral("PHANTOM Booth"), 0, false);
+
+    QTRY_VERIFY_WITH_TIMEOUT(host.linkState().value("tcpPort").toInt() > 0, 3000);
+    const auto st = host.linkState();
+    const auto pairing = host.linkPairingInfo();
+    const int port = st.value("tcpPort").toInt();
+    const QString pin = pairing.value("pin").toString();
+    const QString uri = pairing.value("uri").toString();
+    const QString hostFp = st.value("fingerprint").toString();
+
+    QCOMPARE(pin.size(), 6);
+    QVERIFY(pairing.value("qrSize").toInt() >= 29);
+    const auto parsed = djfila::PhantomLinkService::parseQrUri(uri);
+    QCOMPARE(parsed.value("port").toInt(), port);
+    QCOMPARE(parsed.value("pin").toString(), pin);
+    QCOMPARE(parsed.value("fp").toString(), hostFp);
+
+    // 1. Host fingerprint mismatch MUST abort connection cleanly
+    djfila::PhantomLinkService badFpClient(tmp.filePath("badfp.sqlite"), QStringLiteral("BadFpPhone"));
+    QSignalSpy badFpNotice(&badFpClient, &djfila::PhantomLinkService::linkNotice);
+    badFpClient.connectManual(QStringLiteral("127.0.0.1"), static_cast<quint16>(port), pin,
+                              QStringLiteral("FFFF-FFFF-FFFF-FFFF"), 1);
+    QTRY_VERIFY_WITH_TIMEOUT(!badFpNotice.isEmpty(), 3000);
+    QVERIFY(badFpNotice.first().first().toString().contains(QStringLiteral("mismatch"), Qt::CaseInsensitive));
+    QVERIFY(host.linkConnectedControllers().isEmpty());
+
+    // 2. Invalid PIN rate limiting (5 failures -> 60s lockout)
+    djfila::PhantomLinkService bruteClient(tmp.filePath("brute.sqlite"), QStringLiteral("BrutePhone"));
+    QSignalSpy bruteNotice(&bruteClient, &djfila::PhantomLinkService::linkNotice);
+    const QString wrongPin = (pin == QStringLiteral("000000")) ? QStringLiteral("999999") : QStringLiteral("000000");
+    bool sawRateLimited = false;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+      const int prevCount = bruteNotice.count();
+      bruteClient.connectManual(QStringLiteral("127.0.0.1"), static_cast<quint16>(port), wrongPin, hostFp, 1);
+      QTRY_VERIFY_WITH_TIMEOUT(bruteNotice.count() > prevCount, 3000);
+      const QString msg = bruteNotice.last().first().toString();
+      if (msg.contains(QStringLiteral("RATE_LIMITED"))) {
+        sawRateLimited = true;
+        break;
+      }
+    }
+    QVERIFY2(sawRateLimited, "Expected RATE_LIMITED lockout after 5 invalid PIN attempts");
+
+    // 3. Valid pairing from fresh host (so rate limiter table is clean) + trusted revocation
+    djfila::StudioBackend host2;
+    QVERIFY(host2.loadDemoTracks());
+    host2.linkStartHost(static_cast<int>(djfila::LinkOperatingMode::RemoteController),
+                        QStringLiteral("PHANTOM Main"), 0, false);
+    QTRY_VERIFY_WITH_TIMEOUT(host2.linkState().value("tcpPort").toInt() > 0, 3000);
+    const int port2 = host2.linkState().value("tcpPort").toInt();
+    const QString pin2 = host2.linkPairingInfo().value("pin").toString();
+    const QString fp2 = host2.linkState().value("fingerprint").toString();
+
+    djfila::PhantomLinkService goodClient(tmp.filePath("good.sqlite"), QStringLiteral("PixelDJ"));
+    goodClient.connectManual(QStringLiteral("127.0.0.1"), static_cast<quint16>(port2), pin2, fp2, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(goodClient.status().value("state").toInt(),
+                              static_cast<int>(djfila::LinkConnectionState::Connected), 4000);
+    QTRY_COMPARE_WITH_TIMEOUT(host2.linkConnectedControllers().size(), 1, 3000);
+
+    const QString clientDevId = host2.linkConnectedControllers().first().toMap().value("deviceId").toString();
+    QVERIFY(!clientDevId.isEmpty());
+
+    // Revoke access -> disconnects immediately and blocks future reconnects
+    QSignalSpy revokedNotice(&goodClient, &djfila::PhantomLinkService::linkNotice);
+    host2.linkRevokeDevice(clientDevId);
+    QTRY_COMPARE_WITH_TIMEOUT(host2.linkConnectedControllers().size(), 0, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(!revokedNotice.isEmpty(), 3000);
+
+    const int beforeRetry = revokedNotice.count();
+    goodClient.connectManual(QStringLiteral("127.0.0.1"), static_cast<quint16>(port2), pin2, fp2, 1);
+    QTRY_VERIFY_WITH_TIMEOUT(revokedNotice.count() > beforeRetry, 3000);
+    QVERIFY(revokedNotice.last().first().toString().contains(QStringLiteral("REVOKED")));
+    QCOMPARE(host2.linkConnectedControllers().size(), 0);
+  }
+
+  void testExplicitApprovalAndCollaborativeOwnership() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    djfila::StudioBackend host;
+    QVERIFY(host.loadDemoTracks());
+    // Load Deck C with real audio so authoritative readiness guard allows Controller 2 playback
+    std::vector<float> deckCBuf(48000, 0.25f);
+    host.audioEngine().loadDeckBuffer(2, deckCBuf, deckCBuf, 124.0f);
+    // Start in Collaborative mode with explicit host approval required
+    host.linkStartHost(static_cast<int>(djfila::LinkOperatingMode::Collaborative),
+                       QStringLiteral("PHANTOM Collab"), 0, true);
+    QTRY_VERIFY_WITH_TIMEOUT(host.linkState().value("tcpPort").toInt() > 0, 3000);
+    const int port = host.linkState().value("tcpPort").toInt();
+    const QString pin = host.linkPairingInfo().value("pin").toString();
+    const QString fp = host.linkState().value("fingerprint").toString();
+
+    djfila::PhantomLinkService c1(tmp.filePath("c1.sqlite"), QStringLiteral("Controller-AB"));
+    djfila::PhantomLinkService c2(tmp.filePath("c2.sqlite"), QStringLiteral("Controller-CD"));
+
+    c1.connectManual(QStringLiteral("127.0.0.1"), static_cast<quint16>(port), pin, fp, 3);
+    QTRY_COMPARE_WITH_TIMEOUT(host.linkPendingApprovals().size(), 1, 3000);
+    const QString id1 = host.linkPendingApprovals().first().toMap().value("deviceId").toString();
+    // Approve Controller 1 for Decks A & B (mask 0x03)
+    host.linkApprovePending(id1, 0x03, true, true, false);
+    QTRY_COMPARE_WITH_TIMEOUT(c1.status().value("state").toInt(),
+                              static_cast<int>(djfila::LinkConnectionState::Connected), 3000);
+
+    c2.connectManual(QStringLiteral("127.0.0.1"), static_cast<quint16>(port), pin, fp, 3);
+    QTRY_COMPARE_WITH_TIMEOUT(host.linkPendingApprovals().size(), 1, 3000);
+    const QString id2 = host.linkPendingApprovals().first().toMap().value("deviceId").toString();
+    // Approve Controller 2 for Decks C & D (mask 0x0C)
+    host.linkApprovePending(id2, 0x0C, false, true, false);
+    QTRY_COMPARE_WITH_TIMEOUT(c2.status().value("state").toInt(),
+                              static_cast<int>(djfila::LinkConnectionState::Connected), 3000);
+    QCOMPARE(host.linkConnectedControllers().size(), 2);
+
+    // Controller 1 starts Deck A (owned) -> succeeds
+    c1.sendCommand({{"id", 0}, {"op", "play"}, {"value", 1}});
+    QTRY_VERIFY_WITH_TIMEOUT(host.state(0).value("playing").toBool(), 2000);
+
+    // Controller 2 tries to stop Deck A (owned by Controller 1!) -> MUST be rejected
+    QSignalSpy c2Err(&c2, &djfila::PhantomLinkService::linkNotice);
+    c2.sendCommand({{"id", 0}, {"op", "play"}, {"value", 0}});
+    QTRY_VERIFY_WITH_TIMEOUT(!c2Err.isEmpty(), 2000);
+    QVERIFY(c2Err.last().first().toString().contains(QStringLiteral("ERR_DECK_OWNED")));
+    QVERIFY(host.state(0).value("playing").toBool()); // Uninterrupted!
+
+    // Controller 2 starts Deck C (its assigned deck) -> succeeds
+    c2.sendCommand({{"id", 2}, {"op", "play"}, {"value", 1}});
+    QTRY_VERIFY_WITH_TIMEOUT(host.state(2).value("playing").toBool(), 2000);
+
+    // Controller 2 tries mixer crossfade when allowMixer == false -> MUST be rejected
+    const int errBefore = c2Err.count();
+    c2.sendCommand({{"id", 4}, {"op", "level"}, {"k", 0}, {"value", 0.9}});
+    QTRY_VERIFY_WITH_TIMEOUT(c2Err.count() > errBefore, 2000);
+    QVERIFY(c2Err.last().first().toString().contains(QStringLiteral("ERR_MIXER_DENIED")));
+    QVERIFY(std::abs(host.value(0) - 0.5) < 1e-4);
+
+    // Disconnecting Controller 1 leaves Controller 2 operational and Deck A still playing!
+    c1.stopSession();
+    QTRY_COMPARE_WITH_TIMEOUT(host.linkConnectedControllers().size(), 1, 3000);
+    QVERIFY(host.state(0).value("playing").toBool());
+    c2.sendCommand({{"id", 2}, {"op", "play"}, {"value", 0}});
+    QTRY_VERIFY_WITH_TIMEOUT(!host.state(2).value("playing").toBool(), 2000);
+  }
+
+  void testJogScratchSlipStaleRejectionAndDisconnectSafety() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    djfila::StudioBackend host;
+    QVERIFY(host.loadDemoTracks());
+    // Load Deck C with real audio so authoritative readiness guard allows Controller 2 playback
+    std::vector<float> deckCBuf(48000, 0.25f);
+    host.audioEngine().loadDeckBuffer(2, deckCBuf, deckCBuf, 124.0f);
+    host.perform({{"id", 0}, {"op", "slip"}, {"value", 1}});
+    host.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    QVERIFY(host.state(0).value("playing").toBool());
+    QVERIFY(host.state(0).value("slipMode").toBool());
+
+    auto& io = host.audioIo();
+    io.startStream(256, 2);
+
+    host.linkStartHost(static_cast<int>(djfila::LinkOperatingMode::RemoteController),
+                       QStringLiteral("PHANTOM Scratch"), 0, false);
+    QTRY_VERIFY_WITH_TIMEOUT(host.linkState().value("tcpPort").toInt() > 0, 3000);
+    const int port = host.linkState().value("tcpPort").toInt();
+    const QString pin = host.linkPairingInfo().value("pin").toString();
+    const QString fp = host.linkState().value("fingerprint").toString();
+
+    djfila::PhantomLinkService client(tmp.filePath("scratch.sqlite"), QStringLiteral("ScratchPhone"));
+    client.connectManual(QStringLiteral("127.0.0.1"), static_cast<quint16>(port), pin, fp, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(client.status().value("state").toInt(),
+                              static_cast<int>(djfila::LinkConnectionState::Connected), 3000);
+
+    // Advance playhead slightly so reverse scratching moves cleanly backward
+    host.audioEngine().deck(0).playhead = 48000.0;
+    const double startFrame = host.audioEngine().deck(0).playhead;
+
+    // Send timestamped reverse scratch gesture (ts = 200000)
+    client.sendJogEvent(0, true, -2.0, 0.0, 200000);
+    QTRY_VERIFY_WITH_TIMEOUT(host.audioEngine().deck(0).scratching, 2000);
+    QVERIFY(std::abs(host.audioEngine().deck(0).scratchVelocity - (-2.0f)) < 1e-4f);
+
+    // Render 4 audio blocks while scratching backward -> actual native playhead MUST move backward!
+    for (int i = 0; i < 4; ++i) {
+      const QByteArray blk = io.read(256 * 2 * sizeof(float));
+      QCOMPARE(blk.size(), static_cast<qsizetype>(256 * 2 * sizeof(float)));
+    }
+    QVERIFY2(host.audioEngine().deck(0).playhead < startFrame,
+             "Expected real native reverse playhead movement during scratch");
+
+    // Stale out-of-order gesture (ts = 100000 < 200000) MUST be ignored!
+    client.sendJogEvent(0, true, 3.0, 0.0, 100000);
+    QTest::qWait(80);
+    QVERIFY(std::abs(host.audioEngine().deck(0).scratchVelocity - (-2.0f)) < 1e-4f);
+
+    // Abrupt disconnect mid-scratch -> host MUST safely release scratch & keep playback alive!
+    client.stopSession();
+    QTRY_VERIFY_WITH_TIMEOUT(!host.audioEngine().deck(0).scratching, 2000);
+    QVERIFY(host.state(0).value("playing").toBool());
+    QCOMPARE(io.editConflicts.load(), quint64(0));
+
+    // Reconnect using saved trusted Ed25519 identity with empty PIN -> zero-PIN reconnect works!
+    client.connectManual(QStringLiteral("127.0.0.1"), static_cast<quint16>(port), QString(), fp, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(client.status().value("state").toInt(),
+                              static_cast<int>(djfila::LinkConnectionState::Connected), 3000);
+
+    io.stopStream();
+  }
+
+  void testAuthorizedLibraryBrowseSafeTransferAndLoopbackLatency() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString musicDir = tmp.filePath("music");
+    QVERIFY(QDir().mkpath(musicDir));
+    const QString wavPath = QDir(musicDir).filePath("phantom_fixture.wav");
+    QCOMPARE(QProcess::execute(QStringLiteral("ffmpeg"),
+                               {QStringLiteral("-nostdin"), QStringLiteral("-v"), QStringLiteral("error"),
+                                QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
+                                QStringLiteral("sine=frequency=330:duration=2:sample_rate=48000"), wavPath}),
+             0);
+
+    djfila::StudioBackend host;
+    QSignalSpy scanSpy(&host, &djfila::StudioBackend::catalogChanged);
+    host.scanFolder(QUrl::fromLocalFile(musicDir));
+    QTRY_VERIFY_WITH_TIMEOUT(scanSpy.count() >= 1 && !host.libraryEntries().isEmpty(), 5000);
+
+    host.linkStartHost(static_cast<int>(djfila::LinkOperatingMode::RemoteController),
+                       QStringLiteral("PHANTOM LibHost"), 0, false);
+    QTRY_VERIFY_WITH_TIMEOUT(host.linkState().value("tcpPort").toInt() > 0, 3000);
+    const int port = host.linkState().value("tcpPort").toInt();
+    const QString pin = host.linkPairingInfo().value("pin").toString();
+    const QString fp = host.linkState().value("fingerprint").toString();
+
+    djfila::PhantomLinkService client(tmp.filePath("libclient.sqlite"), QStringLiteral("LibPhone"));
+    client.connectManual(QStringLiteral("127.0.0.1"), static_cast<quint16>(port), pin, fp, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(client.status().value("state").toInt(),
+                              static_cast<int>(djfila::LinkConnectionState::Connected), 3000);
+
+    // 1. Authorized library browse
+    QSignalSpy libSpy(&client, &djfila::PhantomLinkService::remoteLibraryReceived);
+    client.requestLibraryBrowse(QStringLiteral("phantom_fixture"), 0, 20);
+    QTRY_VERIFY_WITH_TIMEOUT(!libSpy.isEmpty(), 3000);
+    const auto items = libSpy.first().at(0).toList();
+    QCOMPARE(items.size(), 1);
+    const QString catalogPath = items.first().toMap().value("path").toString();
+    QVERIFY(catalogPath.endsWith(QStringLiteral("phantom_fixture.wav")));
+
+    // 2. Remote track load onto Host Deck B
+    QSignalSpy loadedSpy(&host, &djfila::StudioBackend::loaded);
+    client.requestTrackLoad(1, catalogPath);
+    QTRY_VERIFY_WITH_TIMEOUT(!loadedSpy.isEmpty(), 8000);
+    QCOMPARE(loadedSpy.first().at(0).toInt(), 1);
+
+    // 3. Unauthorized transfer & path traversal MUST be rejected
+    QSignalSpy noticeSpy(&client, &djfila::PhantomLinkService::linkNotice);
+    client.requestTrackTransfer(QStringLiteral("/etc/passwd"), tmp.filePath("dl"));
+    QTRY_VERIFY_WITH_TIMEOUT(!noticeSpy.isEmpty(), 3000);
+    QVERIFY(noticeSpy.last().first().toString().contains(QStringLiteral("TRANSFER_DENIED")));
+
+    // Grant transfer permission -> still rejects non-catalog path traversal!
+    const QString clientId = host.linkConnectedControllers().first().toMap().value("deviceId").toString();
+    host.linkAssignController(clientId, 0x0F, true, true, true);
+    QTest::qWait(80);
+    const int nBefore = noticeSpy.count();
+    client.requestTrackTransfer(QStringLiteral("/etc/passwd"), tmp.filePath("dl"));
+    QTRY_VERIFY_WITH_TIMEOUT(noticeSpy.count() > nBefore, 3000);
+    QVERIFY(noticeSpy.last().first().toString().contains(QStringLiteral("TRANSFER_DENIED")));
+
+    // Authorized catalog file transfer -> completes with verified SHA-256!
+    QSignalSpy xferSpy(&client, &djfila::PhantomLinkService::transferCompleted);
+    client.requestTrackTransfer(catalogPath, tmp.filePath("dl"));
+    QTRY_VERIFY_WITH_TIMEOUT(!xferSpy.isEmpty(), 5000);
+    QVERIFY(xferSpy.first().at(2).toBool());
+    const QString savedPath = xferSpy.first().at(0).toString();
+    QCOMPARE(QFileInfo(savedPath).size(), QFileInfo(wavPath).size());
+
+    // 4. Loopback latency & sustained control telemetry measurement
+    auto& io = host.audioIo();
+    io.startStream(256, 2);
+    for (int i = 0; i < 60; ++i) {
+      client.sendContinuousControl({{"op", "level"}, {"id", 4}, {"k", 0}, {"value", 0.2 + 0.01 * (i % 50)}});
+      io.read(256 * 2 * sizeof(float));
+      QTest::qWait(10);
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(client.latencyMetrics().value("samples").toInt() >= 2, 3000);
+    const auto lat = client.latencyMetrics();
+    std::cout << "[PHANTOM-LINK-LOOPBACK] samples=" << lat.value("samples").toInt()
+              << " median=" << lat.value("medianMs").toDouble() << " ms"
+              << " p95=" << lat.value("p95Ms").toDouble() << " ms"
+              << " p99=" << lat.value("p99Ms").toDouble() << " ms"
+              << " jitter=" << lat.value("jitterMs").toDouble() << " ms"
+              << " loss=" << lat.value("lossPercent").toDouble() << "%"
+              << " quality=" << lat.value("quality").toString().toStdString()
+              << " hostEditConflicts=" << io.editConflicts.load() << "\n";
+    QCOMPARE(io.editConflicts.load(), quint64(0));
+    QVERIFY(lat.value("medianMs").toDouble() < 50.0);
+    io.stopStream();
+  }
+};
+
+QTEST_MAIN(PhantomLinkTests)
+#include "phantom_link_tests.moc"

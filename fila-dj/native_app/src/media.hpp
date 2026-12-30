@@ -1,0 +1,45 @@
+#pragma once
+#include "djfila/audio_engine.hpp"
+#include <QVariantMap>
+#include <thread>
+#include <mutex>
+#ifdef DJFILA_HAS_LIBAV
+#include "local_decoder.hpp"
+#endif
+
+namespace djfila {
+class Media final : public PlaybackSource {
+ public:
+  static constexpr size_t chunk = 8 * 48000;
+  explicit Media(QString file) : path(std::move(file)) {}
+  static QVariantMap probe(const QString& path);
+  bool prepare();
+  size_t frames() const noexcept override { return length.load(); }
+  bool sample(size_t, float, float&, float&) noexcept override;
+  QString path;
+  QVariantMap tags;
+  std::vector<float> left, right;
+  std::atomic_uint64_t stalls{}, failures{};
+  void start();
+  QString waveform() const { std::lock_guard lock(waveMutex); return wave; }
+ private:
+  mutable std::mutex waveMutex;
+  QString wave;
+ private:
+  struct Slot {
+    std::atomic_flag busy{};
+    size_t index = SIZE_MAX;
+    std::vector<float> pcm = std::vector<float>((chunk+1)*2);
+  };
+  std::array<Slot,3> slots_;
+  std::atomic_size_t length{}, requested{};
+  bool fill(size_t);
+#ifdef DJFILA_HAS_LIBAV
+  std::unique_ptr<LocalDecoder> decoder;
+  qint64 nextFrame{-1};
+  std::array<float,2> overlap{};
+  std::vector<float> scratch;
+#endif
+  std::jthread worker;
+};
+}

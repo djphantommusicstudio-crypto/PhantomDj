@@ -1,0 +1,86 @@
+name: PHANTOM Windows x64 Native Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: phantom-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-x64:
+    name: Build, Test & Package Windows x64 (MSVC 2022 + Qt 6.8.3)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: .
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC 2022 x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Qt 6.8.3 (win64_msvc2022_64 + qtmultimedia)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+          modules: 'qtmultimedia'
+          cache: 'true'
+
+      - name: Cache vcpkg native dependencies (OpenSSL, SQLite3, FFmpeg)
+        uses: actions/cache@v4
+        with:
+          path: build/vcpkg_installed
+          key: vcpkg-x64-win-${{ hashFiles('vcpkg.json') }}
+
+      - name: Setup toolchain and install vcpkg dependencies
+        env:
+          QT6_WIN_DIR: ${{ env.Qt6_DIR }}
+          VCPKG_ROOT: ${{ env.VCPKG_INSTALLATION_ROOT }}
+        run: |
+          pwsh -File scripts\setup-windows.ps1
+
+      - name: Configure and build PHANTOM.exe (Release)
+        env:
+          QT6_WIN_DIR: ${{ env.Qt6_DIR }}
+          VCPKG_ROOT: ${{ env.VCPKG_INSTALLATION_ROOT }}
+        run: |
+          pwsh -File scripts\build-windows.ps1 -Config Release
+
+      - name: Run automated native C++20, Qt, Phantom Link & Media tests
+        env:
+          QT6_WIN_DIR: ${{ env.Qt6_DIR }}
+          VCPKG_ROOT: ${{ env.VCPKG_INSTALLATION_ROOT }}
+        run: |
+          pwsh -File scripts\test-windows.ps1
+
+      - name: Package Portable ZIP and Offline Setup EXE (private CI artifacts only)
+        env:
+          QT6_WIN_DIR: ${{ env.Qt6_DIR }}
+          VCPKG_ROOT: ${{ env.VCPKG_INSTALLATION_ROOT }}
+        run: |
+          pwsh -File scripts\package-windows.ps1
+
+      - name: Upload Windows x64 workflow artifacts (no public release published)
+        uses: actions/upload-artifact@v4
+        with:
+          name: phantom-windows-x64-${{ github.sha }}
+          path: |
+            dist/PHANTOM-Portable-x64.zip
+            dist/PHANTOM-Setup-x64.exe
+            dist/PHANTOM-Windows-x64.sha256
+            dist/PHANTOM-Windows-x64.json
+          if-no-files-found: error
+          retention-days: 14

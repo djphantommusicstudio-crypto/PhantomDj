@@ -1,0 +1,55 @@
+# Build artifacts & CMake outputs
+build/
+out/
+CMakeUserPresets.json
+.cmake/
+*.obj
+*.o
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+
+# Packaged release archives & installers
+dist/*.exe
+dist/*.zip
+dist/*.tar.gz
+dist/*.apk
+dist/*.aab
+dist/*.dmg
+dist/*.AppImage
+
+# Dependencies & caches
+node_modules/
+vcpkg_installed/
+.cache/
+.qmake.stash
+*.autosave
+
+# Android & signing secrets (NEVER commit credentials or keystores)
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+.env
+.env.*
+local.properties
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local runtime recordings / temp test outputs
+recordings/
+*.wav.tmp

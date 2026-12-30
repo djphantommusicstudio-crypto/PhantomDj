@@ -1,0 +1,991 @@
+/* PHANTOM Performance UI/UX Skin
+   Obsidian Black (#090B13), Electric Violet (#9B6DFF) & Titanium White (#F1F3F7)
+   with Cyan Deck A / Amber Deck B identities, Spectre SVG center platters,
+   non-obscured BPM/status/time pills, segmented LED VU meters, and clean layout. */
+
+:root,
+body[data-theme="electric"] {
+  --bg: #090B13;
+  --panel: #111422;
+  --panel-2: #15192B;
+  --well: #080A12;
+  --border: #252B42;
+  --border-hi: #3A4366;
+  --btn-bg: #1A1F33;
+  --play-blue: #1469ad;
+  --play-blue-hi: #1d86d8;
+  --pad-a-top-bdr: #dfb034;
+  --pad-a-bot-bdr: #9B6DFF;
+  --pad-b-top-edge-bdr: #ec434a;
+  --pad-b-top-mid-bdr: #e38231;
+  --pad-b-bot-bdr: #9B6DFF;
+  --key-a-bg: #9B6DFF;
+  --key-b-bg: #e77721;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+#demo-load {
+  background: linear-gradient(180deg, #9B6DFF 0%, #6D3FE0 100%);
+  border-color: #C4A6FF;
+  color: #F1F3F7;
+  font-weight: 700;
+}
+
+/* ==========================================================================
+   PHANTOM SIGNATURE OBSIDIAN PLATTER WITH CENTERED SPECTRE SVG EMBLEM
+   ========================================================================== */
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog {
+  background: conic-gradient(var(--light) var(--position), #1E2438 0);
+  border: 2px solid #2A314A;
+  box-shadow:
+    0 0 26px color-mix(in srgb, var(--c) 32%, transparent),
+    0 8px 22px rgba(0, 0, 0, 0.82);
+}
+
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog .steel {
+  inset: 0.6%;
+  background: conic-gradient(
+    from -20deg,
+    #1B2032, #3A4361 18%, #151929 36%, #313954 54%, #171B2C 74%, #3D4766 90%, #1B2032
+  );
+  box-shadow: inset 0 1px 2px rgba(241, 243, 247, 0.22), inset 0 -2px 4px rgba(0, 0, 0, 0.7);
+}
+
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog .strobe {
+  inset: 3.2%;
+  background: conic-gradient(from 0deg, var(--light) var(--position), #28304A 0);
+  border: 1.5px solid #090B13;
+  opacity: 0.95;
+}
+
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog .record-face {
+  inset: 6.5%;
+  border: 2px solid color-mix(in srgb, var(--light) 55%, #252B42);
+  background:
+    repeating-radial-gradient(circle at center, rgba(241, 243, 247, 0.04) 0 1px, transparent 1px 4px),
+    radial-gradient(circle at 50% 42%, #15192B 0%, #090B13 68%, #05060B 100%);
+  box-shadow:
+    inset 0 2px 10px rgba(0, 0, 0, 0.72),
+    0 0 0 1px rgba(9, 11, 19, 0.9);
+}
+
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog .record-face:after {
+  inset: -3%;
+  border: 2px solid var(--light);
+  box-shadow: 0 0 12px var(--light);
+  opacity: calc(var(--led, 0.6) * 0.78);
+}
+
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog em {
+  inset: 7.5%;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6% 5% 6.5%;
+  gap: 0;
+}
+
+/* Crisp Spectre SVG emblem centered in the vinyl spindle zone without blocking BPM/time */
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog em img {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 38%;
+  height: 38%;
+  opacity: 0.94;
+  filter: drop-shadow(0 0 8px rgba(155, 109, 255, 0.42));
+  z-index: 1;
+}
+
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog .jog-info {
+  order: -2;
+  color: #9099B0;
+  font-family: inherit;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  font-size: clamp(6.5px, 6.2cqw, 10px);
+  z-index: 3;
+}
+
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog em b.jog-bpm {
+  order: -1;
+  color: #F1F3F7;
+  background: rgba(9, 11, 19, 0.84);
+  border: 1px solid color-mix(in srgb, var(--light) 48%, #252B42);
+  border-radius: 99px;
+  padding: 1px 8px;
+  font-family: inherit;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  font-size: clamp(12px, 14.5cqw, 24px);
+  line-height: 1.08;
+  margin-top: 1%;
+  z-index: 3;
+}
+
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog .live-time {
+  display: none !important;
+}
+
+/* Structured pitch (flanking Spectre emblem) & bottom playback status + elapsed/remaining timers */
+.pro-platter-meta {
+  display: none;
+}
+
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog .pro-platter-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  flex: 1;
+  margin-top: 2%;
+  z-index: 3;
+}
+
+.pro-platter-pitch {
+  display: flex;
+  width: 94%;
+  justify-content: space-between;
+  align-items: center;
+  font-size: clamp(6.5px, 7.2cqw, 11px);
+  font-weight: 700;
+  color: #9099B0;
+  margin-top: 6%;
+}
+
+.pro-platter-times {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  line-height: 1.08;
+  margin-top: auto;
+  padding: 2px 7px;
+  border-radius: 8px;
+  background: rgba(9, 11, 19, 0.86);
+  border: 1px solid rgba(37, 43, 66, 0.9);
+}
+
+.pro-platter-status {
+  font-size: clamp(6px, 6cqw, 9px);
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: #9099B0;
+}
+
+.pro-platter-status.on {
+  color: #9B6DFF;
+}
+
+.pro-platter-elapsed {
+  font-size: clamp(7px, 7.6cqw, 12px);
+  font-weight: 700;
+  color: #F1F3F7;
+}
+
+.pro-platter-remain {
+  font-size: clamp(6.5px, 6.8cqw, 10.5px);
+  font-weight: 600;
+  color: #9099B0;
+}
+
+/* High-contrast Titanium White rotating playhead arm + obsidian/violet center pin */
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog .needle {
+  z-index: 2;
+}
+
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog .needle i {
+  left: 50%;
+  top: 5%;
+  width: 3.2%;
+  height: 20%;
+  transform: translateX(-50%);
+  border-radius: 99px;
+  background: #F1F3F7;
+  box-shadow: 0 0 8px var(--light);
+}
+
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog .needle::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 7%;
+  height: 7%;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: #090B13;
+  border: 1.5px solid #9B6DFF;
+  box-shadow: 0 0 6px rgba(155, 109, 255, 0.55);
+}
+
+body:not([data-finish="neon"]):not([data-finish="carbon"]) .deck .jog > i {
+  display: none;
+}
+
+/* ==========================================================================
+   TACTILE BUTTONS, KEY PILLS & PER-MODE PERFORMANCE PADS
+   ========================================================================== */
+#slot-a .key-pill,
+#slot-c .key-pill {
+  background: var(--key-a-bg);
+  color: #ffffff;
+  border-color: transparent;
+  font-weight: 800;
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+
+#slot-b .key-pill,
+#slot-d .key-pill {
+  background: var(--key-b-bg);
+  color: #ffffff;
+  border-color: transparent;
+  font-weight: 800;
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+
+.deck .deck-id {
+  cursor: pointer;
+}
+
+.deck .btn-play {
+  background: linear-gradient(180deg, var(--play-blue-hi) 0%, var(--play-blue) 100%);
+  color: #ffffff;
+  border-color: #369ef2;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 2px 6px rgba(0, 0, 0, 0.45);
+  border-radius: 999px;
+}
+
+.deck .btn-play.playing {
+  background: linear-gradient(180deg, #1ea0ff 0%, #0d6fc4 100%);
+  box-shadow: 0 0 14px rgba(20, 134, 232, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.deck .btn-cue,
+.deck .btn-sync,
+.deck [data-act="loop"] {
+  background: linear-gradient(180deg, #21242c 0%, #15171d 100%);
+  color: #d6dce6;
+  border-color: #333844;
+  border-radius: 999px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.deck .btn-sync.active {
+  background: linear-gradient(180deg, #1496e6 0%, #0a6bb0 100%);
+  border-color: #4dc0ff;
+  color: #ffffff;
+}
+
+/* Default / PAD FX & CUE palettes matching reference (Gold/Purple left, Crimson/Orange/Purple right) */
+#slot-a .pads button:nth-child(-n+4),
+#slot-c .pads button:nth-child(-n+4),
+.deck[data-pad-mode="fx"] .pads button:nth-child(-n+4) {
+  background: linear-gradient(180deg, #a97c16 0%, #7c580a 100%);
+  border: 1.5px solid var(--pad-a-top-bdr) !important;
+  color: #fff6d6;
+  box-shadow: inset 0 1px 0 rgba(255, 240, 180, 0.22), 0 2px 5px rgba(0, 0, 0, 0.45);
+}
+
+#slot-a .pads button:nth-child(n+5),
+#slot-c .pads button:nth-child(n+5),
+.deck[data-pad-mode="fx"] .pads button:nth-child(n+5) {
+  background: linear-gradient(180deg, #56298d 0%, #3a1966 100%);
+  border: 1.5px solid var(--pad-a-bot-bdr) !important;
+  color: #efe2ff;
+  box-shadow: inset 0 1px 0 rgba(220, 185, 255, 0.2), 0 2px 5px rgba(0, 0, 0, 0.45);
+}
+
+#slot-b .pads button:nth-child(1),
+#slot-b .pads button:nth-child(4),
+#slot-d .pads button:nth-child(1),
+#slot-d .pads button:nth-child(4),
+.deck[data-pad-mode="jump"] .pads button:nth-child(1),
+.deck[data-pad-mode="jump"] .pads button:nth-child(4) {
+  background: linear-gradient(180deg, #c0282e 0%, #8f181d 100%);
+  border: 1.5px solid var(--pad-b-top-edge-bdr) !important;
+  color: #ffe8e8;
+  box-shadow: inset 0 1px 0 rgba(255, 190, 190, 0.22), 0 2px 5px rgba(0, 0, 0, 0.45);
+}
+
+#slot-b .pads button:nth-child(2),
+#slot-b .pads button:nth-child(3),
+#slot-d .pads button:nth-child(2),
+#slot-d .pads button:nth-child(3),
+.deck[data-pad-mode="jump"] .pads button:nth-child(2),
+.deck[data-pad-mode="jump"] .pads button:nth-child(3) {
+  background: linear-gradient(180deg, #b85d1a 0%, #8a410d 100%);
+  border: 1.5px solid var(--pad-b-top-mid-bdr) !important;
+  color: #fff0df;
+  box-shadow: inset 0 1px 0 rgba(255, 215, 175, 0.22), 0 2px 5px rgba(0, 0, 0, 0.45);
+}
+
+#slot-b .pads button:nth-child(n+5),
+#slot-d .pads button:nth-child(n+5),
+.deck[data-pad-mode="jump"] .pads button:nth-child(n+5) {
+  background: linear-gradient(180deg, #4f2582 0%, #34165c 100%);
+  border: 1.5px solid var(--pad-b-bot-bdr) !important;
+  color: #eee2ff;
+  box-shadow: inset 0 1px 0 rgba(220, 185, 255, 0.2), 0 2px 5px rgba(0, 0, 0, 0.45);
+}
+
+/* LOOP & ROLL mode: electric cyan/teal */
+.deck[data-pad-mode="loop"] .pads button,
+.deck[data-pad-mode="roll"] .pads button {
+  background: linear-gradient(180deg, #0d7a9e 0%, #08516b 100%) !important;
+  border: 1.5px solid #2ec4f1 !important;
+  color: #e6fbff !important;
+}
+
+.deck[data-pad-mode="roll"] .pads button:nth-child(n+5) {
+  background: linear-gradient(180deg, #167a63 0%, #0c4d3e 100%) !important;
+  border: 1.5px solid #3ce0b8 !important;
+}
+
+/* SAMPLER mode: vivid magenta/rose */
+.deck[data-pad-mode="sampler"] .pads button {
+  background: linear-gradient(180deg, #9b2266 0%, #681343 100%) !important;
+  border: 1.5px solid #e64da2 !important;
+  color: #ffe8f5 !important;
+}
+
+.pads button.saved {
+  filter: brightness(1.2);
+  box-shadow: 0 0 10px rgba(255, 255, 255, 0.25), inset 0 0 0 1px rgba(255, 255, 255, 0.45) !important;
+}
+
+.pads button.loop-on {
+  filter: brightness(1.32);
+  box-shadow: 0 0 14px rgba(255, 255, 255, 0.5), inset 0 0 0 1.5px #ffffff !important;
+}
+
+/* ==========================================================================
+   PRO LIVE OVERLAY HELPERS (hidden outside live-show)
+   ========================================================================== */
+.pro-stage-bg,
+.pro-tray-bg,
+.pro-vu,
+.pro-load-fab,
+.pro-pad-mode-badge,
+.pro-phase-strip,
+#pro-demo-fab,
+#pro-hub-right,
+#pro-xfade-toggle {
+  display: none;
+}
+
+/* ==========================================================================
+   LANDSCAPE MOBILE LIVE MODE — FAITHFUL REFERENCE UI/UX
+   ========================================================================== */
+body.live-show {
+  background: #040507;
+}
+
+body.live-show:not(.live-portrait) .pro-stage-bg {
+  display: block;
+  position: fixed;
+  inset: 0 0 calc(40 * var(--unit) + var(--bottom));
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(circle at 22% 46%, rgba(44, 120, 255, 0.24) 0%, rgba(105, 50, 210, 0.14) 24%, transparent 52%),
+    radial-gradient(circle at 78% 46%, rgba(253, 139, 0, 0.18) 0%, rgba(92, 60, 200, 0.15) 24%, transparent 52%),
+    linear-gradient(180deg, #050609 0%, #090b10 100%);
+}
+
+body.live-show:not(.live-portrait) .pro-tray-bg {
+  display: block;
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: calc(40 * var(--unit) + var(--bottom));
+  background: linear-gradient(180deg, #1b1d22 0%, #111317 18%, #0d0e12 100%);
+  border-top: 1px solid #2b2f38;
+  pointer-events: none;
+  z-index: 1;
+}
+
+body.live-show #live-brand {
+  background: transparent;
+  border: 0;
+  color: #F1F3F7;
+  font-size: clamp(13px, calc(4.2 * var(--unit)), 19px);
+  font-weight: 900;
+  font-style: normal;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  top: calc(var(--top) + calc(1.2 * var(--unit)));
+  padding: 0 8px;
+  text-shadow: 0 0 12px rgba(155, 109, 255, 0.55);
+  z-index: 6;
+}
+
+/* Landscape header bar (Deck A left | DjFila | Deck B right) */
+body.live-show:not(.live-portrait) .deck-head {
+  top: calc(var(--top) + 2px);
+  height: calc(9.5 * var(--unit));
+  width: calc(43vw - var(--edge) - 24px);
+  left: calc(var(--edge) + 34px);
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0 4px;
+  gap: 6px;
+  align-items: center;
+  z-index: 5;
+}
+
+body.live-show:not(.live-portrait) #slot-b .deck-head {
+  left: auto;
+  right: calc(var(--edge) + 34px);
+  flex-direction: row-reverse;
+  text-align: right;
+}
+
+body.live-show:not(.live-portrait) .deck-head .deck-id {
+  width: calc(7.8 * var(--unit));
+  height: calc(7.8 * var(--unit));
+  border-radius: 5px;
+  background: linear-gradient(135deg, #1d2430 0%, #0b0e14 100%);
+  border: 1px solid color-mix(in srgb, var(--c) 55%, #303846);
+  color: var(--c);
+  font-size: calc(3.6 * var(--unit));
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.6);
+}
+
+body.live-show:not(.live-portrait) .deck-head h2 {
+  font-size: clamp(11px, calc(3.2 * var(--unit)), 14px);
+  font-weight: 700;
+  color: #f3f6fb;
+}
+
+body.live-show:not(.live-portrait) .deck-head .deck-sub {
+  font-size: clamp(9px, calc(2.4 * var(--unit)), 11px);
+  color: #8892a0;
+  gap: 5px;
+}
+
+body.live-show:not(.live-portrait) .deck-head .deck-metrics {
+  gap: 4px;
+}
+
+body.live-show:not(.live-portrait) .deck-head .bpm-readout {
+  color: #ffffff;
+  font-size: clamp(11px, calc(3.1 * var(--unit)), 14px);
+  font-weight: 800;
+}
+
+body.live-show:not(.live-portrait) .deck-head [data-act="load"] {
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #dbe4f0;
+  font-size: 9px;
+  padding: 2px 5px;
+  border-radius: 5px;
+}
+
+/* Overview waveform strip directly below header */
+body.live-show:not(.live-portrait) .overview {
+  top: calc(var(--top) + calc(10 * var(--unit)));
+  height: calc(4.8 * var(--unit));
+  left: calc(var(--edge) + 34px);
+  width: calc(43vw - var(--edge) - 24px);
+  background: rgba(12, 14, 18, 0.9);
+  border: 1px solid #202530;
+  border-radius: 3px;
+  z-index: 5;
+}
+
+body.live-show:not(.live-portrait) #slot-b .overview {
+  left: auto;
+  right: calc(var(--edge) + 34px);
+}
+
+/* Top-left Demo quick-load pill (shown when decks are unloaded in Live mode) */
+body.live-show:not(.live-portrait) #pro-demo-fab {
+  display: grid;
+  place-items: center;
+  position: fixed;
+  top: calc(var(--top) + 3px);
+  left: calc(var(--edge) + 2px);
+  width: 28px;
+  height: calc(9.2 * var(--unit));
+  min-height: 26px;
+  padding: 0;
+  border-radius: 7px;
+  background: rgba(28, 146, 255, 0.18);
+  border: 1px solid rgba(77, 176, 255, 0.45);
+  color: #7cc8ff;
+  font-size: 13px;
+  font-weight: 800;
+  z-index: 36;
+}
+
+/* Top-right Studio / Settings gear button in landscape Live */
+body.live-show:not(.live-portrait) #live-switch {
+  top: calc(var(--top) + 3px);
+  bottom: auto;
+  right: calc(var(--edge) + 2px);
+  width: 28px;
+  height: calc(9.2 * var(--unit));
+  min-height: 26px;
+  padding: 0;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #b7c2d0;
+  font-size: 14px;
+  display: grid;
+  place-items: center;
+  z-index: 36;
+}
+
+/* Segmented LED VU Meters on far left & far right edges */
+body.live-show:not(.live-portrait) .mx-fader-row meter {
+  opacity: 0;
+  pointer-events: none;
+}
+
+body.live-show:not(.live-portrait) .pro-vu {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: space-between;
+  gap: 2px;
+  position: fixed;
+  top: calc(var(--top) + calc(16 * var(--unit)));
+  height: calc(30 * var(--unit));
+  width: 24px;
+  padding: 4px 5px;
+  border-radius: 6px;
+  background: linear-gradient(180deg, #0b0d11 0%, #12151c 100%);
+  border: 1px solid #252a34;
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.8);
+  z-index: 5;
+  pointer-events: none;
+}
+
+body.live-show:not(.live-portrait) .pro-vu[data-vu="0"] {
+  left: calc(var(--edge) + 4px);
+}
+
+body.live-show:not(.live-portrait) .pro-vu[data-vu="1"] {
+  right: calc(var(--edge) + 4px);
+}
+
+.pro-vu i {
+  display: block;
+  flex: 1;
+  border-radius: 1px;
+  background: #1d222b;
+  transition: background-color 45ms linear, box-shadow 45ms linear;
+}
+
+.pro-vu i.on-g {
+  background: #46e065;
+  box-shadow: 0 0 5px rgba(70, 224, 101, 0.55);
+}
+
+.pro-vu i.on-y {
+  background: #e2e838;
+  box-shadow: 0 0 5px rgba(226, 232, 56, 0.55);
+}
+
+.pro-vu i.on-r {
+  background: #ff4757;
+  box-shadow: 0 0 6px rgba(255, 71, 87, 0.7);
+}
+
+/* Blue Music-Note Quick Load buttons right under the VU meters */
+body.live-show:not(.live-portrait) .pro-load-fab {
+  display: grid;
+  place-items: center;
+  position: fixed;
+  top: calc(var(--top) + calc(48 * var(--unit)));
+  width: 24px;
+  height: calc(9.5 * var(--unit));
+  min-height: 24px;
+  padding: 0;
+  border-radius: 5px;
+  background: linear-gradient(180deg, #1c92ff 0%, #0c6ad6 100%);
+  border: 1px solid #4db0ff;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  box-shadow: 0 2px 8px rgba(12, 106, 214, 0.55);
+  z-index: 6;
+}
+
+body.live-show:not(.live-portrait) .pro-load-fab[data-deck="0"] {
+  left: calc(var(--edge) + 4px);
+}
+
+body.live-show:not(.live-portrait) .pro-load-fab[data-deck="1"] {
+  right: calc(var(--edge) + 4px);
+}
+
+/* Landscape Platters */
+body.live-show:not(.live-portrait) {
+  --disc: min(25.5vw, calc(42 * var(--unit)));
+}
+
+body.live-show:not(.live-portrait) .deck .jog {
+  top: calc(var(--top) + calc(16.2 * var(--unit)));
+  left: calc(var(--edge) + 34px);
+  width: var(--disc);
+  height: var(--disc);
+  z-index: 4;
+}
+
+body.live-show:not(.live-portrait) #slot-b .jog {
+  left: auto;
+  right: calc(var(--edge) + 34px);
+}
+
+/* Center Stacked Dual Waveforms + Central Beat-Phase Alignment Strip */
+body.live-show:not(.live-portrait) .waves-wrap {
+  inset: calc(var(--top) + calc(15.5 * var(--unit))) calc(var(--disc) + var(--edge) + 38px) auto;
+  height: calc(43 * var(--unit));
+  background: #000000;
+  border: 1px solid #1e232d;
+  border-radius: 5px;
+  z-index: 4;
+}
+
+body.live-show:not(.live-portrait) .waves-wrap::after {
+  bottom: 0;
+  border-left: 1.5px solid rgba(255, 255, 255, 0.88);
+  z-index: 5;
+}
+
+body.live-show:not(.live-portrait) .waves-tools {
+  position: absolute;
+  top: 2px;
+  right: 3px;
+  height: auto;
+  padding: 1px 3px;
+  background: rgba(8, 10, 14, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 4px;
+  opacity: 0.72;
+  z-index: 7;
+}
+
+body.live-show:not(.live-portrait) .waves-tools:hover,
+body.live-show:not(.live-portrait) .waves-tools:active {
+  opacity: 1;
+}
+
+body.live-show:not(.live-portrait) .waves-tools button {
+  min-width: 20px;
+  min-height: 18px;
+  font-size: 11px;
+  padding: 0 4px;
+}
+
+body.live-show:not(.live-portrait) #waves {
+  height: 100%;
+  display: flex !important;
+  flex-direction: column;
+  justify-content: space-between;
+  background: #000000;
+}
+
+body.live-show:not(.live-portrait) #waves canvas:not([hidden]) {
+  height: 41%;
+  background: transparent;
+}
+
+body.live-show:not(.live-portrait) .pro-phase-strip {
+  display: block;
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 41%;
+  height: 18%;
+  width: 100%;
+  background: linear-gradient(180deg, #07090d 0%, #0d1118 50%, #07090d 100%);
+  border-top: 1px solid #1a212d;
+  border-bottom: 1px solid #1a212d;
+  pointer-events: none;
+  z-index: 4;
+}
+
+/* ==========================================================================
+   LOWER HARDWARE TRAY (TRANSPORT ROW + 2x4 PADS + VERTICAL PADS BADGES + ▲)
+   ========================================================================== */
+body.live-show:not(.live-portrait) {
+  --side-col: 46px;
+  --center-gap: 44px;
+  --half-w: calc(50vw - var(--edge) - var(--side-col) - var(--center-gap) / 2 - 8px);
+}
+
+body.live-show:not(.live-portrait) #live-hub,
+body.live-show:not(.live-portrait) #pro-hub-right {
+  display: grid;
+  place-items: center;
+  position: fixed;
+  bottom: calc(var(--bottom) + calc(27.5 * var(--unit)));
+  width: var(--side-col);
+  height: calc(10.5 * var(--unit));
+  min-height: 28px;
+  padding: 0;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #252932 0%, #171a20 100%);
+  border: 1px solid #39404e;
+  color: #d6dde8;
+  z-index: 35;
+}
+
+body.live-show:not(.live-portrait) #live-hub {
+  left: calc(var(--edge) + 2px);
+}
+
+body.live-show:not(.live-portrait) #pro-hub-right {
+  right: calc(var(--edge) + 2px);
+}
+
+body.live-show.hub-open:not(.live-portrait) #live-hub,
+body.live-show.hub-open:not(.live-portrait) #pro-hub-right {
+  background: linear-gradient(180deg, #1b92f0 0%, #0d66b2 100%);
+  border-color: #53b8ff;
+  color: #ffffff;
+}
+
+body.live-show:not(.live-portrait) .deck [data-act="expand"] {
+  display: none !important;
+}
+
+body.live-show:not(.live-portrait) .deck :is([data-act="play"], [data-act="cue"], [data-act="match"], [data-act="loop"]) {
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  position: fixed;
+  bottom: calc(var(--bottom) + calc(27.5 * var(--unit)));
+  height: calc(10.5 * var(--unit));
+  width: calc(var(--half-w) / 4 - 5px);
+  border-radius: 999px;
+  font-size: clamp(9px, calc(2.7 * var(--unit)), 12px);
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  z-index: 8;
+}
+
+body.live-show:not(.live-portrait) #slot-a :is([data-act="play"], [data-act="cue"], [data-act="match"], [data-act="loop"]) {
+  left: calc(var(--edge) + var(--side-col) + 6px + var(--n, 0) * (var(--half-w) / 4));
+}
+
+body.live-show:not(.live-portrait) #slot-a [data-act="play"]  { --n: 0; }
+body.live-show:not(.live-portrait) #slot-a [data-act="cue"]   { --n: 1; }
+body.live-show:not(.live-portrait) #slot-a [data-act="match"] { --n: 2; }
+body.live-show:not(.live-portrait) #slot-a [data-act="loop"]  { --n: 3; }
+
+/* Deck B mirrored order: Loop | Sync | Cue | Play */
+body.live-show:not(.live-portrait) #slot-b :is([data-act="play"], [data-act="cue"], [data-act="match"], [data-act="loop"]) {
+  left: calc(50vw + var(--center-gap) / 2 + 2px + var(--n, 0) * (var(--half-w) / 4));
+}
+
+body.live-show:not(.live-portrait) #slot-b [data-act="loop"]  { --n: 0; }
+body.live-show:not(.live-portrait) #slot-b [data-act="match"] { --n: 1; }
+body.live-show:not(.live-portrait) #slot-b [data-act="cue"]   { --n: 2; }
+body.live-show:not(.live-portrait) #slot-b [data-act="play"]  { --n: 3; }
+
+/* Vertical PADS / MODE side buttons (visual badge underneath transparent native <select>) */
+body.live-show:not(.live-portrait) .pro-pad-mode-badge {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  position: fixed;
+  bottom: calc(var(--bottom) + calc(2 * var(--unit)));
+  height: calc(23.5 * var(--unit));
+  width: var(--side-col);
+  border-radius: 7px;
+  background: linear-gradient(180deg, #272b34 0%, #171a21 100%);
+  border: 1px solid #39404e;
+  color: #aeb8c6;
+  text-align: center;
+  line-height: 1.15;
+  padding: 3px;
+  pointer-events: none;
+  z-index: 8;
+}
+
+body.live-show:not(.live-portrait) .pro-pad-mode-badge small {
+  font-size: 7.5px;
+  letter-spacing: 0.08em;
+  color: #7c8594;
+  font-weight: 700;
+}
+
+body.live-show:not(.live-portrait) .pro-pad-mode-badge b {
+  font-size: 8.5px;
+  letter-spacing: 0.04em;
+  color: #e4ebf5;
+  font-weight: 800;
+}
+
+body.live-show:not(.live-portrait) .pro-pad-mode-badge[data-deck="0"] {
+  left: calc(var(--edge) + 2px);
+}
+
+body.live-show:not(.live-portrait) .pro-pad-mode-badge[data-deck="1"] {
+  right: calc(var(--edge) + 2px);
+}
+
+body.live-show:not(.live-portrait) .deck [data-act="pad-mode"] {
+  display: block !important;
+  position: fixed;
+  bottom: calc(var(--bottom) + calc(2 * var(--unit)));
+  height: calc(23.5 * var(--unit));
+  width: var(--side-col);
+  opacity: 0;
+  cursor: pointer;
+  z-index: 9;
+}
+
+body.live-show:not(.live-portrait) #slot-a [data-act="pad-mode"] {
+  left: calc(var(--edge) + 2px);
+}
+
+body.live-show:not(.live-portrait) #slot-b [data-act="pad-mode"] {
+  left: auto;
+  right: calc(var(--edge) + 2px);
+}
+
+/* Vibrant 2x4 Performance Pad Grids */
+body.live-show:not(.live-portrait) .pads {
+  bottom: calc(var(--bottom) + calc(2 * var(--unit)));
+  height: calc(23.5 * var(--unit));
+  width: var(--half-w);
+  gap: 5px;
+  z-index: 8;
+}
+
+body.live-show:not(.live-portrait) #slot-a .pads {
+  left: calc(var(--edge) + var(--side-col) + 6px);
+}
+
+body.live-show:not(.live-portrait) #slot-b .pads {
+  left: calc(50vw + var(--center-gap) / 2 + 2px);
+}
+
+body.live-show:not(.live-portrait) .pads button {
+  border-radius: 6px;
+  font-size: clamp(8.5px, calc(2.4 * var(--unit)), 11px);
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+/* Center bottom ▲ button to reveal the Crossfader overlay */
+body.live-show:not(.live-portrait) #pro-xfade-toggle {
+  display: grid;
+  place-items: center;
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(var(--bottom) + calc(3 * var(--unit)));
+  width: 34px;
+  height: 34px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  background: linear-gradient(180deg, #272b34 0%, #15181e 100%);
+  border: 1.5px solid #3f4654;
+  color: #dce3ee;
+  font-size: 12px;
+  z-index: 36;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
+}
+
+body.live-show.xfade-open:not(.live-portrait) #pro-xfade-toggle {
+  background: linear-gradient(180deg, #1b92f0 0%, #0d66b2 100%);
+  border-color: #53b8ff;
+  color: #ffffff;
+}
+
+body.live-show:not(.live-portrait):not(.xfade-open):not(.hub-open) > #mix-dock {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(16px);
+}
+
+body.live-show:not(.live-portrait) > #mix-dock {
+  left: 50%;
+  right: auto;
+  width: min(360px, 56vw);
+  transform: translateX(-50%);
+  bottom: calc(var(--bottom) + calc(14 * var(--unit)));
+  height: calc(11 * var(--unit));
+  padding: 4px 12px;
+  border-radius: 12px;
+  background: rgba(16, 19, 25, 0.96);
+  border: 1px solid #384354;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.85);
+  z-index: 34;
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+
+body.live-show.hub-open:not(.live-portrait) > #mix-dock {
+  bottom: calc(var(--bottom) + 4px);
+}
+
+body.live-show.hub-open:not(.live-portrait) #pro-xfade-toggle {
+  display: none;
+}
+
+/* ==========================================================================
+   PORTRAIT LIVE MODE — MATCHING HIGH-CONTRAST HARDWARE AESTHETIC
+   ========================================================================== */
+body.live-portrait {
+  background:
+    radial-gradient(circle at 24% 48%, rgba(44, 120, 255, 0.2) 0%, transparent 45%),
+    radial-gradient(circle at 76% 48%, rgba(253, 139, 0, 0.16) 0%, transparent 45%),
+    #050608;
+}
+
+body.live-portrait .deck-head {
+  background: linear-gradient(180deg, #13161d 0%, #0b0d12 100%);
+  border: 1px solid #222733;
+  border-bottom: 2px solid var(--c);
+}
+
+body.live-portrait .waves-wrap {
+  background: #000000;
+  border-color: #202632;
+}
+
+body.live-portrait #live-hub,
+body.live-portrait #live-switch {
+  background: linear-gradient(180deg, #242832 0%, #15181f 100%);
+  border: 1px solid #373e4c;
+  color: #e4ebf5;
+  font-weight: 700;
+}
+
+body.live-portrait .deck [data-act="pad-mode"] {
+  background: linear-gradient(180deg, #232730 0%, #161820 100%);
+  border: 1px solid #363c4a;
+  color: #dce4f0;
+  font-weight: 700;
+}
+
+body.live-portrait > #mix-dock {
+  background: linear-gradient(180deg, #181b22 0%, #0f1116 100%);
+  border-top: 1px solid #2c3340;
+}

@@ -1,0 +1,25 @@
+{
+  "short_name": "DjFila",
+  "name": "PHANTOM — Command the Sound",
+  "description": "Offline-first native & local DJ studio with Phantom Core, Quantum DSP, Phantom FX and Phantom Link.",
+  "start_url": "/studio",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#090B13",
+  "theme_color": "#090B13",
+  "icons": [
+    {
+      "src": "/assets/Phantom_App_Icon.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/assets/Phantom_Emblem.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

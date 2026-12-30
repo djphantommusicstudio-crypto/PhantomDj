@@ -1,0 +1,27 @@
+PHANTOM — Third-Party Software & License Notices
+=================================================
+
+PHANTOM links against the following open-source libraries. When distributing
+binary packages, comply with all applicable license terms for your build
+configuration (especially Qt LGPLv3 dynamic linking / relinking notices and
+FFmpeg LGPL/GPL configure flags).
+
+1. Qt 6.8 (QtCore, QtGui, QtQml, QtQuick, QtQuickControls2, QtMultimedia, QtNetwork, QtSvg)
+   Copyright (C) The Qt Company Ltd.
+   License: GNU Lesser General Public License v3.0 (LGPL-3.0) or Qt Commercial License.
+   Source: https://www.qt.io/
+
+2. OpenSSL 3.x (libcrypto / libssl)
+   Copyright (c) The OpenSSL Project Authors.
+   License: Apache License 2.0.
+   Source: https://www.openssl.org/
+
+3. SQLite 3
+   License: Public Domain (https://www.sqlite.org/copyright.html).
+
+4. FFmpeg (libavformat, libavcodec, libavutil, libswresample)
+   Copyright (c) The FFmpeg developers.
+   License: LGPL-2.1+ or GPL-3.0+ depending on build flags used to compile the
+   bundled FFmpeg DLLs/binaries. Verify your local FFmpeg configure flags and
+   provide corresponding source notices before external redistribution.
+   Source: https://ffmpeg.org/

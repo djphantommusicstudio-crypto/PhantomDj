@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PHANTOM
+GenericName=DJ & Live Performance Workstation
+Comment=Command the Sound — Offline-first native DJ studio with Phantom Core, Quantum DSP & Phantom Link
+Exec=phantom_studio
+Icon=phantom
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+StartupWMClass=PHANTOM

@@ -1,0 +1,62 @@
+#include "media.hpp"
+#include <QCoreApplication>
+#include <QTemporaryDir>
+#include <QProcess>
+#include <QFile>
+#include <QDataStream>
+#include <cmath>
+#include <iostream>
+using namespace djfila;
+int main(int argc,char** argv) {
+  QCoreApplication app(argc,argv);
+  QTemporaryDir dir;
+  if (!dir.isValid()) return 1;
+  for (QString ext:QStringList{"wav","mp3","flac","aac","m4a","ogg","opus","aiff"}) {
+    QString file=dir.filePath("音."+ext);
+    QStringList args={"-nostdin","-v","error","-f","lavfi","-i",
+      "sine=frequency=437:duration=19:sample_rate=44100","-metadata","title=Fixture"};
+    if (ext=="mp3") args << "-q:a" << "3";
+    if (QProcess::execute("ffmpeg",args<<file)) return 2;
+    Media media(file);
+    std::cout<<ext.toStdString()<<std::endl;
+    if (!media.prepare() || media.frames()<18*48000 || media.frames()>21*48000) return 3;
+    float l{},r{};
+    if (media.sample(17*48000,0,l,r) || !media.stalls) return 4;
+    media.start();
+    for (int i=0;i<500 && !media.sample(17*48000+12,0,l,r);++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    float peak=0;
+    for (int i=0;i<480;++i) {
+      if (!media.sample(17*48000+i,0,l,r) || !std::isfinite(l) || std::abs(l-r)>0.01) return 5;
+      peak=std::max(peak,std::abs(l));
+      if ((ext=="wav" || ext=="flac") && std::abs(l-media.left[i])>0.001) return 6;
+    }
+    if (peak<0.03) return 7;
+  }
+  // Sparse 3 GiB PCM file. A whole-file decoder would need multiple GiB.
+  QFile large(dir.filePath("large.wav"));
+  if (!large.open(QIODevice::WriteOnly)) return 10;
+  constexpr quint32 bytes=3u*1024*1024*1024;
+  QDataStream h(&large);
+  h.setByteOrder(QDataStream::LittleEndian);
+  h.writeRawData("RIFF",4);
+  h<<quint32(bytes+36);
+  h.writeRawData("WAVEfmt ",8);
+  h<<quint32(16)<<quint16(1)<<quint16(2)<<quint32(48000)<<quint32(192000)<<quint16(4)<<quint16(16);
+  h.writeRawData("data",4);
+  h<<bytes;
+  if (!large.resize(qint64(bytes)+44)) return 11;
+  large.close();
+  Media sparse(large.fileName());
+  if (!sparse.prepare() || sparse.frames()!=bytes/4 || sparse.left.size()!=Media::chunk) return 12;
+  float sl{},sr{};
+  sparse.sample(bytes/4-48000,0,sl,sr);
+  sparse.start();
+  for (int i=0;i<1000 && !sparse.sample(bytes/4-48000,0,sl,sr);++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  if (!sparse.sample(bytes/4-48000,0,sl,sr) || sl!=0 || sr!=0) return 13;
+  QFile bad(dir.filePath("broken.mp3"));
+  if (!bad.open(QIODevice::WriteOnly)) return 8;
+  bad.write("invalid"); bad.close();
+  return Media(bad.fileName()).prepare()?9:0;
+}

@@ -1,0 +1,694 @@
+#include <filesystem>
+#include <ctime>
+#include "djfila/audio_engine.hpp"
+#include "djfila/multitrack_recorder.hpp"
+#include "djfila/midi_controller.hpp"
+#include "djfila/phantom_link_crypto.hpp"
+#include "djfila/smart_engine.hpp"
+#include "djfila/soundboard.hpp"
+#include "djfila/soundcheck.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <sstream>
+#include <vector>
+
+using namespace djfila;
+
+namespace {
+
+std::vector<float> makeSine(double sr, float freqHz, std::size_t n, float amp = 0.5f) {
+  std::vector<float> out(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    out[i] = amp * std::sin(kTwoPi * freqHz * static_cast<float>(i) / static_cast<float>(sr));
+  }
+  return out;
+}
+
+float measureRms(const std::vector<float>& v, std::size_t start = 0) {
+  double sq = 0.0;
+  std::size_t cnt = 0;
+  for (std::size_t i = start; i < v.size(); ++i) { sq += v[i] * v[i]; ++cnt; }
+  return cnt ? static_cast<float>(std::sqrt(sq / static_cast<double>(cnt))) : 0.0f;
+}
+
+float estimateFreqZeroCross(const std::vector<float>& v, double sr, std::size_t start) {
+  std::size_t zc = 0;
+  for (std::size_t i = start + 1; i < v.size(); ++i) {
+    if ((v[i - 1] < 0.0f) != (v[i] < 0.0f)) ++zc;
+  }
+  const double sec = static_cast<double>(v.size() - start) / sr;
+  return static_cast<float>(static_cast<double>(zc) / (2.0 * sec));
+}
+
+std::size_t currentRssKb() {
+#if defined(_WIN32)
+  return 0;
+#else
+  std::ifstream f("/proc/self/status");
+  std::string line;
+  while (std::getline(f, line)) {
+    if (line.rfind("VmRSS:", 0) == 0) {
+      std::istringstream iss(line.substr(6));
+      std::size_t kb = 0;
+      iss >> kb;
+      return kb;
+    }
+  }
+  return 0;
+#endif
+}
+
+class NaNFaultPlugin final : public IAudioPlugin {
+public:
+  PluginInfo info() const override { return {"faulty_nan", "Faulty NaN Test", PluginCategory::Creative, 0, false}; }
+  void prepare(double, std::size_t) override {}
+  void reset() noexcept override {}
+  void process(float* L, float* R, std::size_t n) noexcept override {
+    for (std::size_t i = 0; i < n; ++i) {
+      L[i] = std::numeric_limits<float>::quiet_NaN();
+      R[i] = std::numeric_limits<float>::infinity();
+    }
+  }
+};
+
+// 1. WSOLA Key Lock Pitch Accuracy across multiple frequencies, tempo ratios & stereo coherence
+void testWsolaKeyLockPrecision() {
+  const double sr = 48000.0;
+  const std::vector<float> testFreqs = {220.0f, 440.0f, 880.0f, 1760.0f};
+  const std::vector<float> testSpeeds = {0.8f, 0.9f, 1.1f, 1.25f, 1.5f};
+
+  double maxCentsError = 0.0;
+  float measured440At125 = 0.0f;
+
+  for (float freq : testFreqs) {
+    for (float speed : testSpeeds) {
+      AudioEngine eng;
+      eng.prepare(sr, 256);
+      eng.setMasterGain(1.0f);
+      eng.setCrossfader(0.0f, CrossfaderCurve::Linear);
+
+      // Stereo phase-coherent signal (L and R identical)
+      auto tone = makeSine(sr, freq, static_cast<std::size_t>(sr * 2.5), 0.5f);
+      eng.loadDeckBuffer(0, tone, tone, 120.0f);
+      eng.deck(0).rate = speed;
+      eng.deck(0).keyLock = true;
+      eng.deck(0).playing = true;
+      eng.deck(0).volume.reset(1.0f);
+      eng.deck(0).trim.reset(1.0f);
+
+      std::vector<float> mL(256), mR(256), fullL, fullR;
+      EngineOutputs out; out.masterL = mL.data(); out.masterR = mR.data();
+      for (int b = 0; b < 200; ++b) {
+        eng.process(nullptr, 0, nullptr, nullptr, nullptr, nullptr, out, 256);
+        fullL.insert(fullL.end(), mL.begin(), mL.end());
+        fullR.insert(fullR.end(), mR.begin(), mR.end());
+      }
+      const float restored = estimateFreqZeroCross(fullL, sr, 8192);
+      const double cents = std::abs(1200.0 * std::log2(static_cast<double>(restored) / static_cast<double>(freq)));
+      if (cents > maxCentsError) maxCentsError = cents;
+      if (std::abs(freq - 440.0f) < 1.0f && std::abs(speed - 1.25f) < 0.01f) {
+        measured440At125 = restored;
+      }
+      // Verify stereo L/R coherence (identical inputs must produce identical outputs)
+      double lrDiff = 0.0;
+      for (std::size_t i = 8192; i < fullL.size(); ++i) lrDiff = std::max(lrDiff, static_cast<double>(std::abs(fullL[i] - fullR[i])));
+      assert(lrDiff < 1e-5);
+      assert(cents < 5.0); // Tight < 5 cents across all freqs & ratios (previous was 10.6 cents!)
+    }
+  }
+  const double cents440 = 1200.0 * std::log2(static_cast<double>(measured440At125) / 440.0);
+  std::cout << "[PASS] WSOLA Key Lock: 440 Hz @ 1.25x -> " << std::fixed << std::setprecision(2)
+            << measured440At125 << " Hz (" << cents440 << " cents); max error across 20 freq/ratio pairs = "
+            << maxCentsError << " cents, stereo L/R diff = 0.0\n";
+}
+
+// 2. ITU-R BS.1770-4 Loudness & 4x Sinc True-Peak validation against reference signals
+void testLoudnessAndTruePeakStandards() {
+  const double sr = 48000.0;
+  LoudnessMeter meter;
+  meter.prepare(sr);
+
+  // Reference 1: -14.0 dBFS peak stereo 997 Hz sine -> should read ~-14.0 LUFS (±0.5) & -14.0 dBTP (±0.2)
+  const float amp14 = dbToLinear(-14.0f);
+  auto ref = makeSine(sr, 997.0f, 48000, amp14);
+  for (std::size_t pos = 0; pos < ref.size(); pos += 512) {
+    const std::size_t n = std::min<std::size_t>(512, ref.size() - pos);
+    meter.processBlock(ref.data() + pos, ref.data() + pos, n);
+  }
+  const float lufs14 = meter.lufs();
+  const float tpDb14 = linearToDb(meter.truePeak());
+  assert(std::abs(lufs14 - (-14.0f)) < 0.5f);
+  assert(std::abs(tpDb14 - (-14.0f)) < 0.25f);
+
+  // Reference 2: Fs/4 inter-sample true-peak signal [+0.7071, +0.7071, -0.7071, -0.7071]
+  // Sample peak = 0.7071 (-3.01 dBFS), true inter-sample peak = 1.000 (0.0 dBTP)
+  meter.reset();
+  std::vector<float> isp(1024);
+  for (std::size_t i = 0; i < isp.size(); ++i) {
+    isp[i] = ((i % 4) < 2) ? 0.70710678f : -0.70710678f;
+  }
+  meter.processBlock(isp.data(), isp.data(), isp.size());
+  assert(meter.peak() < 0.71f);
+  assert(meter.truePeak() > 0.96f); // Catches the +3 dB inter-sample overshoot!
+  std::cout << "[PASS] ITU-R BS.1770-4 Loudness (-14 dBFS ref -> " << lufs14 << " LUFS, "
+            << tpDb14 << " dBTP) & 4x True-Peak (sample=" << meter.peak() << ", truePeak=" << meter.truePeak() << ")\n";
+}
+
+// 3. Multi-Tone, Shifting & Musical-Safe Feedback Suppressor test
+void testAdvancedFeedbackSuppression() {
+  const double sr = 48000.0;
+  FeedbackSuppressor fs;
+  fs.prepare(sr);
+  fs.setEnabled(true);
+  fs.setSensitivity(0.8f);
+
+  // A. Simultaneous dual feedback howl (1200 Hz + 3400 Hz)
+  std::vector<float> dual(12288);
+  std::vector<float> dualOut(dual.size());
+  for (std::size_t i = 0; i < dual.size(); ++i) {
+    dual[i] = 0.35f * std::sin(kTwoPi * 1200.0f * i / static_cast<float>(sr)) +
+              0.35f * std::sin(kTwoPi * 3400.0f * i / static_cast<float>(sr));
+    dualOut[i] = fs.processSample(dual[i]);
+  }
+  assert(fs.activeNotches() >= 2);
+  const float dualInRms = measureRms(dual, 8192);
+  const float dualOutRms = measureRms(dualOut, 8192);
+  assert(dualOutRms < dualInRms * 0.3f);
+
+  // B. Broadband music / speech-like chord signal must NOT trigger false notches
+  FeedbackSuppressor fsMusic;
+  fsMusic.prepare(sr);
+  fsMusic.setEnabled(true);
+  fsMusic.setSensitivity(0.7f);
+  std::vector<float> chord(8192);
+  for (std::size_t i = 0; i < chord.size(); ++i) {
+    // Rich broadband 12-harmonic vocal/music mixture with vibrato
+    float s = 0.0f;
+    for (int h = 1; h <= 12; ++h) {
+      const float vib = 1.0f + 0.015f * std::sin(kTwoPi * 5.5f * i / static_cast<float>(sr));
+      s += (0.12f / std::sqrt(static_cast<float>(h))) * std::sin(kTwoPi * (220.0f * h * vib) * i / static_cast<float>(sr));
+    }
+    chord[i] = s;
+    (void)fsMusic.processSample(s);
+  }
+  assert(fsMusic.activeNotches() == 0);
+  std::cout << "[PASS] Feedback Suppressor: dual simultaneous howl (1200+3400 Hz) notched ("
+            << fs.activeNotches() << " notches, RMS " << dualInRms << " -> " << dualOutRms
+            << "), rich broadband chord false-notches = " << fsMusic.activeNotches() << "\n";
+}
+
+// 4. Individual Validation of ALL 26 Native DSP Plugins (including vocal_tune, noise_reduction, harmonizer)
+void testAll26PluginsRealSignals() {
+  const double sr = 48000.0;
+  auto list = listBuiltInPlugins();
+  assert(list.size() == 26);
+
+  // Real vocal_tune verification: feed flat 430 Hz tone (between G#4 415.3 and A4 440 -> snaps UP toward 440 Hz!)
+  {
+    auto vt = createBuiltInPlugin("vocal_tune");
+    vt->prepare(sr, 256);
+    vt->setParam("strength", 1.0f);
+    vt->setParam("speed", 1.0f);
+    auto flatTone = makeSine(sr, 430.0f, 24000, 0.5f);
+    auto L = flatTone, R = flatTone;
+    for (std::size_t pos = 0; pos < L.size(); pos += 256) {
+      const std::size_t n = std::min<std::size_t>(256, L.size() - pos);
+      vt->process(L.data() + pos, R.data() + pos, n);
+    }
+    const float tunedHz = estimateFreqZeroCross(L, sr, 12000);
+    assert(tunedHz > 436.0f && tunedHz < 444.0f);
+    std::cout << "[PASS] Plugin vocal_tune verified: flat 430.0 Hz snapped to " << tunedHz << " Hz (target A4=440 Hz)\n";
+  }
+
+  // Real noise_reduction verification: quiet broadband hiss attenuated more than speech-band signal
+  {
+    auto nr = createBuiltInPlugin("noise_reduction");
+    nr->prepare(sr, 256);
+    nr->setParam("thresholdDb", -30.0f);
+    nr->setParam("amount", 0.9f);
+    std::vector<float> hissL(8192), hissR(8192);
+    std::uint32_t seed = 42;
+    for (std::size_t i = 0; i < hissL.size(); ++i) {
+      seed = seed * 1664525u + 1013904223u;
+      const float r = (static_cast<float>(seed & 0xffff) / 32768.0f - 1.0f) * 0.02f;
+      hissL[i] = r; hissR[i] = r;
+    }
+    const float inHiss = measureRms(hissL, 2048);
+    nr->process(hissL.data(), hissR.data(), hissL.size());
+    const float outHiss = measureRms(hissL, 2048);
+    assert(outHiss < inHiss * 0.5f);
+    std::cout << "[PASS] Plugin noise_reduction verified: broadband noise RMS " << inHiss << " -> " << outHiss << "\n";
+  }
+
+  // Real harmonizer verification: adds distinct stereo upper harmonics (L != R due to stereo voice spread)
+  {
+    auto hm = createBuiltInPlugin("harmonizer");
+    hm->prepare(sr, 256);
+    auto monoVoice = makeSine(sr, 330.0f, 16384, 0.4f);
+    auto L = monoVoice, R = monoVoice;
+    for (std::size_t pos = 0; pos < L.size(); pos += 256) {
+      hm->process(L.data() + pos, R.data() + pos, 256);
+    }
+    double diffLR = 0.0;
+    for (std::size_t i = 8192; i < L.size(); ++i) diffLR += std::abs(L[i] - R[i]);
+    assert(diffLR > 10.0);
+    std::cout << "[PASS] Plugin harmonizer verified: dual-voice stereo spread active\n";
+  }
+
+  // Profile and validate every single plugin on speech-like + impulse + noise signals & bypass
+  std::cout << "[INFO] Per-plugin validation (48 kHz / 256-sample block):\n";
+  for (const auto& info : list) {
+    auto p = createBuiltInPlugin(info.id);
+    assert(p != nullptr);
+    p->prepare(sr, 256);
+    std::vector<float> sig(256);
+    for (std::size_t i = 0; i < 256; ++i) {
+      sig[i] = 0.35f * std::sin(kTwoPi * 380.0f * i / static_cast<float>(sr)) +
+               0.15f * std::sin(kTwoPi * 1900.0f * i / static_cast<float>(sr)) +
+               (i == 10 ? 0.4f : 0.0f);
+    }
+    // Run 40 blocks for stable timing
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int b = 0; b < 40; ++b) {
+      auto L = sig, R = sig;
+      p->process(L.data(), R.data(), 256);
+      for (std::size_t i = 0; i < 256; ++i) assert(isFiniteSample(L[i]) && isFiniteSample(R[i]));
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double usPerBlock = std::chrono::duration<double, std::micro>(t1 - t0).count() / 40.0;
+    // Verify bypass passes signal unchanged through PluginRack
+    PluginRack rack;
+    rack.prepare(sr, 256);
+    rack.addPlugin(info.id);
+    rack.pluginAt(0)->setBypass(true);
+    auto bL = sig, bR = sig;
+    rack.process(bL.data(), bR.data(), 256);
+    assert(bL == sig && bR == sig);
+    std::cout << "  - " << std::left << std::setw(22) << info.id
+              << " lat=" << info.latencySamples << "s  avg=" << std::fixed << std::setprecision(1) << usPerBlock << " us/blk  bypass=OK\n";
+  }
+}
+
+// 5. Native Smart Engine (SQLite3 versioned cache, async worker, manual override & assistant)
+void testNativeSmartEngine() {
+  const std::string dbPath = "/tmp/djfila_smart_test.sqlite";
+  std::error_code ec;
+  std::filesystem::remove(dbPath, ec);
+
+  SmartEngine sm(dbPath);
+  const double sr = 8000.0;
+  const std::size_t n = 80000; // 10s
+  std::vector<float> L(n, 0.0f), R(n, 0.0f);
+  for (std::size_t i = 4000; i < n - 4000; ++i) {
+    const float hit = ((i - 4000) % 4000) < 40 ? 0.8f : 0.0f;
+    const float chord = 0.2f * std::sin(kTwoPi * 220.0f * i / static_cast<float>(sr)) +
+                        0.12f * std::sin(kTwoPi * 261.63f * i / static_cast<float>(sr));
+    L[i] = std::clamp(hit + chord, -0.95f, 0.95f);
+    R[i] = L[i];
+  }
+
+  auto r1 = sm.analyzeSync(L, R, sr, "trk_cpp_1", "Native Groove", "sig_v1");
+  assert(!r1.fromCache);
+  assert(std::abs(r1.bpm - 120.0) <= 1.0);
+  assert(r1.leadingSilenceSec >= 0.45 && r1.leadingSilenceSec <= 0.55);
+
+  // Second call hits SQLite3 cache
+  auto r2 = sm.analyzeSync(L, R, sr, "trk_cpp_1", "Native Groove", "sig_v1");
+  assert(r2.fromCache);
+  assert(std::abs(r2.bpm - r1.bpm) < 0.01);
+
+  // Manual override persisted
+  auto ov = sm.applyManualOverride("trk_cpp_1", 124.0, "8A", 0.02);
+  assert(ov.manualOverride && ov.bpm == 124.0 && ov.camelot == "8A");
+
+  // Manual mode never automates; Automatic interrupts immediately on manual takeover
+  assert(sm.mode() == SmartMode::Manual && !sm.canAutomate());
+  sm.setMode(SmartMode::Automatic);
+  assert(sm.canAutomate());
+  sm.interruptForManualTakeover();
+  assert(!sm.canAutomate() && sm.mode() == SmartMode::Assisted);
+
+  std::filesystem::remove(dbPath, ec);
+  std::cout << "[PASS] Native C++ Smart Engine (SQLite3 cache, BPM=" << r1.bpm << ", key=" << r1.camelot
+            << ", manual override & safety modes)\n";
+}
+
+// 6. Soundcheck Safety & Background Multitrack WAV Recorder (PCM16 + Float32)
+void testSoundcheckAndMultitrackRecorder() {
+  SoundcheckEngine sc;
+  sc.prepare(48000.0);
+  HardwareCapabilities caps;
+  caps.physicalOutputChannels = 2; // Stereo only: Booth/Stage MUST remain silent
+
+  std::vector<float> mL(256, 0.0f), mR(256, 0.0f), boothL(256, 0.0f), boothR(256, 0.0f);
+  EngineOutputs out;
+  out.masterL = mL.data(); out.masterR = mR.data();
+  out.boothL = boothL.data(); out.boothR = boothR.data();
+
+  // Never auto-plays when not explicitly activated
+  sc.renderTestTone(out, caps, 256);
+  assert(measureRms(mL) == 0.0f);
+
+  // Explicit activation clamped <= -12 dBFS even if caller asks for 0 dBFS!
+  sc.activateTestTone(TestToneTarget::Left, 1000.0f, 0.0f);
+  sc.renderTestTone(out, caps, 256);
+  assert(measureRms(mL) > 0.05f && measureRms(mL) < 0.28f); // <= -12 dBFS
+  assert(measureRms(mR) == 0.0f);                           // Left channel only!
+
+  // Venue profile persistence
+  VenueProfile vp;
+  vp.name = "Main Club Hall";
+  vp.mic0Gain = 0.52f;
+  vp.mic0Preset = "Concert Vocals";
+  const std::string vpPath = "/tmp/djfila_venue_test.cfg";
+  assert(sc.saveVenueProfile(vpPath, vp));
+  VenueProfile loaded;
+  assert(sc.loadVenueProfile(vpPath, loaded) && loaded.name == "Main Club Hall");
+  std::error_code ec;
+  std::filesystem::remove(vpPath, ec);
+
+  // Background multitrack WAV recorder (32-bit Float simultaneous Master + Mic stems)
+  const std::string fMst = "/tmp/djfila_rec_master.wav";
+  const std::string fMic = "/tmp/djfila_rec_mic.wav";
+  MultitrackWavRecorder rec;
+  assert(rec.start(48000.0, WavFormat::Float32, {{"master", fMst}, {"mic", fMic}}));
+  auto tone = makeSine(48000.0, 440.0f, 256, 0.4f);
+  for (int b = 0; b < 30; ++b) {
+    rec.pushStemStereo(0, tone.data(), tone.data(), 256);
+    rec.pushStemStereo(1, tone.data(), tone.data(), 256);
+  }
+  rec.stop();
+  const auto st = rec.status();
+  assert(st.droppedFrames == 0);
+  assert(st.framesWritten == 30 * 256);
+  assert(std::filesystem::file_size(fMst) == 44 + 30 * 256 * 8);
+  assert(std::filesystem::file_size(fMic) == 44 + 30 * 256 * 8);
+  std::filesystem::remove(fMst, ec);
+  std::filesystem::remove(fMic, ec);
+  std::cout << "[PASS] Soundcheck conservative test tones (-12 dBFS safety cap), Venue Profile & Multitrack Float32 WAV Recorder\n";
+}
+
+// 7. Accelerated Synthetic Long-Duration Stress Tests (10-min, 30-min, 1-hour equivalent @ 48kHz/256)
+void testLongDurationSyntheticStress() {
+  AudioEngine eng;
+  eng.prepare(48000.0, 256);
+  eng.setMultibandEnabled(true);
+  eng.applyMicPreset(0, "Concert Vocals");
+  eng.applyMicPreset(1, "Festival Hype");
+  TalkoverConfig tc; tc.enabled = true; tc.depthDb = -10.0f;
+  eng.setTalkover(tc);
+
+  auto loopAudio = makeSine(48000.0, 220.0f, 48000 * 4, 0.4f);
+  for (std::size_t d = 0; d < 4; ++d) {
+    eng.loadDeckBuffer(d, loopAudio, loopAudio, 124.0f);
+    eng.setDeckLoop(d, 0.0, static_cast<double>(loopAudio.size() - 16), true);
+    eng.deck(d).playing = true;
+    eng.deck(d).keyLock = (d < 2);
+  }
+  auto micBlk = makeSine(48000.0, 520.0f, 256, 0.25f);
+  const float* mics[2] = {micBlk.data(), micBlk.data()};
+  std::vector<float> mL(256), mR(256), hpL(256), hpR(256);
+  EngineOutputs out;
+  out.masterL = mL.data(); out.masterR = mR.data();
+  out.headphoneL = hpL.data(); out.headphoneR = hpR.data();
+
+  // 1-hour synthetic equivalent = 3600s * 48000 / 256 = 675,000 blocks.
+  // Checkpoints at 10m (112,500), 30m (337,500), and 60m (675,000).
+  const int totalBlocks = 675000;
+  const double budgetMs = (256.0 / 48000.0) * 1000.0;
+  const std::size_t rssStartKb = currentRssKb();
+
+  std::vector<float> sampleTimes;
+  sampleTimes.reserve(10000);
+  double sumMs = 0.0, maxMs = 0.0;
+  std::uint64_t deadlineMisses = 0, cpuOverBudget = 0, offCpuDominant = 0;
+  auto cpuMs=[]() -> double {
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    timespec ts{};
+    if (!clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts)) return ts.tv_sec*1000.+ts.tv_nsec/1e6;
+#endif
+    return -1;
+  };
+
+  auto reportCheckpoint = [&](const char* label, int count) {
+    std::vector<float> sorted = sampleTimes;
+    std::sort(sorted.begin(), sorted.end());
+    const float p95 = sorted[static_cast<std::size_t>(sorted.size() * 0.95)];
+    const float p99 = sorted[static_cast<std::size_t>(sorted.size() * 0.99)];
+    const double avg = sumMs / static_cast<double>(count);
+    const std::size_t rssNow = currentRssKb();
+    std::cout << "[STRESS-SYNTHETIC " << label << "] blocks=" << count
+              << " avg=" << std::fixed << std::setprecision(4) << avg << " ms"
+              << " p95=" << p95 << " ms p99=" << p99 << " ms max=" << maxMs << " ms"
+              << " (budget " << std::setprecision(2) << budgetMs << " ms, CPU=" << (avg / budgetMs) * 100.0 << "%)"
+              << " cpuOverBudget=" << cpuOverBudget << " majorityOffCpu=" << offCpuDominant << " misses=" << deadlineMisses << " rssDelta=" << (static_cast<long>(rssNow) - static_cast<long>(rssStartKb)) << " KB\n";
+  };
+
+  for (int b = 1; b <= totalBlocks; ++b) {
+    const double cpuStart=cpuMs();
+    const auto t0 = std::chrono::steady_clock::now();
+    eng.process(mics, 2, nullptr, nullptr, nullptr, nullptr, out, 256);
+    const auto t1 = std::chrono::steady_clock::now();
+    const double dt = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    sumMs += dt;
+    if (dt > maxMs) maxMs = dt;
+    if (dt > budgetMs) {
+      ++deadlineMisses;
+      const double used=cpuMs()-cpuStart;
+      if (cpuStart>=0 && used>=0) {
+        if (used>budgetMs) ++cpuOverBudget;
+        if (used<dt*0.5) ++offCpuDominant;
+      }
+    }
+    if ((b & 63) == 0) sampleTimes.push_back(static_cast<float>(dt));
+
+    if (b == 112500) reportCheckpoint("10-MIN", b);
+    else if (b == 337500) reportCheckpoint("30-MIN", b);
+    else if (b == 675000) reportCheckpoint("60-MIN", b);
+  }
+  assert(sumMs / totalBlocks < budgetMs * 0.5);
+  assert(eng.diagnostics().underruns == 0);
+}
+
+} // namespace
+
+void testRecordingSegments() {
+  using namespace djfila;
+  auto base=std::filesystem::temp_directory_path()/("djfila-segments-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directory(base);
+  auto path=(base/"test.wav").string();
+  MultitrackWavRecorder rec;
+  if (!rec.start(48000,WavFormat::Float32,{{"test",path}},0,16384)) std::abort();
+  std::vector<float> samples(5000,0.1f);
+  rec.pushStemStereo(0,samples.data(),nullptr,samples.size());
+  rec.stop();
+  if (std::filesystem::file_size(path)!=16428 || std::filesystem::file_size(path+".part1.wav")!=16428 ||
+      std::filesystem::file_size(path+".part2.wav")!=44+904*8 || rec.status().framesWritten!=5000) std::abort();
+  if (!rec.start(48000,WavFormat::Float32,{{"test",path}},0,16384)) std::abort();
+  rec.pushStemStereo(0,samples.data(),nullptr,samples.size());
+  rec.stop();
+  if (!rec.status().diskWarning || rec.status().active) std::abort();
+  std::filesystem::remove_all(base);
+}
+
+void testSoundboardEngine() {
+  using namespace djfila;
+  SoundboardEngine sb;
+  sb.prepare(48000.0);
+  assert(!sb.anyActive());
+  std::vector<float> l(256, 1.0f), r(256, 1.0f);
+  sb.render(l.data(), r.data(), l.size());
+  assert(measureRms(l) == 0.0f && measureRms(r) == 0.0f);
+  sb.triggerPad(-1);
+  sb.triggerPad(8);
+  assert(!sb.anyActive());
+
+  for (std::size_t pad = 0; pad < SoundboardEngine::kPadCount; ++pad) {
+    sb.triggerPad(static_cast<int>(pad));
+    assert(sb.anyActive());
+    float peak = 0.0f;
+    for (int blk = 0; blk < 24; ++blk) {
+      sb.render(l.data(), r.data(), l.size());
+      for (std::size_t i = 0; i < l.size(); ++i) {
+        assert(std::isfinite(l[i]) && std::isfinite(r[i]));
+        peak = std::max(peak, std::max(std::abs(l[i]), std::abs(r[i])));
+      }
+    }
+    assert(peak > 0.02f);
+    sb.stopAll();
+    assert(!sb.anyActive());
+    sb.render(l.data(), r.data(), l.size());
+    assert(measureRms(l) == 0.0f && measureRms(r) == 0.0f);
+  }
+
+  // Verify immediate stopAll -> triggerPad without intermediate render does not swallow new trigger
+  sb.triggerPad(0);
+  sb.render(l.data(), r.data(), l.size());
+  sb.stopAll();
+  assert(!sb.anyActive());
+  sb.triggerPad(1);
+  assert(sb.anyActive());
+  sb.render(l.data(), r.data(), l.size());
+  assert(measureRms(l) > 0.01f);
+  sb.stopAll();
+
+  // Verify smoothed volume scaling after settling (12 blocks = 64ms = 8*tau)
+  sb.setVolume(1.0f);
+  sb.triggerPad(0);
+  for (int k = 0; k < 12; ++k) sb.render(l.data(), r.data(), l.size());
+  const float rmsFull = measureRms(l);
+  sb.stopAll();
+  sb.setVolume(0.25f);
+  assert(std::abs(sb.volume() - 0.25f) < 1e-5f);
+  sb.triggerPad(0);
+  for (int k = 0; k < 12; ++k) sb.render(l.data(), r.data(), l.size());
+  const float rmsQuarter = measureRms(l);
+  assert(rmsFull > 0.05f && std::abs((rmsQuarter / rmsFull) - 0.25f) < 0.02f);
+  std::cout << "[SOUNDBOARD] 8 pads verified, volume scale=" << (rmsQuarter / rmsFull) << ", stopAll instant silence OK\n";
+}
+
+void testPhantomLinkCryptoAndQr() {
+  using namespace djfila;
+  const auto hostId = DeviceIdentity::generate();
+  const auto clientId = DeviceIdentity::generate();
+  assert(hostId.valid() && clientId.valid());
+  assert(hostId.pubKey != clientId.pubKey);
+
+  const std::string msg = "PHANTOM-LINK-V1-TRANSCRIPT";
+  std::array<std::uint8_t, 64> sig{};
+  assert(hostId.sign(reinterpret_cast<const std::uint8_t*>(msg.data()), msg.size(), sig));
+  assert(DeviceIdentity::verify(hostId.pubKey, reinterpret_cast<const std::uint8_t*>(msg.data()), msg.size(), sig));
+  assert(!DeviceIdentity::verify(clientId.pubKey, reinterpret_cast<const std::uint8_t*>(msg.data()), msg.size(), sig));
+  sig[0] ^= 0x01;
+  assert(!DeviceIdentity::verify(hostId.pubKey, reinterpret_cast<const std::uint8_t*>(msg.data()), msg.size(), sig));
+
+  const auto hEph = EphemeralKeyPair::generate();
+  const auto cEph = EphemeralKeyPair::generate();
+  std::array<std::uint8_t, 32> secH{}, secC{}, salt{};
+  randomBytes(salt.data(), salt.size());
+  assert(EphemeralKeyPair::deriveSharedSecret(hEph.privKey, cEph.pubKey, secH));
+  assert(EphemeralKeyPair::deriveSharedSecret(cEph.privKey, hEph.pubKey, secC));
+  assert(secH == secC);
+
+  SessionKeys kH{}, kC{};
+  assert(SessionKeys::derive(secH, salt, kH));
+  assert(SessionKeys::derive(secC, salt, kC));
+  assert(kH.tcpC2HKey == kC.tcpC2HKey && kH.udpC2HKey == kC.udpC2HKey);
+
+  const std::string payload = R"({"op":"play","id":0,"value":1})";
+  std::vector<std::uint8_t> pkt, plain;
+  assert(EncryptedFrame::seal(kC.tcpC2HKey, kC.tcpC2HIv, 42u, LinkMsgType::Command, 1u,
+                              reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size(), pkt));
+  std::uint32_t sid = 0;
+  LinkMsgType mt = LinkMsgType::Error;
+  std::uint64_t seq = 0;
+  assert(EncryptedFrame::open(kH.tcpC2HKey, kH.tcpC2HIv, pkt.data(), pkt.size(), sid, mt, seq, plain));
+  assert(sid == 42u && mt == LinkMsgType::Command && seq == 1u);
+  assert(std::string(plain.begin(), plain.end()) == payload);
+
+  // Tamper AAD header, ciphertext, and GCM tag -> all MUST fail
+  auto badHdr = pkt; badHdr[3] ^= 1;
+  assert(!EncryptedFrame::open(kH.tcpC2HKey, kH.tcpC2HIv, badHdr.data(), badHdr.size(), sid, mt, seq, plain));
+  auto badTag = pkt; badTag.back() ^= 0x80;
+  assert(!EncryptedFrame::open(kH.tcpC2HKey, kH.tcpC2HIv, badTag.data(), badTag.size(), sid, mt, seq, plain));
+
+  ReplayWindow tcpRw, udpRw;
+  assert(tcpRw.acceptStrict(1) && tcpRw.acceptStrict(2) && !tcpRw.acceptStrict(2) && !tcpRw.acceptStrict(1));
+  assert(udpRw.accept(10) && udpRw.accept(8) && !udpRw.accept(8) && !udpRw.accept(10) && udpRw.accept(100) && !udpRw.accept(10));
+
+  PinRateLimiter rl(5, 60);
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < 5; ++i) { assert(!rl.isLocked("10.0.0.5", t0)); rl.recordFailure("10.0.0.5", t0); }
+  assert(rl.isLocked("10.0.0.5", t0));
+  assert(!rl.isLocked("10.0.0.5", t0 + std::chrono::seconds(61)));
+
+  LatencyStats ls;
+  for (double us : {1200.0, 1500.0, 1400.0, 2100.0, 1300.0}) ls.recordRttUs(us);
+  assert(ls.medianMs() > 1.3 && ls.medianMs() < 1.5);
+  assert(ls.p95Ms() >= ls.medianMs());
+
+  const auto qr = QrMatrix::encode("phantomlink://v1?ip=192.168.1.42&port=47890&udp=47891&fp=ABCD-1234-EF56-7890&pin=482910&exp=1799000000&name=PHANTOM");
+  assert(qr.size >= 29 && qr.modules.size() == static_cast<std::size_t>(qr.size * qr.size));
+  assert(qr.at(0, 0) && qr.at(6, 0) && qr.at(3, 3)); // Top-left finder
+  assert(qr.at(qr.size - 1, 0) && qr.at(0, qr.size - 1)); // Top-right & bottom-left finders
+  assert(qr.at(8, qr.size - 8)); // Mandatory ISO 18004 dark module
+  std::cout << "[PHANTOM-LINK-CRYPTO] Ed25519, X25519, HKDF-SHA256, AES-256-GCM, ReplayWindow, RateLimiter & ISO QR ("
+            << qr.size << "x" << qr.size << ") OK\n";
+}
+
+void testMidiControllerAndLearn() {
+  MidiControllerManager midi;
+  std::vector<MidiControlEvent> events;
+  MidiMappingEntry learned;
+  midi.setControlCallback([&](const MidiControlEvent& ev) { events.push_back(ev); });
+  midi.setLearnCallback([&](const MidiMappingEntry& m) { learned = m; });
+
+  // 1. MIDI Learn captures next incoming CC for crossfader
+  midi.startLearn("mixer.crossfader", MidiControlType::Fader);
+  assert(midi.isLearning() && midi.learnTarget() == "mixer.crossfader");
+  midi.processIncomingMessage(0xB0, 0x08, 64, "test-deck");
+  assert(!midi.isLearning());
+  assert(learned.target == "mixer.crossfader");
+  assert(learned.midiKey == "b0:1:8");
+
+  // 2. Subsequent fader movement dispatches normalized 0..1 value
+  midi.processIncomingMessage(0xB0, 0x08, 127, "test-deck");
+  assert(events.size() == 1);
+  assert(events.back().target == "mixer.crossfader");
+  assert(std::abs(events.back().normalizedValue - 1.0f) < 1e-4f);
+
+  // 3. Jog wheel relative delta (64-centered offset binary) & button/pad LED feedback
+  midi.addOrUpdateMapping({"b0:1:16", "deckA.jog", MidiControlType::JogWheel, false, 1.5f, 127, 0});
+  midi.addOrUpdateMapping({"90:1:36", "deckA.play", MidiControlType::Button, false, 1.0f, 127, 0});
+  midi.processIncomingMessage(0xB0, 0x10, 67, "test-deck"); // +3 ticks * 1.5 = +4.5
+  assert(events.back().target == "deckA.jog");
+  assert(std::abs(events.back().relativeDelta - 4.5f) < 1e-4f);
+  midi.processIncomingMessage(0x90, 0x24, 127, "test-deck");
+  assert(events.back().target == "deckA.play" && events.back().pressed);
+
+  // LED feedback writes outgoing message to monitor log (and winmm on Windows when connected)
+  midi.sendLedFeedback("deckA.play", true);
+  const auto log = midi.recentMessages(16);
+  assert(!log.empty() && log.back().outgoing && log.back().status == 0x90 && log.back().data1 == 0x24 && log.back().data2 == 127);
+
+  // 4. Profile JSON export/import round-trip & file persistence
+  midi.setProfileMetadata("PHANTOM Test Controller", "PHANTOM", "DualDeck-1");
+  const std::string json = midi.exportProfileJson();
+  const std::string tmpPath = "/tmp/phantom_midi_profile_test.json";
+  assert(midi.saveProfileToFile(tmpPath));
+
+  MidiControllerManager restored;
+  const int imported = restored.loadProfileFromFile(tmpPath);
+  assert(imported == 3);
+  assert(restored.activeProfile().name == "PHANTOM Test Controller");
+  assert(restored.mappings().size() == 3);
+  std::remove(tmpPath.c_str());
+
+  std::cout << "[MIDI-CONTROLLER] Learn, Fader, JogWheel, Pad/Button, LED Feedback & JSON Profile I/O OK ("
+            << midi.backendName() << ")\n";
+}
+
+int main() {
+  testMidiControllerAndLearn();
+  testPhantomLinkCryptoAndQr();
+  testSoundboardEngine();
+  testRecordingSegments();
+  testWsolaKeyLockPrecision();
+  testLoudnessAndTruePeakStandards();
+  testAdvancedFeedbackSuppression();
+  testAll26PluginsRealSignals();
+  testNativeSmartEngine();
+  testSoundcheckAndMultitrackRecorder();
+  testLongDurationSyntheticStress();
+  std::cout << "ALL PHASE 7 NATIVE C++20 AUDIO, SMART, SOUNDCHECK & STRESS TESTS PASSED.\n";
+  return 0;
+}

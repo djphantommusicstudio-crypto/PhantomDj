@@ -1,0 +1,13 @@
+{
+  "name": "fila-dj",
+  "version": "0.7.0",
+  "private": true,
+  "type": "module",
+  "description": "PHANTOM — Command the Sound (native C++20/Qt + local development preview)",
+  "scripts": {
+    "start": "node server/app.mjs",
+    "test": "node --test tests/browser.mjs",
+    "test:dom": "node tests/workspace.mjs",
+    "test:smart": "node --test scripts/test-smart-concert.mjs"
+  }
+}

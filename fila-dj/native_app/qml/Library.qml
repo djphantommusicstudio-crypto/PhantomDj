@@ -1,0 +1,177 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import QtQuick.Dialogs
+Drawer {
+    id: drawer
+    property var rows: []
+    property var rules: []
+    property var plays: []
+    onOpened: { rows=studio.libraryEntries(); rules=studio.smartPlaylists() }
+    Dialog {
+        id: saveRule
+        title: "Save current filters"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        standardButtons: Dialog.Save | Dialog.Cancel
+        TextField { id: ruleName; placeholderText: "New smart playlist name"; maximumLength: 100 }
+        onAccepted: {
+            let ok=studio.saveSmartPlaylist(ruleName.text,{query:query.text,bpm:Number(bpm.text),energy:Number(energy.text),favorite:stars.checked,sort:sort.currentIndex})
+            if (ok) { drawer.rules=studio.smartPlaylists(); ruleName.clear(); ruleNotice.text="" }
+            else ruleNotice.text="Choose a new playlist name and valid filters."
+        }
+    }
+    Drawer {
+        id: history
+        width: drawer.width
+        height: drawer.height
+        onOpened: drawer.plays=studio.performanceHistory()
+        ColumnLayout {
+            anchors.fill: parent
+            RowLayout {
+                Label { text: "Performance history"; Layout.fillWidth: true }
+                Button { text: "Close"; onClicked: history.close() }
+            }
+            ListView {
+                Layout.fillWidth: true; Layout.fillHeight: true; clip: true; model: drawer.plays
+                delegate: ItemDelegate {
+                    required property var modelData
+                    width: ListView.view.width
+                    text: new Date(modelData.time).toLocaleString()+"  ·  "+modelData.name
+                    onClicked: if (studio.openTrack(deck.currentIndex,modelData.path)) { history.close(); drawer.close() }
+                }
+            }
+        }
+    }
+    Connections {
+        target: studio
+        function onCatalogChanged() { drawer.rows = studio.libraryEntries() }
+    }
+    Dialog {
+        id: edit
+        property string path
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        title: "Track details"
+        standardButtons: Dialog.Save | Dialog.Cancel
+        ColumnLayout {
+            TextField { id: playlist; placeholderText: "Playlist name" }
+            Label { text: "Rating (0 clears)" }
+            SpinBox { id: rating; from: 0; to: 5 }
+        }
+        onAccepted: {
+            studio.updateTrack(path,"rating",rating.value)
+            studio.updateTrack(path,"playlist",playlist.text)
+        }
+    }
+    FileDialog {
+        id: replacement
+        property string oldPath
+        title: "Locate the same track to restore its cues and grid"
+        onAccepted: studio.relinkTrack(oldPath,selectedFile)
+    }
+    FolderDialog { id: folder; onAccepted: studio.scanFolder(selectedFolder) }
+    background: Rectangle { color: "#10151e" }
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.margins: 12
+        RowLayout {
+            Label { text: "Local library"; color: "#20d8ff"; font.bold: true; Layout.fillWidth: true }
+            Button { text: "Scan folder"; enabled: !studio.concertMode; onClicked: folder.open() }
+            Button { text: "Close"; onClicked: drawer.close() }
+        }
+        TextField { id: query; Layout.fillWidth: true; placeholderText: "Title, artist, album, genre or key" }
+        RowLayout {
+            CheckBox { id: stars; text: "★"; palette.windowText: "#ffd270" }
+            TextField { id: bpm; placeholderText: "Min BPM"; Layout.fillWidth: true; validator: IntValidator { bottom: 0; top: 400 } }
+            ComboBox { id: deck; model: ["Deck A","Deck B","Deck C","Deck D"] }
+        }
+        RowLayout {
+            ComboBox { id: sort; model: ["All tracks","Recently played","Rated 4+"]; Layout.fillWidth: true }
+            TextField { id: energy; placeholderText: "Min energy"; Layout.fillWidth: true; validator: DoubleValidator { bottom: 0; top: 1 } }
+        }
+        RowLayout {
+            ComboBox {
+                Layout.fillWidth: true
+                model: drawer.rules
+                textRole: "name"
+                displayText: currentIndex < 0 ? "Smart playlists" : currentText
+                currentIndex: -1
+                onActivated: {
+                    let r=drawer.rules[currentIndex].filters
+                    query.text=r.query; bpm.text=r.bpm ? String(r.bpm) : ""; energy.text=r.energy ? String(r.energy) : ""
+                    sort.currentIndex=r.sort; stars.checked=r.favorite
+                }
+            }
+            Button { text: "Save filters"; onClicked: saveRule.open() }
+            Button { text: "History"; onClicked: history.open() }
+        }
+        Label { id: ruleNotice; visible: !!text; wrapMode: Text.Wrap; Layout.fillWidth: true; color: "#ffc877" }
+        Button {
+            Layout.fillWidth: true
+            id: mixButton
+            text: studio.automix() ? "Take over mix" : "Automix this list on A / B"
+            onClicked: {
+                if (studio.automix()) studio.setAutomix(false)
+                else if (studio.startPlaylistMix(tracks.model)) drawer.close()
+            }
+            Connections {
+                target: studio
+                function onChanged() { mixButton.text=studio.automix() ? "Take over mix" : "Automix this list on A / B" }
+            }
+        }
+        ListView {
+            id: tracks
+            Layout.fillHeight: true
+            Layout.fillWidth: true
+            clip: true
+            model: drawer.rows.filter(t => (!stars.checked || t.favorite) &&
+                (!bpm.text || t.bpm >= Number(bpm.text)) &&
+                (!energy.text || t.energy >= Number(energy.text)) &&
+                (sort.currentIndex === 0 || (sort.currentIndex === 1 ? !!t.lastPlayed : t.rating >= 4)) &&
+                [t.name,t.artist,t.album,t.genre,t.key,t.playlist].join(" ").toLowerCase().includes(query.text.toLowerCase()))
+                .sort((a,b) => sort.currentIndex === 1 ? b.lastPlayed-a.lastPlayed : 0)
+            delegate: RowLayout {
+                required property var modelData
+                width: ListView.view.width
+                height: 66
+                Button {
+                    text: modelData.favorite ? "★" : "☆"
+                    onClicked: { studio.toggleFavorite(modelData.path); drawer.rows = studio.libraryEntries() }
+                }
+                Image {
+                    source: modelData.cover || ""
+                    visible: status === Image.Ready && drawer.width > 420
+                    Layout.preferredWidth: 44; Layout.preferredHeight: 44
+                    fillMode: Image.PreserveAspectCrop; asynchronous: true
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Label { Layout.fillWidth: true; elide: Text.ElideRight; color: "white"; text: modelData.name }
+                    Label {
+                        Layout.fillWidth: true; elide: Text.ElideRight; color: "#99acc4"
+                        text: [modelData.playlist,modelData.artist,modelData.key,modelData.bpm ? Math.round(modelData.bpm)+" BPM" : "",modelData.status].filter(Boolean).join(" · ")
+                    }
+                }
+                ToolButton {
+                    text: "⋯"; palette.buttonText: "#20d8ff"
+                    onClicked: {
+                        edit.path = modelData.path
+                        playlist.text = modelData.playlist || ""
+                        rating.value = modelData.rating || 0
+                        edit.open()
+                    }
+                }
+                Button {
+                    text: modelData.exists ? "Load" : "Locate"
+                    onClicked: {
+                        if (!modelData.exists) {
+                            replacement.oldPath=modelData.path
+                            replacement.open()
+                        } else if (studio.openTrack(deck.currentIndex,modelData.path)) drawer.close()
+                    }
+                }
+            }
+        }
+    }
+}

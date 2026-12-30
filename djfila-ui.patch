@@ -1,0 +1,550 @@
+--- a/ui/Main.qml
++++ b/ui/Main.qml
+@@ -104,7 +104,7 @@
+         contentItem: Label { id: errorLabel; wrapMode: Text.Wrap; color: theme.text }
+     }
+     property bool manualDesk:false
+-    property bool live: !manualDesk && width>=580 && width>height && (height<=560 || Qt.platform.os==="android") && !four
++    property bool live: !manualDesk && !four && ((width >= 580 && width > height && (height <= 560 || Qt.platform.os === "android")) || (width >= 320 && width <= 550 && height >= 580 && height > width))
+     Live {anchors.fill:parent;visible:root.live;prefs:signature;onDesk:root.manualDesk=true;onLink:linkPanel.open()}
+     footer: Rectangle {
+         visible:!root.live
+--- a/ui/components/Live.qml
++++ b/ui/components/Live.qml
+@@ -17,15 +17,21 @@
+     property int selected: 0
+     property bool hubOpen: false
+ 
+-    readonly property int head: Math.round(Math.max(50, Math.min(70, height * 0.165)))
+-    readonly property int bar: Math.round(Math.max(30, Math.min(42, height * 0.098)))
+-    readonly property int foot: Math.round(Math.max(94, Math.min(132, height * 0.315)))
+-    readonly property int midY: head + 2
+-    readonly property int midH: Math.max(80, height - head - foot - bar - 4)
+-    readonly property int meterW: Math.max(14, Math.min(20, Math.round(width * 0.022)))
+-    readonly property int platterSize: Math.round(Math.min(midH - 2, width * 0.232))
+-    readonly property int waveX: meterW + platterSize + 14
+-    readonly property int waveW: Math.max(120, width - 2 * waveX)
++    // Keep both decks visible on phones; reserve explicit regions for every control.
++    readonly property bool portrait: height > width
++    readonly property int head: portrait ? 84 : Math.round(Math.max(50, Math.min(70, height * 0.165)))
++    readonly property int bar: portrait ? 52 : Math.round(Math.max(32, Math.min(44, height * 0.098)))
++    readonly property int foot: portrait ? Math.round(Math.max(180, Math.min(212, height * 0.25))) : Math.round(Math.max(94, Math.min(132, height * 0.315)))
++    readonly property int midY: head + 3
++    readonly property int midH: Math.max(80, height - head - foot - bar - 7)
++    readonly property int meterW: portrait ? 12 : Math.max(14, Math.min(20, Math.round(width * 0.022)))
++    readonly property int platterSize: portrait ? Math.round(Math.min(width * 0.42, midH * 0.55))
++        : Math.round(Math.min(midH - 4, width * 0.232))
++    readonly property int waveX: portrait ? 6 : meterW + platterSize + 14
++    readonly property int waveW: portrait ? width - 12 : Math.max(80, width - 2 * waveX)
++    readonly property int waveH: portrait ? Math.max(44, midH - platterSize - 8) : midH
++    readonly property int wheelY: portrait ? midY + waveH + 5 : midY
++    readonly property int wheelH: portrait ? platterSize : midH
+ 
+     readonly property var cuePalette: ["#e53945","#fb8c00","#2962ff","#d81b60","#2eb85c","#00acc1","#ffb300","#8e24aa"]
+     readonly property var padFxNames: ["Echo 1/2","Echo 1","Dub 3/4","LP Sweep","HP Sweep","Half Spd","Back 2b","FX Off"]
+@@ -183,8 +189,8 @@
+         z: 3
+         x: (live.width - width) / 2
+         y: 3
+-        width: Math.min(72, live.width * 0.10)
+-        height: Math.round(live.head * 0.56)
++        width: live.portrait ? 104 : Math.min(72, live.width * 0.10)
++        height: live.portrait ? 22 : Math.round(live.head * 0.56)
+         radius: 6
+         color: "#111722"
+         border.color: live.remote ? (live.ready ? "#4ae176" : "#ffb52e") : "#2a3546"
+@@ -202,7 +208,7 @@
+         x: live.waveX
+         y: live.midY
+         width: live.waveW
+-        height: live.midH
++        height: live.waveH
+         radius: 6
+         color: "#090d14"
+         border.color: "#1e2736"
+@@ -322,10 +328,10 @@
+ 
+             // ---------- TOP SECTION: Mirrored Track Info, Artwork Tile, Camelot Key & Overview ----------
+             Item {
+-                x: d.rightSide ? d.halfW + 38 : 4
+-                y: 2
+-                width: d.halfW - 42
+-                height: Math.round(live.head * 0.58)
++                x: live.portrait ? (d.rightSide ? d.halfW + 3 : 5) : (d.rightSide ? d.halfW + 38 : 4)
++                y: live.portrait ? 27 : 2
++                width: live.portrait ? d.halfW - 8 : d.halfW - 42
++                height: live.portrait ? 32 : Math.round(live.head * 0.58)
+ 
+                 // Outer Album Art / Load Tile
+                 Rectangle {
+@@ -413,7 +419,7 @@
+             // Full-Track Overview Waveform
+             Scope {
+                 x: d.rightSide ? d.halfW + 2 : 4
+-                y: Math.round(live.head * 0.62)
++                y: live.portrait ? 62 : Math.round(live.head * 0.62)
+                 width: d.halfW - 6
+                 height: Math.max(16, live.head - y - 1)
+                 deckId: d.index
+@@ -429,9 +435,9 @@
+             // ---------- MIDDLE SECTION: Outer Segmented LED Level Meter + Crate Button + 3D Platter ----------
+             Item {
+                 x: d.rightSide ? live.width - live.meterW - 3 : 3
+-                y: live.midY
++                y: live.wheelY
+                 width: live.meterW
+-                height: live.midH
++                height: live.wheelH
+ 
+                 Column {
+                     x: 2; y: 2
+@@ -468,7 +474,7 @@
+                 synced: live.isSynced(d.index)
+                 width: live.platterSize; height: width
+                 x: d.rightSide ? (live.width - live.meterW - width - 8) : (live.meterW + 8)
+-                y: live.midY + (live.midH - height) / 2
++                y: live.wheelY + (live.wheelH - height) / 2
+                 onGesture: (frame,bend,drag) => studio.perform({op:"wheel",id:d.index,value:frame,bend:bend,drag:drag})
+             }
+ 
+@@ -479,25 +485,27 @@
+                 width: d.halfW - 6
+                 height: live.foot
+ 
+-                readonly property int transH: Math.round(height * 0.32)
+-                readonly property int padsY: transH + 3
++                readonly property int transH: live.portrait ? 42 : Math.round(height * 0.32)
++                readonly property int utilH: live.portrait ? 37 : 0
++                readonly property int padsY: transH + utilH + (live.portrait ? 8 : 3)
+                 readonly property int padsH: height - padsY - 2
+                 readonly property int modeW: Math.max(44, Math.min(60, Math.round(width * 0.145)))
+-                readonly property int gridW: width - modeW - 4
++                readonly property int gridW: live.portrait ? width : width - modeW - 4
+ 
+                 // Mirrored Transport Strip (outer Mix + rounded Play pill + Cue + Sync + Loop 4 + Expand)
+                 Row {
+                     x: 0; y: 0; width: parent.width; height: parent.transH
+                     spacing: 3
+-                    layoutDirection: d.rightSide ? Qt.RightToLeft : Qt.LeftToRight
++                    layoutDirection: d.rightSide && !live.portrait ? Qt.RightToLeft : Qt.LeftToRight
+ 
+                     Key {
++                        visible: !live.portrait
+                         width: Math.round((parent.width - 15) * 0.13); height: parent.height; rad: height/2
+                         text: "Mix"; tint: d.ink; highlighted: live.hubOpen
+                         onClicked: live.hubOpen = !live.hubOpen
+                     }
+                     Key {
+-                        width: Math.round((parent.width - 15) * 0.21); height: parent.height; rad: height/2
++                        width: live.portrait ? (parent.width - 9) / 4 : Math.round((parent.width - 15) * 0.21); height: parent.height; rad: height/2
+                         text: d.track.playing ? "II" : "PLAY"
+                         tint: d.ink; fill: "#1a2636"; activeFill: Qt.darker(d.ink, 1.45)
+                         highlighted: d.track.playing
+@@ -505,13 +513,13 @@
+                         onClicked: d.cmd("play", 0, d.track.playing ? 0 : 1)
+                     }
+                     Key {
+-                        width: Math.round((parent.width - 15) * 0.16); height: parent.height; rad: height/2
++                        width: live.portrait ? (parent.width - 9) / 4 : Math.round((parent.width - 15) * 0.16); height: parent.height; rad: height/2
+                         text: "CUE"; tint: "#ffb52e"
+                         enabled: d.track.count > 0
+                         onClicked: d.cmd("pad", 0)
+                     }
+                     Key {
+-                        width: Math.round((parent.width - 15) * 0.20); height: parent.height; rad: height/2
++                        width: live.portrait ? (parent.width - 9) / 4 : Math.round((parent.width - 15) * 0.20); height: parent.height; rad: height/2
+                         text: live.width < 720 ? "SYNC" : "SYNC BPM"
+                         tint: live.isSynced(d.index) ? "#4ae176" : d.ink
+                         highlighted: live.isSynced(d.index)
+@@ -519,13 +527,14 @@
+                         onClicked: d.cmd("match")
+                     }
+                     Key {
+-                        width: Math.round((parent.width - 15) * 0.17); height: parent.height; rad: height/2
++                        width: live.portrait ? (parent.width - 9) / 4 : Math.round((parent.width - 15) * 0.17); height: parent.height; rad: height/2
+                         text: d.track.loop ? "EXIT" : "LOOP 4"
+                         tint: "#4ae176"; highlighted: d.track.loop
+                         enabled: d.track.count > 0 && (d.track.loop || d.track.bpm > 0)
+                         onClicked: d.cmd("loop", 4)
+                     }
+                     Key {
++                        visible: !live.portrait
+                         width: Math.max(28, parent.width - 15 - Math.round((parent.width-15)*0.13) - Math.round((parent.width-15)*0.21) - Math.round((parent.width-15)*0.16) - Math.round((parent.width-15)*0.20) - Math.round((parent.width-15)*0.17))
+                         height: parent.height; rad: height/2
+                         text: "BIG"; tint: d.ink
+@@ -535,20 +544,36 @@
+ 
+                 // Outer Vertical Pad Mode Tile (cycles Hot Cues, Loops, Jump, Pad FX, Sampler)
+                 Key {
+-                    x: d.rightSide ? parent.width - parent.modeW : 0
+-                    y: parent.padsY
+-                    width: parent.modeW
+-                    height: parent.padsH
++                    x: live.portrait ? 0 : (d.rightSide ? parent.width - parent.modeW : 0)
++                    y: live.portrait ? parent.transH + 4 : parent.padsY
++                    width: live.portrait ? (parent.width - 8) * 0.52 : parent.modeW
++                    height: live.portrait ? parent.utilH : parent.padsH
+                     rad: 6
+                     tint: d.ink
+                     fill: "#141a24"
+-                    text: "PADS\n" + ["CUES","LOOPS","JUMP","FX","SMPL"][d.mode]
++                    text: (live.portrait ? "" : "PADS\n") + ["CUES","LOOPS","JUMP","FX","SMPL"][d.mode]
+                     onClicked: d.mode = (d.mode + 1) % 5
++                }
++
++                Row {
++                    visible: live.portrait
++                    x: (parent.width - 8) * 0.52 + 4; y: parent.transH + 4
++                    width: parent.width - x; height: parent.utilH; spacing: 3
++                    Key {
++                        width: (parent.width - 3) / 2; height: parent.height
++                        text: "MT"; tint: "#20d8ff"; highlighted: !!d.track.keyLock
++                        onClicked: d.cmd("keyLock", 0, d.track.keyLock ? 0 : 1)
++                    }
++                    Key {
++                        width: (parent.width - 3) / 2; height: parent.height
++                        text: "PFL"; tint: "#ffb52e"; highlighted: !!d.track.pfl
++                        onClicked: d.cmd("pfl", 0, d.track.pfl ? 0 : 1)
++                    }
+                 }
+ 
+                 // 2x4 Dynamic Performance Pad Grid
+                 Grid {
+-                    x: d.rightSide ? 0 : parent.modeW + 4
++                    x: live.portrait ? 0 : (d.rightSide ? 0 : parent.modeW + 4)
+                     y: parent.padsY
+                     width: parent.gridW
+                     height: parent.padsH
+@@ -609,36 +634,47 @@
+         color: "#f20d131c"
+         border.color: "#2e3b4e"
+ 
+-        Column {
+-            anchors.fill: parent; anchors.margins: 6; spacing: 4
++        Flickable {
++            id: hubScroll
++            anchors.fill: parent; anchors.margins: 6
++            contentWidth: width; contentHeight: hubContent.height
++            clip: true
++            boundsBehavior: Flickable.StopAtBounds
++            Column {
++            id: hubContent
++            width: hubScroll.width
++            height: live.portrait ? implicitHeight : hubScroll.height
++            spacing: 4
+ 
+             Repeater {
+                 model: 2
+-                Row {
++                Flow {
+                     id: chRow
+                     required property int index
+                     width: parent.width
+-                    height: (parent.height - 34) / 2
++                    height: live.portrait ? 204 : (parent.height - 38) / 2
+                     spacing: 4
+                     readonly property var trk: live.deckTrack(index)
+                     readonly property color col: live.prefs.colors[index]
+ 
+                     Rectangle {
+-                        width: 26; height: parent.height; radius: 5
++                        width: live.portrait ? 38 : 26; height: live.portrait ? 34 : parent.height; radius: 5
+                         color: Qt.darker(chRow.col, 2.8); border.color: chRow.col
+                         Text { anchors.centerIn: parent; text: "ABCD"[chRow.index]; color: "#fff"; font.bold: true; font.pixelSize: 13 }
+                     }
+ 
+-                    Column {
+-                        width: 40; height: parent.height; spacing: 2
++                    Grid {
++                        columns: live.portrait ? 2 : 1
++                        width: live.portrait ? chRow.width - 42 : 40
++                        height: live.portrait ? 34 : parent.height; spacing: 2
+                         Key {
+-                            width: parent.width; height: (parent.height - 2) / 2; rad: 4
++                            width: live.portrait ? (parent.width - 2) / 2 : parent.width; height: live.portrait ? parent.height : (parent.height - 2) / 2; rad: 4
+                             text: "MT"; tint: "#20d8ff"
+                             highlighted: !!chRow.trk.keyLock
+                             onClicked: live.send(chRow.index, "keyLock", 0, chRow.trk.keyLock ? 0 : 1)
+                         }
+                         Key {
+-                            width: parent.width; height: (parent.height - 2) / 2; rad: 4
++                            width: live.portrait ? (parent.width - 2) / 2 : parent.width; height: live.portrait ? parent.height : (parent.height - 2) / 2; rad: 4
+                             text: "PFL"; tint: "#ffb52e"
+                             highlighted: !!chRow.trk.pfl
+                             onClicked: live.send(chRow.index, "pfl", 0, chRow.trk.pfl ? 0 : 1)
+@@ -650,8 +686,8 @@
+                         Column {
+                             required property int index
+                             required property string modelData
+-                            width: (chRow.width - 102) / 8
+-                            height: chRow.height
++                            width: Math.floor(live.portrait ? (chRow.width - 12) / 4 : (chRow.width - 102) / 8)
++                            height: live.portrait ? 80 : chRow.height
+                             Text {
+                                 anchors.horizontalCenter: parent.horizontalCenter
+                                 text: modelData; color: chRow.col; font.pixelSize: 9; font.bold: true
+@@ -683,10 +719,10 @@
+                 }
+             }
+ 
+-            Row {
+-                width: parent.width; height: 26; spacing: 4
+-                Key { width: 54; height: 26; text: "▼ Hub"; tint: "#20d8ff"; onClicked: live.hubOpen = false }
+-                Text { text: "Mst"; color: "#cbd5e1"; font.pixelSize: 10; anchors.verticalCenter: parent.verticalCenter }
++            Flow {
++                width: parent.width; height: live.portrait ? implicitHeight : 30; spacing: 4
++                Key { width: 54; height: 30; text: "▼ Hub"; tint: "#20d8ff"; onClicked: live.hubOpen = false }
++                Text { text: "Mst"; color: "#cbd5e1"; font.pixelSize: 10; height: 26; verticalAlignment: Text.AlignVCenter }
+                 Slider {
+                     width: parent.width * 0.18; height: 26
+                     value: live.ready ? live.value(1) : 0.45
+@@ -719,6 +755,7 @@
+                     }
+                 }
+             }
++            }
+         }
+     }
+ 
+@@ -733,14 +770,14 @@
+             anchors.fill: parent; anchors.leftMargin: 4; anchors.rightMargin: 4; spacing: 4
+ 
+             Key {
+-                width: 66; height: parent.height - 4; anchors.verticalCenter: parent.verticalCenter
++                width: live.portrait ? 48 : 66; height: parent.height - 4; anchors.verticalCenter: parent.verticalCenter
+                 text: live.remote ? (live.ready ? "PC Link" : "Offline") : "Link"
+                 tint: live.remote ? "#4ae176" : "#9fb2c9"
+                 highlighted: live.remote && live.ready
+                 onClicked: live.link()
+             }
+             Key {
+-                width: 56; height: parent.height - 4; anchors.verticalCenter: parent.verticalCenter
++                width: live.portrait ? 50 : 56; height: parent.height - 4; anchors.verticalCenter: parent.verticalCenter
+                 text: live.hubOpen ? "▼ Hub" : "▲ Hub"
+                 tint: "#20d8ff"; highlighted: live.hubOpen
+                 onClicked: live.hubOpen = !live.hubOpen
+@@ -748,14 +785,14 @@
+             Text { text: "A"; color: live.prefs.colors[0]; font.bold: true; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
+             Slider {
+                 id: cross
+-                width: parent.width - 226
++                width: Math.max(70, parent.width - (live.portrait ? 190 : 238))
+                 height: parent.height
+                 enabled: live.ready
+                 onMoved: live.send(4, "level", 0, value)
+             }
+             Text { text: "B"; color: live.prefs.colors[1]; font.bold: true; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
+             Key {
+-                width: 64; height: parent.height - 4; anchors.verticalCenter: parent.verticalCenter
++                width: live.portrait ? 52 : 64; height: parent.height - 4; anchors.verticalCenter: parent.verticalCenter
+                 text: live.remote ? "Mixer" : "Studio"
+                 onClicked: { if(live.remote) live.hubOpen = !live.hubOpen; else live.desk() }
+             }
+--- a/web/studio.js
++++ b/web/studio.js
+@@ -2,6 +2,7 @@
+ import {SFX_PADS,triggerSfx} from '/sfx.js'
+ import {isHarmonicMatch} from '/analysis.js'
+ import {createMidiController} from '/midi.js'
++import {performanceViewport} from '/screen.js'
+ 
+ const $=s=>document.querySelector(s)
+ function notice(t){
+@@ -229,15 +230,24 @@
+ let studioOverride=false
+ const liveSwitch=document.createElement('button'),hub=document.createElement('button')
+ liveSwitch.id='live-switch';hub.id='live-hub';hub.textContent='Mixer'
+-document.body.append(liveSwitch,hub)
++liveSwitch.type=hub.type='button'
++hub.setAttribute('aria-expanded','false')
++const liveBrand=document.createElement('div')
++liveBrand.id='live-brand';liveBrand.textContent='DjFila'
++document.body.append(liveSwitch,hub,liveBrand)
+ liveSwitch.onclick=()=>{studioOverride=!studioOverride;arrange()}
+-hub.onclick=()=>document.body.classList.toggle('hub-open')
++hub.onclick=()=>{const open=document.body.classList.toggle('hub-open');hub.setAttribute('aria-expanded',String(open));hub.textContent=open?'Close':'Mixer'}
+ window.addEventListener('resize',()=>arrange())
+ function arrange(){
+- const landscape=window.innerWidth>=580&&window.innerHeight<=560&&window.innerWidth>window.innerHeight&&!fourMode
+- const live=landscape&&!studioOverride
++ const viewport=performanceViewport(window.innerWidth,window.innerHeight,fourMode)
++ const portrait=viewport==='portrait'
++ const eligible=Boolean(viewport)
++ const live=eligible&&!studioOverride
+  document.body.classList.toggle('live-show',live)
+- liveSwitch.hidden=!landscape;hub.hidden=!live;liveSwitch.textContent=live?'Studio':'Live'
++ document.body.classList.toggle('live-portrait',live&&portrait)
++ liveBrand.hidden=!live
++ liveSwitch.hidden=!eligible;hub.hidden=!live;liveSwitch.textContent=live?'Studio':'Live'
++ if(!live){document.body.classList.remove('hub-open');hub.setAttribute('aria-expanded','false');hub.textContent='Mixer'}
+  if(live)$('#waves').hidden=false
+ 
+  const mobile=!live&&narrow.matches&&!(window.innerWidth>=650&&window.innerHeight<window.innerWidth)
+--- a/web/screen.js
++++ b/web/screen.js
+@@ -29,6 +29,14 @@
+ export function viewportSummary(width, height) {
+   const orient = width >= height ? 'Landscape' : 'Portrait'
+   return `${Math.round(width)}×${Math.round(height)} · ${orient}`
++}
++
++// Two-deck touch performance is a viewport choice, not a mixer/transport reset.
++export function performanceViewport(width, height, four = false) {
++  if (four) return null
++  if (width >= 580 && height <= 560 && width > height) return 'landscape'
++  if (width >= 320 && width <= 550 && height >= 580 && height > width) return 'portrait'
++  return null
+ }
+ 
+ export function initScreenManager({ decks, notice, onRedraw }) {
+--- a/web/style.css
++++ b/web/style.css
+@@ -579,3 +579,92 @@
+ .live-show .deck-head h2{margin:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+ .live-show .deck-head button{padding:1px 5px}
+ .live-show .mx-fader-row meter{transform:none}
++
++
++/* DjFila mobile performance: original metallic A/B decks, full-width dual waveform
++   and independently accessible cue/pad controls. Studio remains available for advanced tools. */
++#live-brand{display:none}
++body.live-show #live-brand{display:block;position:fixed;pointer-events:none;z-index:3;top:var(--top);left:50%;transform:translateX(-50%);color:#9ecde0;font-size:11px;font-weight:800;letter-spacing:.11em;text-transform:uppercase;background:#0b1420;padding:2px 8px;border-bottom:1px solid #2b657a;border-radius:0 0 6px 6px}
++body.live-show .deck-head{background:linear-gradient(110deg,#111924,#0b1018);border-bottom:2px solid var(--c);border-radius:5px 5px 0 0;padding:3px 5px;box-sizing:border-box;flex-wrap:nowrap}
++body.live-show .deck-head .deck-id{flex:none;color:var(--c)}
++body.live-show .deck-head .deck-metrics{flex-shrink:0;margin-left:0}
++body.live-show .deck-head [data-act=load]{min-width:0;white-space:nowrap}
++body.live-show .waves-wrap{border-color:#293c50}
++body.live-show .waves-wrap::after{content:'';position:absolute;left:50%;top:0;bottom:calc(9 * var(--unit));border-left:1px solid #dce7ef;pointer-events:none;opacity:.7}
++body.live-show #live-switch,body.live-show #live-hub{border-radius:6px}
++body.live-show .pads button{border-radius:5px;min-width:0;overflow:hidden;text-overflow:ellipsis}
++body.live-show.hub-open .console .mixer-cols{inset:calc(var(--top) + 16 * var(--unit)) var(--edge) calc(var(--bottom) + 20 * var(--unit));border:1px solid #314457;border-radius:8px;gap:8px;padding:10px}
++body.live-show.hub-open .mx-ch{align-content:start;gap:8px;padding:6px;box-sizing:border-box}
++body.live-show.hub-open .mx-fader-row meter{position:static;writing-mode:horizontal-tb;width:100%;height:12px;direction:ltr}
++body.live-show.hub-open .mx-master{display:flex!important;align-items:center;justify-content:center;gap:12px;z-index:22;inset:auto var(--edge) calc(var(--bottom) + 10 * var(--unit));height:calc(10 * var(--unit));width:auto;padding:4px;box-sizing:border-box}
++body.live-show.hub-open .mx-master label{display:flex;flex-direction:row;align-items:center}
++body.live-show.hub-open .deck :is([data-act=mt],[data-act=pfl]){display:block!important;position:fixed;z-index:24;left:calc(var(--left) + 4px);top:calc(var(--top) + 16 * var(--unit) + 4px);width:44px;height:28px;font-size:10px;padding:1px;min-height:0;min-width:0}
++body.live-show.hub-open .deck [data-act=pfl]{left:calc(var(--left) + 52px)}
++body.live-show.hub-open .mx-ch-lbl{padding-top:30px}
++body.live-show.hub-open .console .mx-ch .mx-knob{display:grid;grid-template-columns:minmax(0,1fr);gap:2px;width:100%}
++body.live-show.hub-open .mx-ch .mx-knob input{width:100%;min-width:0}
++
++/* Portrait dual-deck layout uses fixed reserved regions sized from the usable viewport,
++   not a shrunken desktop UI. On small screens Studio is the fallback. */
++body.live-portrait{
++ --edge:max(6px,env(safe-area-inset-left),env(safe-area-inset-right));
++ --head:108px;--footer:52px;--transport:42px;--mode-row:37px;--pad-area:92px;
++ --duo:calc(50vw - var(--edge) - 4px);
++ --disc:min(calc(var(--duo) - 22px),calc(25 * var(--unit)));
++ --wave-h:calc(100 * var(--unit) - var(--head) - var(--footer) - var(--transport) - var(--mode-row) - var(--pad-area) - var(--disc) - 20px);
++}
++body.live-portrait #live-brand{font-size:13px;top:calc(var(--top) + 4px);padding:2px 13px}
++.live-portrait .deck-head{top:calc(var(--top) + 29px);height:54px;gap:3px;align-items:center}
++.live-portrait .deck-head .deck-title-wrap{min-width:0;flex:1}
++.live-portrait .deck-head .deck-metrics{display:flex;align-items:center}
++.live-portrait .deck-head .deck-id{font-size:14px;padding:3px}
++.live-portrait .deck-head h2{font-size:12px}
++.live-portrait .deck-head .deck-sub{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:10px}
++.live-portrait .deck-head [data-act=load]{font-size:9px;padding:4px;min-height:34px}
++.live-portrait #slot-b .deck-head{flex-direction:row;text-align:left}
++.live-portrait .overview{top:calc(var(--top) + 85px);height:20px}
++.live-portrait .waves-wrap{inset:calc(var(--top) + var(--head)) var(--edge) auto;height:var(--wave-h);flex-direction:column-reverse}
++.live-portrait .waves-wrap::after{bottom:26px}
++.live-portrait .waves-tools{height:26px;min-height:26px}
++.live-portrait .waves-tools button{min-height:24px}
++.live-portrait #waves{height:calc(var(--wave-h) - 26px);min-height:0}
++.live-portrait #waves canvas:not([hidden]){height:calc((var(--wave-h) - 26px)/2)}
++.live-portrait .deck .jog{top:calc(var(--top) + var(--head) + var(--wave-h) + 6px);left:calc(var(--edge) + (var(--duo) - var(--disc))/2 + 3px);width:var(--disc);height:var(--disc)}
++.live-portrait #slot-b .jog{left:auto;right:calc(var(--edge) + (var(--duo) - var(--disc))/2 + 3px)}
++.live-portrait .jog em b{font-size:clamp(15px,5.2vw,24px)}
++.live-portrait .jog em :is(span,small){font-size:clamp(8px,2.4vw,11px)}
++.live-portrait .mx-fader-row meter{top:calc(var(--top) + var(--head) + var(--wave-h) + 6px);height:var(--disc);width:9px}
++.live-portrait .deck :is([data-act=play],[data-act=cue],[data-act=match],[data-act=loop]){
++ left:calc(var(--left) + var(--n,0)*(var(--duo)/4));bottom:calc(var(--bottom) + var(--footer) + var(--pad-area) + var(--mode-row) + 8px);
++ width:calc(var(--duo)/4 - 2px);height:var(--transport);font-size:10px;border-radius:6px
++}
++.live-portrait [data-act=loop]{--n:3}
++.live-portrait .deck [data-act=expand]{display:none!important}
++.live-portrait .deck :is([data-act=pad-mode],[data-act=mt],[data-act=pfl]){
++ display:block!important;position:fixed;bottom:calc(var(--bottom) + var(--footer) + var(--pad-area) + 4px);height:var(--mode-row);font-size:10px;
++ min-height:0;min-width:0;padding:2px;border-radius:5px
++}
++.live-portrait .deck [data-act=pad-mode]{left:var(--left);width:calc(var(--duo)*.53 - 2px)}
++.live-portrait .deck [data-act=mt]{left:calc(var(--left) + var(--duo)*.53);width:calc(var(--duo)*.235 - 2px)}
++.live-portrait .deck [data-act=pfl]{left:calc(var(--left) + var(--duo)*.765);width:calc(var(--duo)*.235 - 2px)}
++.live-portrait .pads{bottom:calc(var(--bottom) + var(--footer) + 3px);height:calc(var(--pad-area) - 3px);width:var(--duo)}
++.live-portrait .pads button{font-size:10px;line-height:1.1;white-space:normal}
++body.live-portrait>#mix-dock{inset:auto 66px var(--bottom);height:var(--footer)}
++body.live-portrait #live-switch,body.live-portrait #live-hub{width:62px;height:var(--footer);font-size:11px}
++body.live-portrait.hub-open .console .mixer-cols{inset:calc(var(--top) + var(--head)) var(--edge) calc(var(--bottom) + var(--footer) + 98px);display:block!important;padding:6px}
++body.live-portrait.hub-open .console .mx-ch{display:grid!important;width:100%;grid-template-columns:1fr 1fr;gap:6px;border-bottom:1px solid #2e3948}
++body.live-portrait.hub-open .mx-ch-lbl{padding-top:0;grid-column:1/-1}
++body.live-portrait.hub-open .mx-master{bottom:calc(var(--bottom) + var(--footer));height:98px;flex-wrap:wrap;gap:4px;font-size:10px}
++body.live-portrait.hub-open .mx-master label{flex:1 1 42%;font-size:10px;min-width:0}
++body.live-portrait.hub-open .mx-master input{width:100%;min-width:0}
++body.live-portrait.hub-open .deck :is([data-act=mt],[data-act=pfl]){top:calc(var(--top) + var(--head) + 6px);bottom:auto;left:calc(var(--left) + 3px);width:37px;height:34px}
++body.live-portrait.hub-open .deck [data-act=pfl]{left:calc(var(--left) + 43px)}
++body.live-portrait.hub-open .console .mixer-cols{padding-top:48px}
++body.live-show.hub-open .deck .pitch-row{display:flex!important;position:fixed;z-index:24;top:calc(var(--top) + 16 * var(--unit) + 4px);left:calc(var(--left) + 101px);width:calc(50vw - var(--edge) - 112px);height:28px;min-height:0;margin:0;padding:0;gap:3px}
++body.live-show.hub-open .deck .pitch-row input{width:100%;min-width:0;height:100%}
++body.live-show.hub-open .deck .pitch-row span{font-size:10px;color:#c7d2e2}
++body.live-portrait.hub-open .deck .pitch-row{top:calc(var(--top) + var(--head) + 6px);left:calc(var(--left) + 84px);width:calc(var(--duo) - 88px);height:34px}
++body.live-show .xfade-box{position:relative}
++body.live-show .xfade-box::before,body.live-show .xfade-box::after{position:absolute;top:2px;font-size:10px;font-weight:700;pointer-events:none;z-index:1}
++body.live-show .xfade-box::before{content:'A';left:4px;color:#20d8ff}
++body.live-show .xfade-box::after{content:'B';right:4px;color:#ff982e}
+--- a/web/sw.js
++++ b/web/sw.js
+@@ -1,4 +1,4 @@
+-const CACHE_NAME = 'djfila-studio-v8'
++const CACHE_NAME = 'djfila-studio-v9'
+ const APP_SHELL = [
+   '/',
+   '/studio',
+--- a/tests/browser.mjs
++++ b/tests/browser.mjs
+@@ -4,7 +4,7 @@
+ import {readFileSync} from 'node:fs'
+ import vm from 'node:vm'
+ import {analyze,detectKeyFromSamples,isHarmonicMatch} from '../web/analysis.js'
+-import {createScreenState,deckVisible,nextLayout,viewportSummary} from '../web/screen.js'
++import {createScreenState,deckVisible,nextLayout,viewportSummary,performanceViewport} from '../web/screen.js'
+ import {createLocalLibrary,filterTracks,trackKey} from '../web/library.js'
+ import {createMidiController,midiMessageKey} from '../web/midi.js'
+ import {SFX_PADS} from '../web/sfx.js'
+@@ -151,3 +151,11 @@
+  const html=readFileSync('web/studio.html','utf8')
+  for(const id of ['theme-select','fx-rack','waves-toggle','awake','viewport-badge','lib-tbody'])assert.ok(html.includes(`id="${id}"`))
+ })
++
++test('touch performance layout selection preserves desktop and four-deck studio',()=>{
++ for(const [w,h] of [[320,580],[360,640],[390,844],[430,932],[550,860]])assert.equal(performanceViewport(w,h),'portrait')
++ for(const [w,h] of [[640,320],[852,393],[896,414]])assert.equal(performanceViewport(w,h),'landscape')
++ for(const [w,h] of [[300,500],[390,500],[1366,768],[800,900]])assert.equal(performanceViewport(w,h),null)
++ assert.equal(performanceViewport(390,844,true),null)
++ assert.equal(performanceViewport(852,393,true),null)
++})
+--- a/tests/workspace.mjs
++++ b/tests/workspace.mjs
+@@ -36,8 +36,12 @@
+ assert.equal(q('#slot-a').hidden,false)
+ assert.equal(q('#slot-b').hidden,false)
+ window.innerWidth=390;window.innerHeight=780;resize()
++assert.ok(document.body.classList.contains('live-portrait'))
++assert.equal(q('#slot-b').hidden,false)
++q('#live-switch').click()
+ assert.equal(q('#slot-b').hidden,true)
+-console.log('PASS Signature center artwork, preferences, landscape dual and portrait focus')
++assert.ok(!document.body.classList.contains('live-portrait'))
++console.log('PASS Signature center artwork, preferences, landscape and portrait dual performance + studio focus fallback')
+ assert.equal(q('#mix-dock').parentNode,document.body)
+ q('#mode').click()
+ q('#deck-nav').children[3].click()
+@@ -46,7 +50,7 @@
+ q('#lock-ui').click()
+ assert.equal(q('#mix-dock').inert,true)
+ q('#lock-ui').click()
+-viewport.matches=false;resize()
++viewport.matches=false;window.innerWidth=1366;window.innerHeight=768;resize()
+ assert(q('.console .mixer #mix-dock'))
+ assert.equal(q('#slot-a').hidden,false)
+ assert.equal(q('#slot-d').hidden,false)

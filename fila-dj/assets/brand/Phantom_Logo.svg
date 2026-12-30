@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1200" viewBox="0 0 1200 1200" role="img" aria-label="PHANTOM official logo">
+  <rect width="1200" height="1200" fill="#090B13"/>
+  <g transform="translate(600 458)">
+    <!-- Split angular Spectre hood with negative-space facial profile -->
+    <path d="M0-220L177-82L205 70L91 197L0 132L-91 197L-205 70L-177-82Z" fill="#151929"/>
+    <path d="M-14-220L-177-82L-205 70L-91 197L-47 163L-137 65L-114-49L-14-129Z" fill="#F1F3F7"/>
+    <path d="M14-220L177-82L205 70L91 197L47 163L137 65L114-49L14-129Z" fill="#F1F3F7"/>
+    <path d="M-104 12L-18 37L-47 64L-101 47Z M104 12L18 37L47 64L101 47Z" fill="#9B6DFF"/>
+    <path d="M0 119L20 143L0 166L-20 143Z" fill="#9B6DFF"/>
+  </g>
+  <g fill="#F1F3F7" fill-rule="evenodd" transform="translate(174 768)">
+    <path d="M0 0H79L96 17V48L79 65H20V102H0ZM20 20V45H72L76 41V24L72 20Z"/>
+    <path transform="translate(124)" d="M0 0H20V40H76V0H96V102H76V60H20V102H0Z"/>
+    <path transform="translate(248)" d="M0 102L36 0H60L96 102H74L67 80H29L22 102ZM35 61H61L48 22Z"/>
+    <path transform="translate(372)" d="M0 0H20L76 70V0H96V102H76L20 32V102H0Z"/>
+    <path transform="translate(496)" d="M0 0H96V20H58V102H38V20H0Z"/>
+    <path transform="translate(620)" d="M17 0H79L96 17V85L79 102H17L0 85V17ZM20 24V78L24 82H72L76 78V24L72 20H24Z"/>
+    <path transform="translate(744)" d="M0 0H21L48 45L75 0H96V102H76V34L48 78L20 34V102H0Z"/>
+  </g>
+  <path d="M509 931H691" stroke="#9B6DFF" stroke-width="5" stroke-linecap="round"/>
+</svg>

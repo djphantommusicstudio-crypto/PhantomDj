@@ -1,0 +1,22 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "phantom-dj",
+  "version-string": "0.7.0",
+  "description": "PHANTOM offline-first native DJ workstation (Windows x64 native dependencies)",
+  "dependencies": [
+    "openssl",
+    "sqlite3",
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": [
+        "avcodec",
+        "avformat",
+        "swresample",
+        "mp3lame",
+        "opus",
+        "vorbis"
+      ]
+    }
+  ]
+}

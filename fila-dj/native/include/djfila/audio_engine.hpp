@@ -1,0 +1,290 @@
+#pragma once
+
+#include "djfila/dsp_primitives.hpp"
+#include "djfila/plugin_rack.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace djfila {
+
+enum class AudioBackendType {
+  OfflineTest,
+  WASAPI,
+  ASIO,
+  CoreAudio,
+  PipeWire,
+  ALSA,
+  Oboe,
+  AAudio
+};
+
+enum class PerformanceProfile {
+  UltraLowLatency,
+  Balanced,
+  HighQuality,
+  MobileBatterySaver,
+  ConcertStability
+};
+
+enum class CrossfaderCurve { Linear, Smooth, Sharp };
+
+enum class RecordingSource { Master, MusicOnly, MicOnly, ConcertSession };
+
+struct HardwareCapabilities {
+  AudioBackendType backend{AudioBackendType::OfflineTest};
+  std::string outputDeviceName{"Default Stereo Output"};
+  std::string inputDeviceName{"Default Microphone Input"};
+  int physicalOutputChannels{2};
+  int physicalInputChannels{1};
+  std::vector<double> supportedSampleRates{44100.0, 48000.0, 96000.0};
+  bool supportsIndependentHeadphoneBus() const noexcept { return physicalOutputChannels >= 4; }
+  bool supportsIndependentBoothBus() const noexcept { return physicalOutputChannels >= 6; }
+  bool supportsStageMonitorBus() const noexcept { return physicalOutputChannels >= 8; }
+};
+
+struct PlaybackSource {
+  virtual ~PlaybackSource() = default;
+  virtual std::size_t frames() const noexcept = 0;
+  virtual bool sample(std::size_t frame, float fraction, float& left, float& right) noexcept = 0;
+};
+
+struct DeckState {
+  PlaybackSource* stream{};
+  std::size_t frames() const noexcept { return stream ? stream->frames() : audioL.size(); }
+  std::vector<float> audioL;
+  std::vector<float> audioR;
+  double playhead{0.0};
+  double slipHead{0.0};
+  bool playing{false};
+  bool reverse{false};
+  bool slipMode{false};
+  bool keyLock{false};
+  bool pfl{false};
+  bool cuePreviewOnly{false};
+  bool isolatorMode{false};
+  bool loopEnabled{false};
+  double loopStart{0.0};
+  double loopEnd{0.0};
+  float bpm{120.0f};
+  float rate{1.0f};
+  float scratchVelocity{0.0f};
+  bool scratching{false};
+  SmoothedParam trim{1.0f};
+  SmoothedParam volume{0.85f};
+  float eqLowDb{0.0f};
+  float eqMidDb{0.0f};
+  float eqHighDb{0.0f};
+  float filterPos{0.0f}; // -1 LP .. 0 neutral .. +1 HP
+  float fxSend{0.0f};
+  BiquadFilter eqLowL, eqLowR, eqMidL, eqMidR, eqHighL, eqHighR;
+  BiquadFilter lpL, lpR, hpL, hpR;
+  StereoPitchShifter keyShifter;
+  float peakMeter{0.0f};
+};
+
+struct MicChannelState {
+  int inputChannelIndex{0};
+  SmoothedParam gain{0.5f};      // Conservative default gain
+  SmoothedParam dryWet{1.0f};
+  SmoothedParam pan{0.0f};       // -1 L .. +1 R
+  bool mute{false};
+  bool solo{false};
+  bool pfl{false};
+  bool monitorEnabled{false};    // Must be explicitly enabled
+  bool routeToMaster{true};
+  bool routeToBooth{true};
+  bool routeToStage{false};
+  float hpfHz{85.0f};
+  float eqLowDb{0.0f}, eqMidDb{0.0f}, eqHighDb{0.0f};
+  BiquadFilter hpfL, hpfR, eqLowL, eqLowR, eqMidL, eqMidR, eqHighL, eqHighR;
+  FeedbackSuppressor feedback;
+  PluginRack rack;
+  float inputPeak{0.0f};
+  float outputPeak{0.0f};
+  bool inputClipped{false};
+  bool suddenSpike{false};
+};
+
+struct TalkoverConfig {
+  bool enabled{false};
+  bool manualOverride{false};
+  float sensitivityDb{-28.0f};
+  float depthDb{-12.0f};
+  float attackMs{15.0f};
+  float holdMs{250.0f};
+  float releaseMs{450.0f};
+  bool frequencySelective{false};
+};
+
+struct AudioDiagnostics {
+  AudioBackendType backend{AudioBackendType::OfflineTest};
+  double sampleRate{48000.0};
+  std::size_t bufferSize{256};
+  double estimatedLatencyMs{0.0};
+  double lastProcessMs{0.0};
+  double peakProcessMs{0.0};
+  double dspLoadPercent{0.0};
+  std::uint64_t underruns{0};
+  std::uint64_t overruns{0};
+  std::uint64_t clippingEvents{0};
+  std::size_t activePlugins{0};
+  std::size_t totalPluginLatencySamples{0};
+  float masterPeak{0.0f};
+  float masterTruePeak{0.0f};
+  float masterRms{0.0f};
+  float masterLufs{-70.0f};
+  float limiterGainReduction{0.0f};
+  float headroomDb{0.0f};
+  bool deviceConnected{true};
+  bool safeMode{false};
+  bool emergencyMicMute{false};
+  bool recording{false};
+  std::uint64_t recordedFrames{0};
+};
+
+struct EngineOutputs {
+  float* masterL{nullptr};
+  float* masterR{nullptr};
+  float* headphoneL{nullptr};
+  float* headphoneR{nullptr};
+  float* boothL{nullptr};
+  float* boothR{nullptr};
+  float* stageL{nullptr};
+  float* stageR{nullptr};
+  float* musicBusL{nullptr};
+  float* musicBusR{nullptr};
+  float* micBusL{nullptr};
+  float* micBusR{nullptr};
+};
+
+// Shared 32-bit float real-time Professional Audio Engine for DJ & Concert Mode.
+class AudioEngine {
+public:
+  static constexpr std::size_t kMaxDecks = 4;
+  static constexpr std::size_t kMaxMics = 4;
+
+  AudioEngine();
+
+  void prepare(double sampleRate, std::size_t maxBlockSize);
+  void setHardwareCapabilities(const HardwareCapabilities& caps);
+  const HardwareCapabilities& hardwareCapabilities() const noexcept { return caps_; }
+  void setPerformanceProfile(PerformanceProfile profile);
+  PerformanceProfile performanceProfile() const noexcept { return profile_; }
+
+  // Deck API (4 independent decks)
+  void loadDeckBuffer(std::size_t deckIdx, const std::vector<float>& L, const std::vector<float>& R, float bpm = 120.0f);
+  DeckState& deck(std::size_t idx) { return decks_.at(idx); }
+  const DeckState& deck(std::size_t idx) const { return decks_.at(idx); }
+  void setDeckEq(std::size_t idx, float lowDb, float midDb, float highDb, bool isolator = false);
+  void setDeckFilter(std::size_t idx, float filterPos);
+  void syncDeckBpm(std::size_t targetIdx, std::size_t sourceIdx);
+  void setDeckLoop(std::size_t idx, double startSample, double endSample, bool enabled);
+  void setDeckScratch(std::size_t idx, bool active, float velocity);
+
+  // Master & Crossfader API
+  void setCrossfader(float pos01, CrossfaderCurve curve);
+  void setMasterGain(float linear);
+  void setMasterEq(float lowDb, float midDb, float highDb);
+  void setMasterBalance(float pan);
+  void setMasterMono(bool mono);
+  void setMultibandEnabled(bool on);
+  void setLimiterCeiling(float ceiling);
+  void setSplitCue(bool enabled, float cueBlend);
+
+  // Concert Mode: Dedicated Microphone Mixer & Talkover
+  MicChannelState& mic(std::size_t idx) { return mics_.at(idx); }
+  const MicChannelState& mic(std::size_t idx) const { return mics_.at(idx); }
+  void setMicEq(std::size_t idx, float hpfHz, float lowDb, float midDb, float highDb);
+  void applyMicPreset(std::size_t idx, const std::string& presetName);
+  void setTalkover(const TalkoverConfig& cfg);
+  float currentTalkoverGain() const noexcept { return talkoverGain_; }
+
+  // Live Protection Safety System
+  void setEmergencyMicMute(bool mute) noexcept;
+  void setSafeMode(bool on) noexcept;
+  void simulateDeviceDisconnect(bool disconnected) noexcept;
+
+  // Local WAV Recording (non-blocking audio thread capture + WAV serialization)
+  void startRecording(RecordingSource src);
+  void stopRecording();
+  std::vector<std::uint8_t> exportRecordedWav16() const;
+
+  // Real-time lock-free audio callback (no allocations, no blocking I/O).
+  void process(
+      const float* const* micIn,
+      std::size_t micChannels,
+      const float* samplerL,
+      const float* samplerR,
+      const float* auxL,
+      const float* auxR,
+      EngineOutputs& out,
+      std::size_t numFrames) noexcept;
+
+  AudioDiagnostics diagnostics() const noexcept;
+
+private:
+  float crossfadeGain(float x, CrossfaderCurve curve, bool isRight) const noexcept;
+  void processDeck(std::size_t idx, float* outL, float* outR, float* pflL, float* pflR, std::size_t n) noexcept;
+  void processMics(const float* const* micIn, std::size_t micChannels, float* micL, float* micR, float* pflL, float* pflR, std::size_t n) noexcept;
+
+  double sampleRate_{48000.0};
+  std::size_t maxBlockSize_{512};
+  HardwareCapabilities caps_{};
+  PerformanceProfile profile_{PerformanceProfile::Balanced};
+
+  std::array<DeckState, kMaxDecks> decks_{};
+  std::array<MicChannelState, kMaxMics> mics_{};
+
+  // Preallocated scratch buffers (zero heap allocation inside process()).
+  std::vector<float> bufMusicL_, bufMusicR_;
+  std::vector<float> bufDeckL_, bufDeckR_;
+  std::vector<float> bufMicL_, bufMicR_;
+  std::vector<float> bufMicTmpL_, bufMicTmpR_;
+  std::vector<float> bufPflL_, bufPflR_;
+
+  // Master controls & processors
+  float crossPos_{0.5f};
+  CrossfaderCurve crossCurve_{CrossfaderCurve::Smooth};
+  SmoothedParam masterGain_{0.85f};
+  SmoothedParam masterBalance_{0.0f};
+  bool masterMono_{false};
+  bool multibandOn_{false};
+  float limiterCeiling_{0.98f};
+  bool splitCue_{false};
+  float cueBlend_{0.25f};
+  BiquadFilter mstLowL_, mstLowR_, mstMidL_, mstMidR_, mstHighL_, mstHighR_;
+  BiquadFilter mbLowL_, mbLowR_, mbHighL_, mbHighR_;
+  float mbEnvLow_{0.0f}, mbEnvMid_{0.0f}, mbEnvHigh_{0.0f};
+  LoudnessMeter masterMeter_;
+
+  // Talkover state
+  TalkoverConfig talkover_{};
+  float talkoverEnv_{0.0f};
+  float talkoverGain_{1.0f};
+  std::size_t talkoverHoldSamples_{0};
+  BiquadFilter talkDuckMidL_, talkDuckMidR_;
+
+  // Safety & Diagnostics
+  std::atomic<bool> emergencyMicMute_{false};
+  std::atomic<bool> safeMode_{false};
+  std::atomic<bool> deviceConnected_{true};
+  std::atomic<std::uint64_t> underruns_{0};
+  std::atomic<std::uint64_t> overruns_{0};
+  std::atomic<std::uint64_t> clippingEvents_{0};
+  double lastProcessMs_{0.0};
+  double peakProcessMs_{0.0};
+  float lastLimiterGr_{0.0f};
+
+  // Recording buffer (preallocated ring/capture)
+  std::atomic<bool> recording_{false};
+  RecordingSource recSource_{RecordingSource::Master};
+  std::vector<float> recL_;
+  std::vector<float> recR_;
+  std::size_t recWritePos_{0};
+};
+
+} // namespace djfila

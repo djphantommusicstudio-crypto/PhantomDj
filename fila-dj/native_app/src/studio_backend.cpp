@@ -1,0 +1,1979 @@
+#include <QTimer>
+#include <chrono>
+#include "android_saf.hpp"
+#include "track_profile.hpp"
+#include "overview.hpp"
+#include <QDirIterator>
+#include <QJsonDocument>
+#include "studio_backend.hpp"
+
+#include <QAudioFormat>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QStandardPaths>
+#include <QUrl>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace djfila {
+
+// ============================================================================
+// Pull-mode QIODevice bridging QAudioSink directly to djfila::AudioEngine
+// ============================================================================
+EngineAudioIoDevice::EngineAudioIoDevice(
+    AudioEngine* engine,
+    SoundcheckEngine* soundcheck,
+    MultitrackWavRecorder* recorder,
+    SoundboardEngine* soundboard,
+    QObject* parent)
+    : QIODevice(parent), engine_(engine), soundcheck_(soundcheck), recorder_(recorder), soundboard_(soundboard) {
+  outL_.assign(2048, 0.0f);
+  outR_.assign(2048, 0.0f);
+  hpL_.assign(2048, 0.0f);
+  hpR_.assign(2048, 0.0f);
+  musL_.assign(2048, 0.0f);
+  musR_.assign(2048, 0.0f);
+  micL_.assign(2048, 0.0f);
+  micR_.assign(2048, 0.0f);
+  sbL_.assign(2048, 0.0f);
+  sbR_.assign(2048, 0.0f);
+  micScratch_.assign(2048, 0.0f);
+  for (int i = 0; i < 4; ++i) {
+    routeBus_[i].store(0, std::memory_order_relaxed);
+    routeLevel_[i].store(0.0f, std::memory_order_relaxed);
+  }
+}
+
+void EngineAudioIoDevice::startStream(int frames,int channels) {
+  channels_=std::clamp(channels/2,1,4)*2;
+  for (int i = 0; i < 4; ++i) {
+    routeBus_[i].store(i == 0 ? 1 : 0, std::memory_order_relaxed);
+    routeLevel_[i].store(i == 0 ? 1.0f : 0.0f, std::memory_order_relaxed);
+  }
+  blockFrames_=std::clamp(frames,1,512);
+  if (!isOpen()) open(QIODevice::ReadOnly|QIODevice::Unbuffered);
+}
+
+bool EngineAudioIoDevice::setPair(int pair,int bus,float level) {
+  if (pair<0 || pair>=channels_/2 || bus<0 || bus>channels_/2 ||
+      !std::isfinite(level) || level<0 || level>1) return false;
+  // Lock-free atomic pair routing update: never blocks or mutes audio callback.
+  routeLevel_[pair].store(level, std::memory_order_relaxed);
+  routeBus_[pair].store(bus, std::memory_order_release);
+  return true;
+}
+
+void EngineAudioIoDevice::stopStream() {
+  if (isOpen()) close();
+}
+
+void EngineAudioIoDevice::pushLiveMicBlock(const float* samples, std::size_t n) {
+  if (samples && n) {
+    const auto accepted=micInRing_.push(samples,n);
+    if (accepted<n) inputDrops.fetch_add(n-accepted,std::memory_order_relaxed);
+  }
+}
+
+qint64 EngineAudioIoDevice::readData(char* data, qint64 maxlen) {
+  if (!engine_ || maxlen < channels_*4) return 0;
+  const std::size_t maxFrames = static_cast<std::size_t>(maxlen) / (channels_ * sizeof(float));
+  const std::size_t n = std::min<std::size_t>(maxFrames, blockFrames_);
+  if (n == 0) return 0;
+
+  const auto started=std::chrono::steady_clock::now();
+  if (processing_.test_and_set()) {
+    ++editConflicts;
+    std::memset(data,0,n*channels_*4);
+    return n*channels_*4;
+  }
+  struct Release { std::atomic_flag& flag; ~Release() { flag.clear(); } } release{processing_};
+  // Pop live mic input if available (never blocks)
+  const std::size_t gotMic = micInRing_.pop(micScratch_.data(), n);
+  if (inputActive && gotMic<n) inputStarved+=n-gotMic;
+  if (gotMic < n) std::fill(micScratch_.begin() + gotMic, micScratch_.begin() + n, 0.0f);
+  const float* micPtr = gotMic > 0 ? micScratch_.data() : nullptr;
+
+  EngineOutputs outs;
+  outs.masterL = outL_.data();
+  outs.masterR = outR_.data();
+  outs.headphoneL = hpL_.data();
+  outs.headphoneR = hpR_.data();
+  if (channels_>=6) { outs.boothL=boothL_.data(); outs.boothR=boothR_.data(); }
+  if (channels_>=8) { outs.stageL=stageL_.data(); outs.stageR=stageR_.data(); }
+  outs.musicBusL = musL_.data();
+  outs.musicBusR = musR_.data();
+  outs.micBusL = micL_.data();
+  outs.micBusR = micR_.data();
+
+  const float* sbPtrL = nullptr;
+  const float* sbPtrR = nullptr;
+  if (soundboard_ && soundboard_->anyActive()) {
+    soundboard_->render(sbL_.data(), sbR_.data(), n);
+    sbPtrL = sbL_.data();
+    sbPtrR = sbR_.data();
+  }
+
+  engine_->process(micPtr ? &micPtr : nullptr, micPtr ? 1 : 0, sbPtrL, sbPtrR, nullptr, nullptr, outs, n);
+  if (soundcheck_) soundcheck_->renderTestTone(outs, engine_->hardwareCapabilities(), n);
+
+  // Publish lock-free mic telemetry snapshot for UI meter polling.
+  const auto& m0 = engine_->mic(0);
+  micInPeak_.store(m0.inputPeak, std::memory_order_relaxed);
+  micOutPeak_.store(m0.outputPeak, std::memory_order_relaxed);
+  micClipped_.store(m0.inputClipped, std::memory_order_relaxed);
+  micMuted_.store(m0.mute, std::memory_order_relaxed);
+  micFeedbackHz_.store(m0.feedback.feedbackDetected() ? m0.feedback.detectedFrequency() : 0.0f, std::memory_order_relaxed);
+
+  if (recorder_ && recorder_->active()) {
+    recorder_->pushStemStereo(0, outL_.data(), outR_.data(), n);
+    recorder_->pushStemStereo(1, musL_.data(), musR_.data(), n);
+    recorder_->pushStemStereo(2, micL_.data(), micR_.data(), n);
+  }
+
+  const float* buses[][2]={{nullptr,nullptr},{outL_.data(),outR_.data()},
+    {hpL_.data(),hpR_.data()},{boothL_.data(),boothR_.data()},{stageL_.data(),stageR_.data()}};
+  for (int pair=0;pair<channels_/2;++pair) {
+    const int bus = routeBus_[pair].load(std::memory_order_acquire);
+    const float level = routeLevel_[pair].load(std::memory_order_relaxed);
+    for (size_t i=0;i<n;++i) {
+      float sample[2]{};
+      if (bus) for (int side=0;side<2;++side)
+        sample[side]=std::clamp(buses[bus][side][i]*level,-1.f,1.f);
+      std::memcpy(data+(i*channels_+pair*2)*4,sample,sizeof(sample));
+    }
+  }
+  const auto elapsed=std::chrono::steady_clock::now()-started;
+  const auto budget=std::chrono::nanoseconds(n*1000000000ULL/48000);
+  if (elapsed>budget) ++callbackMisses;
+  if (elapsed>budget*4/5) ++slowCallbacks;
+  return static_cast<qint64>(n*channels_*sizeof(float));
+}
+
+qint64 EngineAudioIoDevice::writeData(const char*, qint64) { return 0; }
+
+// ============================================================================
+// Single Authoritative StudioBackend QObject
+// ============================================================================
+static std::string databaseFile() {
+  QDir dir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
+  dir.mkpath(".");
+  return dir.filePath("djfila_smart.sqlite").toStdString();
+}
+
+StudioBackend::StudioBackend(QObject* parent)
+    : QObject(parent), smart_(databaseFile()),
+      audioIo_(&engine_, &soundcheck_, &recorder_, &soundboard_, this),
+      link_(QString::fromStdString(databaseFile()), QString(), this),
+      settings_(QStringLiteral("DjFila"), QStringLiteral("Studio")) {
+  pool_.setMaxThreadCount(2);
+  indexer_.setMaxThreadCount(1);
+  QDir dir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
+  dir.mkpath(".");
+  if (sqlite3_open(dir.filePath("djfila_smart.sqlite").toUtf8(), &catalog_)==SQLITE_OK) {
+    sqlite3_busy_timeout(catalog_,1000);
+    sqlite3_exec(catalog_,"PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",nullptr,nullptr,nullptr);
+    sqlite3_exec(catalog_,"CREATE TABLE IF NOT EXISTS library_v1(path TEXT PRIMARY KEY, data TEXT NOT NULL)",nullptr,nullptr,nullptr);
+    sqlite3_exec(catalog_,"CREATE TABLE IF NOT EXISTS performance_v1(id INTEGER PRIMARY KEY,path TEXT NOT NULL,title TEXT NOT NULL,played_ms INTEGER NOT NULL);"
+      "CREATE INDEX IF NOT EXISTS performance_path ON performance_v1(path);"
+      "CREATE TABLE IF NOT EXISTS smart_playlists_v1(name TEXT PRIMARY KEY,filters TEXT NOT NULL);"
+      "CREATE TABLE IF NOT EXISTS concert_scenes_v1(name TEXT PRIMARY KEY,data TEXT NOT NULL)",nullptr,nullptr,nullptr);
+    sqlite3_stmt* stmt{};
+    if (sqlite3_prepare_v2(catalog_,"SELECT data FROM library_v1 ORDER BY path",-1,&stmt,nullptr)==SQLITE_OK) {
+      while (sqlite3_step(stmt)==SQLITE_ROW) {
+        auto entry=QJsonDocument::fromJson(reinterpret_cast<const char*>(sqlite3_column_text(stmt,0))).toVariant().toMap();
+        entry["exists"]=QFileInfo::exists(entry["path"].toString());
+        library_.append(entry);
+      }
+    }
+    sqlite3_finalize(stmt);
+  }
+  auto* mixTimer=new QTimer(this);
+  connect(mixTimer,&QTimer::timeout,this,&StudioBackend::tickAutomix);
+  mixTimer->start(40);
+  auto* protection=new QTimer(this);
+  connect(protection,&QTimer::timeout,this,[this] {
+    quint64 pressure=audioIo_.slowCallbacks.load()+audioIo_.editConflicts.load()+audioIo_.inputDrops.load();
+    for (auto& src:sources_) if (src) pressure+=src->stalls.load();
+    if (pressure>lastPressure_) cooldownTicks_=20;
+    else if (cooldownTicks_>0) --cooldownTicks_;
+    lastPressure_=pressure;
+    pauseIndex_=concertMode_ || cooldownTicks_>0 || recorder_.active();
+  });
+  protection->start(250);
+  // Default mixer values: 0=crossfade(0.5), 1=master(0.8), 2+4*d={vol,low,mid,high}
+  mixerValues_.fill(1.0);
+  mixerValues_[0] = 0.5;
+  mixerValues_[1] = 0.8;
+  for (int d = 0; d < 4; ++d) mixerValues_[2 + d * 4] = 0.85;
+
+  engine_.prepare(48000.0, 256);
+  soundcheck_.prepare(48000.0);
+  soundboard_.prepare(48000.0);
+  engine_.setMasterGain(0.8f);
+  engine_.setCrossfader(0.5f, CrossfaderCurve::Smooth);
+
+  refreshAudioDevices();
+  connect(&mediaDevices_, &QMediaDevices::audioOutputsChanged, this, &StudioBackend::refreshAudioDevices);
+  connect(&mediaDevices_, &QMediaDevices::audioInputsChanged, this, &StudioBackend::refreshAudioDevices);
+
+  // Embedded local Phantom Link networking callbacks (never blocks real-time audio thread)
+  connect(&link_, &PhantomLinkService::stateChanged, this, [this]() {
+    emit linkUpdated();
+    if (link_.status().value("role") == QLatin1String("host") && !link_.connectedControllers().isEmpty()) {
+      link_.publishHostStateSnapshot(buildLinkSnapshot());
+    }
+  });
+  connect(&link_, &PhantomLinkService::discoveredChanged, this, &StudioBackend::linkUpdated);
+  connect(&link_, &PhantomLinkService::peersChanged, this, [this]() {
+    emit linkUpdated();
+    if (link_.status().value("role") == QLatin1String("host") && !link_.connectedControllers().isEmpty()) {
+      link_.publishHostStateSnapshot(buildLinkSnapshot());
+    }
+  });
+  connect(&link_, &PhantomLinkService::remoteStateReceived, this, [this](const QVariantMap&) { emit linkUpdated(); });
+  connect(&link_, &PhantomLinkService::remoteLibraryReceived, this, [this](const QVariantList&, int) { emit linkUpdated(); });
+  connect(&link_, &PhantomLinkService::transferCompleted, this, &StudioBackend::linkTransferDone);
+  initMidi();
+  connect(&link_, &PhantomLinkService::linkNotice, this, &StudioBackend::problem);
+  connect(&link_, &PhantomLinkService::hostRemoteCommand, this, [this](const QString&, const QVariantMap& cmd) {
+    perform(cmd);
+  });
+  connect(&link_, &PhantomLinkService::hostRemoteJog, this, [this](const QString&, int deckIdx, bool touching, double velocity, double bend) {
+    if (deckIdx < 0 || deckIdx >= 4) return;
+    auto& d = engine_.deck(static_cast<std::size_t>(deckIdx));
+    if (touching) {
+      engine_.setDeckScratch(static_cast<std::size_t>(deckIdx), true, static_cast<float>(velocity));
+    } else {
+      engine_.setDeckScratch(static_cast<std::size_t>(deckIdx), false, 0.0f);
+      if (std::abs(bend) > 1e-4 && d.frames() > 0) {
+        d.playhead = std::clamp(d.playhead + bend * 480.0, 0.0, static_cast<double>(d.frames()));
+      }
+    }
+    emit changed();
+  });
+  connect(&link_, &PhantomLinkService::hostScratchForceRelease, this, [this](int deckIdx) {
+    if (deckIdx < 0 || deckIdx >= 4) return;
+    engine_.setDeckScratch(static_cast<std::size_t>(deckIdx), false, 0.0f);
+    emit changed();
+  });
+  connect(&link_, &PhantomLinkService::hostLibraryRequested, this, [this](const QString& deviceId, const QString& query, int offset, int limit) {
+    const QString q = query.trimmed().toLower();
+    QVariantList matched;
+    for (const auto& item : library_) {
+      const auto row = item.toMap();
+      if (!q.isEmpty()) {
+        const QString hay = (row.value("name").toString() + " " + row.value("artist").toString() + " " +
+                             row.value("album").toString() + " " + row.value("genre").toString() + " " +
+                             row.value("playlist").toString()).toLower();
+        if (!hay.contains(q)) continue;
+      }
+      matched.append(QVariantMap{
+        {"path", row.value("path")},
+        {"name", row.value("name")},
+        {"artist", row.value("artist")},
+        {"album", row.value("album")},
+        {"bpm", row.value("bpm")},
+        {"key", row.value("key")},
+        {"duration", row.value("duration")},
+        {"playlist", row.value("playlist")},
+        {"cues", row.value("cues")},
+        {"smallWave", row.value("smallWave")},
+        {"cover", row.value("cover")},
+        {"exists", row.value("exists")}
+      });
+    }
+    const int total = matched.size();
+    const int start = std::clamp(offset, 0, total);
+    const int count = std::clamp(limit, 1, 200);
+    QVariantList page;
+    for (int i = start; i < std::min(total, start + count); ++i) page.append(matched[i]);
+    link_.sendLibraryResponse(deviceId, {{"items", page}, {"total", total}, {"offset", start}});
+  });
+  connect(&link_, &PhantomLinkService::hostTrackLoadRequested, this, [this](const QString& deviceId, int deckIdx, const QString& canonicalPath) {
+    // Only allow loading files registered in the host's local catalog (prevents arbitrary filesystem access).
+    const bool inCatalog = std::any_of(library_.begin(), library_.end(), [&](const QVariant& item) {
+      return item.toMap().value("path").toString() == canonicalPath;
+    });
+    if (!inCatalog) {
+      link_.sendTransferReply(deviceId, canonicalPath, false, QStringLiteral("Track is not in host music library"));
+      return;
+    }
+    openTrack(deckIdx, canonicalPath);
+  });
+  connect(&link_, &PhantomLinkService::hostTransferRequested, this, [this](const QString& deviceId, const QString& canonicalPath) {
+    // Validate strictly against the host's SQLite music catalog and prevent path traversal.
+    const bool inCatalog = std::any_of(library_.begin(), library_.end(), [&](const QVariant& item) {
+      const auto m = item.toMap();
+      return m.value("path").toString() == canonicalPath && QFileInfo::exists(canonicalPath);
+    });
+    if (!inCatalog) {
+      link_.sendTransferReply(deviceId, canonicalPath, false, QStringLiteral("Unauthorized path or track not in host library"));
+      return;
+    }
+    link_.sendTransferReply(deviceId, canonicalPath, true, QString());
+  });
+
+  auto* linkDeltaTimer = new QTimer(this);
+  connect(linkDeltaTimer, &QTimer::timeout, this, [this]() {
+    if (link_.status().value("role") == QLatin1String("host") && !link_.connectedControllers().isEmpty()) {
+      link_.publishHostStateDelta(buildLinkDelta());
+    }
+  });
+  linkDeltaTimer->start(33);
+}
+
+StudioBackend::~StudioBackend() {
+  stopTransitionPreview();
+  stopMultitrackRecording();
+  enableMicrophone(false);
+  PlatformAudioSession::abandonAudioFocus();
+  if (audioSink_) audioSink_->stop();
+  audioIo_.stopStream();
+  pauseIndex_=true; indexer_.clear(); indexer_.waitForDone();
+  pool_.clear(); pool_.waitForDone();
+  sqlite3_close(catalog_);
+}
+
+void StudioBackend::refreshAudioDevices() {
+  outputList_ = QMediaDevices::audioOutputs();
+  inputList_ = QMediaDevices::audioInputs();
+
+  HardwareCapabilities caps;
+  caps.backend = AudioBackendType::OfflineTest;
+  if (audioSource_ && std::none_of(inputList_.begin(),inputList_.end(),[this](auto& d){return d.id()==inputId_;})) {
+    enableMicrophone(false);
+    emit problem("Input disconnected. Confirm the microphone route before reconnecting.");
+  }
+  if (audioSink_) {
+    const auto it=std::find_if(outputList_.begin(),outputList_.end(),[this](auto& d){return d.id()==outputId_;});
+    if (it==outputList_.end()) {
+      enableMicrophone(false);
+      audioSink_->stop();
+      audioSink_.reset();
+      audioIo_.stopStream();
+      if (recorder_.active()) stopMultitrackRecording();
+      emit problem("Output disconnected. Select an output in Diagnostics to resume.");
+    } else activeOutputIdx_=int(it-outputList_.begin());
+  }
+  if (!outputList_.isEmpty()) {
+    const int idx = std::clamp(activeOutputIdx_, 0, static_cast<int>(outputList_.size()) - 1);
+    const auto& dev = outputList_[idx];
+    caps.outputDeviceName = dev.description().toStdString();
+    caps.physicalOutputChannels = audioSink_ ? audioIo_.channels() : 0;
+  } else {
+    caps.outputDeviceName = "Offscreen / No Hardware Audio Sink";
+    caps.physicalOutputChannels = 0;
+  }
+  if (!inputList_.isEmpty()) {
+    auto selected=std::find_if(inputList_.begin(),inputList_.end(),[this](auto& d){return d.id()==inputId_;});
+    caps.inputDeviceName = (audioSource_ && selected!=inputList_.end() ? *selected : inputList_.first()).description().toStdString();
+    caps.physicalInputChannels = std::min(1, inputList_[0].maximumChannelCount());
+  } else {
+    caps.inputDeviceName = "No Microphone Detected";
+    caps.physicalInputChannels = 0;
+  }
+  engine_.setHardwareCapabilities(caps);
+  emit changed();
+}
+
+void StudioBackend::setConcertMode(bool on) {
+  if (concertMode_ == on) return;
+  // Switching DJ Mode <-> Concert Mode NEVER stops playback or recreates the audio device.
+  if (on && automix_) endAutomix("Concert Mode");
+  concertMode_ = on;
+  pauseIndex_=on || cooldownTicks_>0 || recorder_.active();
+  emit modeChanged();
+}
+
+void StudioBackend::setStageView(bool on) {
+  if (stageView_ == on) return;
+  stageView_ = on;
+  emit modeChanged();
+}
+
+void StudioBackend::setControlsLocked(bool on) {
+  if (controlsLocked_ == on) return;
+  controlsLocked_ = on;
+  emit safetyChanged();
+}
+
+void StudioBackend::setSafeMode(bool on) {
+  engine_.setSafeMode(on);
+  emit safetyChanged();
+  emit concertUpdated();
+}
+
+void StudioBackend::setEmergencyMicMute(bool on) {
+  engine_.setEmergencyMicMute(on);
+  emit safetyChanged();
+  emit concertUpdated();
+}
+
+QVariant StudioBackend::screenValue(const QString& key, const QVariant& fallback) const {
+  return settings_.value(QStringLiteral("screen/") + key, fallback);
+}
+
+void StudioBackend::setScreenValue(const QString& key, const QVariant& value) {
+  settings_.setValue(QStringLiteral("screen/") + key, value);
+}
+
+void StudioBackend::setAutomix(bool on) {
+  if (on) startPlaylistMix(library_);
+  else endAutomix("Manual control");
+}
+
+void StudioBackend::setSplitCue(bool on) {
+  splitCue_ = on;
+  engine_.setSplitCue(splitCue_, static_cast<float>(cueMix_));
+  emit changed();
+}
+
+void StudioBackend::setCueMix(double v) {
+  cueMix_ = std::clamp(v, 0.0, 1.0);
+  engine_.setSplitCue(splitCue_, static_cast<float>(cueMix_));
+  emit changed();
+}
+
+void StudioBackend::setCurve(int idx) {
+  curveIdx_ = std::clamp(idx, 0, 2);
+  const auto c = curveIdx_ == 0 ? CrossfaderCurve::Linear
+               : (curveIdx_ == 2 ? CrossfaderCurve::Sharp : CrossfaderCurve::Smooth);
+  engine_.setCrossfader(static_cast<float>(mixerValues_[0]), c);
+  emit changed();
+}
+
+void StudioBackend::scanFolder(const QUrl& url) {
+  if (!url.isLocalFile() || !QDir(url.toLocalFile()).exists() || pauseIndex_) {
+    emit problem("Indexing needs a local folder, no active recording and stable audio outside Concert Mode.");
+    return;
+  }
+  const auto existingSnapshot = library_;
+  const auto dbPath = QString::fromStdString(databaseFile());
+  indexer_.start([this, root = url.toLocalFile(), existingSnapshot, dbPath] {
+    QHash<QString, QVariantMap> byPath;
+    for (const auto& row : existingSnapshot) {
+      auto entry = row.toMap();
+      byPath.insert(entry["path"].toString(), entry);
+    }
+
+    QDirIterator it(root,{"*.mp3","*.wav","*.flac","*.aac","*.m4a","*.ogg","*.opus","*.aif","*.aiff"},
+                    QDir::Files|QDir::Readable,QDirIterator::Subdirectories);
+    QSet<QString> paths;
+    QVariantList mergedWrites;
+    while (!pauseIndex_ && it.hasNext()) {
+      QFileInfo file(it.next());
+      auto path=file.canonicalFilePath();
+      if (path.isEmpty() || paths.contains(path)) continue;
+      paths.insert(path);
+      auto signature=QString::number(file.size())+"-"+QString::number(file.lastModified().toMSecsSinceEpoch());
+      if (byPath.contains(path) && byPath.value(path)["indexSignature"].toString()==signature) continue;
+      auto info=Media::probe(path);
+      auto entry=info.value("tags").toMap();
+      entry["path"]=path;
+      entry["name"]=entry.value("title",file.fileName());
+      entry["indexSignature"]=signature;
+      entry["exists"]=true;
+      entry["status"]=info.isEmpty() ? "Unreadable media" : "Unanalyzed";
+      if (byPath.contains(path)) {
+        auto prior=byPath.value(path);
+        if (prior.contains("bpm") && entry["status"]=="Unanalyzed") entry.remove("status");
+        for (auto field:{"title","artist","genre","album"}) prior.remove(field);
+        prior.insert(entry);
+        entry=prior;
+      } else {
+        entry["favorite"]=false;
+      }
+      byPath.insert(path,entry);
+      mergedWrites.append(entry);
+    }
+    if (pauseIndex_) return;
+
+    // Perform SQLite batch transaction on the background indexer thread (WAL mode)
+    // so large folder scans never block the Qt UI thread.
+    bool dbOk = true;
+    if (!mergedWrites.isEmpty()) {
+      sqlite3* workerDb{};
+      if (sqlite3_open(dbPath.toUtf8(), &workerDb)==SQLITE_OK) {
+        sqlite3_busy_timeout(workerDb, 1500);
+        sqlite3_exec(workerDb, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nullptr, nullptr, nullptr);
+        dbOk = sqlite3_exec(workerDb, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr)==SQLITE_OK;
+        sqlite3_stmt* stmt{};
+        if (dbOk) {
+          dbOk = sqlite3_prepare_v2(workerDb, "INSERT OR REPLACE INTO library_v1 VALUES(?,?)", -1, &stmt, nullptr)==SQLITE_OK;
+        }
+        if (dbOk) {
+          for (const auto& item : mergedWrites) {
+            if (pauseIndex_) { dbOk = false; break; }
+            auto entry = item.toMap();
+            sqlite3_reset(stmt);
+            sqlite3_clear_bindings(stmt);
+            sqlite3_bind_text(stmt, 1, entry["path"].toString().toUtf8(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 2, QJsonDocument::fromVariant(entry).toJson(QJsonDocument::Compact), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(stmt)!=SQLITE_DONE) { dbOk = false; break; }
+          }
+        }
+        sqlite3_finalize(stmt);
+        if (dbOk) dbOk = sqlite3_exec(workerDb, "COMMIT", nullptr, nullptr, nullptr)==SQLITE_OK;
+        if (!dbOk) sqlite3_exec(workerDb, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_close(workerDb);
+      } else {
+        dbOk = false;
+      }
+    }
+    if (pauseIndex_) return;
+
+    QMetaObject::invokeMethod(this,[this,paths,root,mergedWrites,dbOk] {
+      if (pauseIndex_) return;
+      if (!dbOk) {
+        emit problem("Index write failed. Scan again when storage is available.");
+        return;
+      }
+      const QDir folder(root);
+      QHash<QString,int> positions;
+      for (int i=0;i<library_.size();++i) {
+        auto entry=library_[i].toMap();
+        auto path=entry["path"].toString();
+        positions.insert(path,i);
+        const auto relative=folder.relativeFilePath(path);
+        if (relative.startsWith("../") || QDir::isAbsolutePath(relative)) continue;
+        entry["exists"]=paths.contains(path);
+        library_[i]=entry;
+      }
+      for (const auto& item:mergedWrites) {
+        auto entry=item.toMap();
+        auto path=entry["path"].toString();
+        if (positions.contains(path)) library_[positions.value(path)]=entry;
+        else library_.append(entry);
+      }
+      emit catalogChanged();
+    },Qt::QueuedConnection);
+  });
+}
+
+QVariantList StudioBackend::libraryEntries() const {
+  return library_;
+}
+
+void StudioBackend::updateTrack(const QString& path,const QString& field,const QVariant& value) {
+  for (auto& row:library_) {
+    auto entry=row.toMap();
+    if (entry["path"]!=path) continue;
+    if (field=="rating") entry[field]=std::clamp(value.toInt(),0,5);
+    else if (field=="playlist") entry[field]=value.toString().trimmed().left(100);
+    else if (field=="play") {
+      entry["lastPlayed"]=QDateTime::currentMSecsSinceEpoch();
+      entry["plays"]=entry["plays"].toLongLong()+1;
+    } else return;
+    if (field=="play") {
+      if (!catalog_ || sqlite3_exec(catalog_,"BEGIN IMMEDIATE",nullptr,nullptr,nullptr)!=SQLITE_OK) {
+        emit problem("Could not save this play to history.");
+        return;
+      }
+      sqlite3_stmt* statement{};
+      bool ok=sqlite3_prepare_v2(catalog_,"INSERT INTO performance_v1(path,title,played_ms) VALUES(?,?,?)",-1,&statement,nullptr)==SQLITE_OK;
+      if (ok) {
+        sqlite3_bind_text(statement,1,path.toUtf8(),-1,SQLITE_TRANSIENT);
+        sqlite3_bind_text(statement,2,entry["name"].toString().toUtf8(),-1,SQLITE_TRANSIENT);
+        sqlite3_bind_int64(statement,3,entry["lastPlayed"].toLongLong());
+        ok=sqlite3_step(statement)==SQLITE_DONE;
+      }
+      sqlite3_finalize(statement);
+      if (!ok || !saveEntry(entry) || sqlite3_exec(catalog_,"COMMIT",nullptr,nullptr,nullptr)!=SQLITE_OK) {
+        sqlite3_exec(catalog_,"ROLLBACK",nullptr,nullptr,nullptr);
+        emit problem("History write failed.");
+        return;
+      }
+    } else if (!saveEntry(entry)) return;
+    row=entry;
+    emit catalogChanged();
+    return;
+  }
+}
+
+void StudioBackend::toggleFavorite(const QString& path) {
+  for (auto& item : library_) {
+    auto map = item.toMap();
+    if (map.value(QStringLiteral("path")).toString() == path) {
+      map[QStringLiteral("favorite")] = !map.value(QStringLiteral("favorite")).toBool();
+      item = map;
+      saveEntry(map);
+      break;
+    }
+  }
+  emit changed();
+}
+
+void StudioBackend::rebuildWaveSummary(int deckIdx) {
+  const auto& d = engine_.deck(static_cast<std::size_t>(deckIdx));
+  const std::size_t n = d.audioL.size();
+  QString out;
+  if (!n) { deckMeta_[deckIdx].waveSummary = out; return; }
+  constexpr int kBins = 512;
+  out.reserve(kBins);
+  const double step = static_cast<double>(n) / kBins;
+  for (int b = 0; b < kBins; ++b) {
+    const std::size_t s = static_cast<std::size_t>(b * step);
+    const std::size_t e = std::min(n, static_cast<std::size_t>((b + 1) * step) + 1);
+    float pk = 0.0f;
+    for (std::size_t i = s; i < e; ++i) pk = std::max(pk, std::abs(d.audioL[i]));
+    const int amp = std::clamp(static_cast<int>(std::round(pk * 15.0f)), 0, 15);
+    const int band = (b % 3);
+    out.append(QChar(48 + (band << 4) + amp));
+  }
+  deckMeta_[deckIdx].waveSummary = out;
+}
+
+bool StudioBackend::saveEntry(const QVariantMap& entry) {
+  sqlite3_stmt* stmt{};
+  if (!catalog_ || sqlite3_prepare_v2(catalog_,"INSERT OR REPLACE INTO library_v1 VALUES(?,?)",-1,&stmt,nullptr)!=SQLITE_OK) {
+    emit problem("Library unavailable");
+    return false;
+  }
+  sqlite3_bind_text(stmt,1,entry["path"].toString().toUtf8(),-1,SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt,2,QJsonDocument::fromVariant(entry).toJson(QJsonDocument::Compact),-1,SQLITE_TRANSIENT);
+  const bool saved=sqlite3_step(stmt)==SQLITE_DONE;
+  sqlite3_finalize(stmt);
+  if (!saved) emit problem("Library write failed");
+  return saved;
+}
+
+void StudioBackend::saveCues(int id) {
+  for (auto& row:library_) {
+    auto entry=row.toMap();
+    if (entry["path"]!=deckMeta_[id].path) continue;
+    QVariantList cues;
+    for (auto v:deckMeta_[id].cues) cues.append(v);
+    entry["cues"]=cues;
+    auto& deck=engine_.deck(id);
+    entry["loopStart"]=deck.loopStart;
+    entry["loopEnd"]=deck.loopEnd;
+    entry["loopEnabled"]=deck.loopEnabled;
+    row=entry;
+    saveEntry(entry);
+    break;
+  }
+}
+
+bool StudioBackend::openTrack(int id, const QString& file) {
+  if (id<0 || id>=4) return false;
+  QString safDisplayName, safErr;
+  const QString resolved = resolveMediaSourcePath(file, safDisplayName, safErr);
+  if (resolved.isEmpty()) {
+    for (auto& row:library_) {
+      auto entry=row.toMap();
+      if (entry["path"]!=file) continue;
+      entry["exists"]=false;
+      row=entry;
+      emit catalogChanged();
+      break;
+    }
+    emit problem(safErr.isEmpty() ? ("Local file unavailable: "+file) : safErr);
+    return false;
+  }
+  if (previewDeck_ == id) stopTransitionPreview();
+  if (automix_ && !mixInternalLoad_ && id<2) endAutomix("Manual track load");
+  auto path = resolved;
+  auto gen=++generation_[id];
+  pool_.start([this,id,path,gen] {
+    auto src=std::make_shared<Media>(path);
+    bool ok=src->prepare();
+    SmartAnalysisResult analysis;
+    if (ok) {
+      QFileInfo fi(path);
+      auto sig=QString("preview8-%1-%2").arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch());
+      analysis=smart_.analyzeSync(src->left,src->right,48000,path.toStdString(),fi.fileName().toStdString(),sig.toStdString());
+    }
+    QMetaObject::invokeMethod(this,[this,id,src,gen,ok,analysis,path] {
+      if (gen!=generation_[id]) return;
+      if (!ok && mixLoading_==id) endAutomix("Queued track unavailable");
+      if (!ok) { emit problem("Decode failed. Check file and local FFmpeg tools: "+path); return; }
+      auto& meta=deckMeta_[id];
+      meta.path=path;
+      meta.name=src->tags.value("title",QFileInfo(path).fileName()).toString();
+      meta.smart=analysis;
+      meta.key=QString::fromStdString(analysis.key);
+      meta.cues.fill(-1);
+      audioIo_.beginDeckChange();
+      engine_.loadDeckBuffer(id,{}, {},analysis.bpm>0?analysis.bpm:120);
+      engine_.deck(id).stream=src.get();
+      auto old=std::exchange(sources_[id],src);
+      audioIo_.endDeckChange();
+      if (old) pool_.start([old]{});
+      src->start();
+      auto entry=src->tags;
+      entry["name"]=meta.name;
+      entry["path"]=path;
+      entry["bpm"]=analysis.bpm;
+      entry["energy"]=analysis.energy;
+      entry["key"]=meta.key;
+      entry["camelot"]=QString::fromStdString(analysis.camelot);
+      entry["exists"]=true;
+      entry["favorite"]=false;
+      entry["status"]=analysis.manualOverride ? "Manual grid" : "Estimated from opening window";
+      for (int i=0;i<library_.size();++i) {
+        auto prior=library_[i].toMap();
+        if (prior["path"]!=path) continue;
+        entry["favorite"]=prior["favorite"];
+        for (auto field:{"indexSignature","cues","loopStart","loopEnd","loopEnabled","rating","lastPlayed","plays","playlist"})
+          if (prior.contains(field)) entry[field]=prior[field];
+        double start=entry.value("loopStart").toDouble(), end=entry.value("loopEnd").toDouble();
+        if (entry.value("loopEnabled").toBool() && start>=0 && end>start && end<=src->frames())
+          engine_.setDeckLoop(id,start,end,true);
+        auto cues=prior["cues"].toList();
+        for (int k=0;k<std::min<int>(8,cues.size());++k) meta.cues[k]=cues[k].toDouble();
+        library_.removeAt(i);
+        break;
+      }
+      library_.prepend(entry);
+      saveEntry(entry);
+      meta.waveSummary.clear();
+      meta.smallWave.clear();
+      meta.profile.clear();
+      meta.cover.clear();
+      if (!pauseIndex_) indexer_.start([this,path,id,gen,frames=src->frames()] {
+        auto wave=Overview::compute(path,frames,pauseIndex_);
+        wave.profile=trackProfile(wave.detail,frames/48000.);
+        QMetaObject::invokeMethod(this,[this,path,id,gen,wave] {
+          if (generation_[id]!=gen) return;
+          auto& meta=deckMeta_[id];
+          meta.waveSummary=wave.detail;
+          meta.smallWave=wave.small;
+          meta.cover=wave.cover;
+          meta.profile=wave.profile;
+          emit analysisReady(id);
+          if (!wave.cover.isEmpty()) {
+            for (auto& row:library_) {
+              auto map=row.toMap();
+              if (map["path"]!=path) continue;
+              map["cover"]=wave.cover;
+              row=map;
+              saveEntry(map);
+              emit catalogChanged();
+              break;
+            }
+          }
+          emit changed();
+        },Qt::QueuedConnection);
+      });
+      emit catalogChanged();
+      if (mixLoading_==id) mixLoading_=-1;
+      emit loaded(id);
+      emit changed();
+    },Qt::QueuedConnection);
+  });
+  return true;
+}
+
+bool StudioBackend::load(int deckIdx, const QUrl& url) {
+  return openTrack(deckIdx, url.isLocalFile() ? url.toLocalFile() : url.toString());
+}
+
+bool StudioBackend::loadDemoTracks() {
+  const double sr = 48000.0;
+  const double bpm = 124.0;
+  const double beat = 60.0 / bpm;
+  const std::size_t len = static_cast<std::size_t>(16.0 * beat * sr); // 4 bars loopable
+
+  for (int d = 0; d < 2; ++d) {
+    std::vector<float> L(len), R(len);
+    for (std::size_t i = 0; i < len; ++i) {
+      const double t = static_cast<double>(i) / sr;
+      const double bf = std::fmod(t / beat, 1.0);
+      const float kick = static_cast<float>(std::sin(kTwoPi * (54.0 + 120.0 * std::exp(-bf * 35.0)) * bf * beat) * std::exp(-bf * 14.0) * 0.7);
+      const float tone = static_cast<float>(std::sin(kTwoPi * (d == 0 ? 220.0 : 329.63) * t) * 0.22);
+      L[i] = std::clamp(kick + tone, -0.95f, 0.95f);
+      R[i] = L[i];
+    }
+    const QString nm = d == 0 ? QStringLiteral("DjFila_Native_Groove_A.wav") : QStringLiteral("DjFila_Native_Synth_B.wav");
+    const auto analysis = smart_.analyzeSync(L, R, sr, nm.toStdString(), nm.toStdString());
+    ++generation_[d];
+    deckMeta_[d].path.clear();
+    deckMeta_[d].cover.clear();
+    deckMeta_[d].smallWave.clear();
+    deckMeta_[d].profile.clear();
+    audioIo_.beginDeckChange();
+    engine_.loadDeckBuffer(static_cast<std::size_t>(d), L, R, 124.0f);
+    audioIo_.endDeckChange();
+    if (auto old=std::exchange(sources_[d],{})) pool_.start([old]{});
+    engine_.setDeckLoop(static_cast<std::size_t>(d), 0.0, static_cast<double>(len - 16), true);
+    deckMeta_[d].name = nm;
+    deckMeta_[d].key = QString::fromStdString(analysis.key.empty() ? "Am" : analysis.key);
+    deckMeta_[d].smart = analysis;
+    rebuildWaveSummary(d);
+    emit loaded(d);
+  }
+  emit changed();
+  return true;
+}
+
+QStringList StudioBackend::devices() const {
+  QStringList out;
+  for (const auto& d : outputList_) out.append(d.description());
+  if (out.isEmpty()) out.append(QStringLiteral("Offscreen / No Audio Output"));
+  return out;
+}
+
+QStringList StudioBackend::inputDevices() const {
+  QStringList out;
+  for (const auto& d : inputList_) out.append(d.description());
+  return out;
+}
+
+QVariantList StudioBackend::channelOptions(int index) const {
+  QVariantList result;
+  if (index<0 || index>=outputList_.size()) return result;
+  QAudioFormat fmt;
+  fmt.setSampleRate(48000);
+  fmt.setSampleFormat(QAudioFormat::Float);
+  for (int count:{2,4,6,8}) {
+    fmt.setChannelCount(count);
+    if (outputList_[index].maximumChannelCount()>=count && outputList_[index].isFormatSupported(fmt))
+      result.append(count);
+  }
+  return result;
+}
+
+void StudioBackend::configure(int deviceIndex,int bufferSize) {
+  configureOutputs(deviceIndex,bufferSize,2);
+}
+
+bool StudioBackend::configureOutputs(int index,int frames,int channels) {
+  if (audioSource_ || recorder_.active()) {
+    emit problem("Disconnect the microphone and stop recording before changing output.");
+    return false;
+  }
+  if (!channelOptions(index).contains(channels)) {
+    emit problem("No compatible 48 kHz float output. Check the device in Diagnostics.");
+    return false;
+  }
+  activeOutputIdx_=index;
+  outputId_=outputList_[index].id();
+  activeBufferSize_=std::clamp(frames,128,2048);
+  if (audioSink_) { audioSink_->stop(); audioSink_.reset(); }
+  audioIo_.stopStream();
+  engine_.prepare(48000,activeBufferSize_);
+  soundcheck_.prepare(48000);
+  soundboard_.prepare(48000);
+  QAudioFormat fmt;
+  fmt.setSampleRate(48000);
+  fmt.setChannelCount(channels);
+  fmt.setSampleFormat(QAudioFormat::Float);
+  audioSink_=std::make_unique<QAudioSink>(outputList_[index],fmt);
+  audioSink_->setBufferSize(activeBufferSize_*channels*4);
+  audioIo_.startStream(activeBufferSize_,channels);
+  PlatformAudioSession::requestAudioFocus();
+  refreshAudioDevices();
+  audioSink_->start(&audioIo_);
+  if (audioSink_->error()!=QtAudio::NoError) {
+    audioSink_.reset();
+    audioIo_.stopStream();
+    refreshAudioDevices();
+    emit problem("Could not start the selected output.");
+    return false;
+  }
+  return true;
+}
+
+bool StudioBackend::mapOutput(int pair,int bus,double level,bool confirmed) {
+  if (!audioSink_ || (micSourceIo_ && bus && level>0 && !confirmed)) return false;
+  return audioIo_.setPair(pair,bus,float(level));
+}
+
+QString StudioBackend::info() const {
+  const auto d = engine_.diagnostics();
+  return QStringLiteral("%1 Hz · %2f · %3% DSP · %4 LUFS")
+      .arg(static_cast<int>(d.sampleRate))
+      .arg(d.bufferSize)
+      .arg(d.dspLoadPercent, 0, 'f', 1)
+      .arg(d.masterLufs, 0, 'f', 1);
+}
+
+void StudioBackend::updates(bool) {
+  emit problem(QStringLiteral("PHANTOM operates 100% offline. No automatic online updates are performed."));
+}
+
+void StudioBackend::record() {
+  if (recorder_.status().active) {
+    stopMultitrackRecording();
+  } else {
+    startMultitrackRecording({},false);
+  }
+  emit changed();
+}
+
+void StudioBackend::setKeepAwake(bool on) {
+  setScreenValue(QStringLiteral("awake"), on);
+  PlatformAudioSession::setKeepScreenOn(on);
+}
+
+void StudioBackend::action(int deckIdx, int op) {
+  if (deckIdx < 0 || deckIdx >= 4) return;
+  if (link_.status().value("role") == QLatin1String("client") &&
+      link_.status().value("state").toInt() == static_cast<int>(LinkConnectionState::Connected)) {
+    if (op == -2) link_.sendCommand({{"id", deckIdx}, {"op", "play"}, {"value", 0}});
+    else if (op == 1) {
+      const auto decks = link_.remoteSessionState().value("decks").toList();
+      const bool curPlay = (deckIdx < decks.size()) ? decks[deckIdx].toMap().value("playing").toBool() : false;
+      link_.sendCommand({{"id", deckIdx}, {"op", "play"}, {"value", curPlay ? 0 : 1}});
+    } else if (op == 0) {
+      link_.sendCommand({{"id", deckIdx}, {"op", "play"}, {"value", 0}});
+      link_.sendCommand({{"id", deckIdx}, {"op", "seek"}, {"value", 0.0}});
+    }
+    return;
+  }
+  if (automix_ && deckIdx<2) endAutomix("Manual transport");
+  auto& d = engine_.deck(static_cast<std::size_t>(deckIdx));
+  if (op == -2) d.playing = false;
+  else if (op == 1) {
+    // Authoritative readiness guard: never allow an unloaded deck to report playing == true.
+    if (!d.playing && d.frames() == 0) {
+      d.playing = false;
+      emit problem(QStringLiteral("Load a track on Deck %1 first.").arg(QChar('A' + deckIdx)));
+      emit changed();
+      return;
+    }
+    if (previewDeck_ == deckIdx) stopTransitionPreview();
+    d.playing = !d.playing;
+    if (d.playing && d.stream) updateTrack(deckMeta_[deckIdx].path,"play",true);
+  }
+  else if (op == 0) { d.playing = false; d.playhead = 0.0; }
+  emit changed();
+}
+
+double StudioBackend::value(int channelKey) const {
+  if (channelKey < 0 || channelKey >= static_cast<int>(mixerValues_.size())) return 0.0;
+  return mixerValues_[static_cast<std::size_t>(channelKey)];
+}
+
+QVariantMap StudioBackend::state(int deckIdx) const {
+  QVariantMap m;
+  if (deckIdx < 0 || deckIdx >= 4) return m;
+  const auto& d = engine_.deck(static_cast<std::size_t>(deckIdx));
+  const auto& meta = deckMeta_[deckIdx];
+  m[QStringLiteral("name")] = meta.name;
+  m[QStringLiteral("key")] = meta.key;
+  m[QStringLiteral("wave")] = meta.waveSummary.isEmpty() && d.stream && sources_[deckIdx] ? sources_[deckIdx]->waveform() : meta.waveSummary;
+  m["smallWave"]=meta.smallWave;
+  m["cover"]=meta.cover;
+  m[QStringLiteral("count")] = static_cast<qint64>(d.frames());
+  m[QStringLiteral("frame")] = static_cast<qint64>(d.playhead);
+  m[QStringLiteral("rate")] = 48000;
+  m[QStringLiteral("speed")] = static_cast<double>(d.rate);
+  m[QStringLiteral("bpm")] = static_cast<double>(d.bpm);
+  m[QStringLiteral("beatFrame")] = static_cast<qint64>(meta.smart.beatOffsetSec * 48000.0);
+  const bool isReady = d.frames() > 0;
+  const auto syncInfo = deckSyncState(deckIdx);
+  m[QStringLiteral("ready")] = isReady;
+  m[QStringLiteral("playing")] = isReady && d.playing;
+  m[QStringLiteral("cuePreview")] = d.cuePreviewOnly;
+  m[QStringLiteral("syncState")] = syncInfo.value("state");
+  m[QStringLiteral("syncLabel")] = syncInfo.value("label");
+  m[QStringLiteral("gridConfirmed")] = meta.smart.manualOverride;
+  m[QStringLiteral("bpmConfidence")] = meta.smart.bpmConfidence;
+  m[QStringLiteral("camelot")] = QString::fromStdString(meta.smart.camelot);
+  m[QStringLiteral("energy")] = meta.smart.energy;
+  m[QStringLiteral("reverse")] = d.reverse;
+  m[QStringLiteral("slipMode")] = d.slipMode;
+  m[QStringLiteral("scratching")] = d.scratching;
+  m[QStringLiteral("loop")] = d.loopEnabled;
+  m[QStringLiteral("start")] = static_cast<qint64>(d.loopStart);
+  m[QStringLiteral("end")] = static_cast<qint64>(d.loopEnd);
+  m[QStringLiteral("keyLock")] = d.keyLock;
+  m[QStringLiteral("pfl")] = d.pfl;
+  m[QStringLiteral("peak")] = static_cast<double>(d.peakMeter);
+  m[QStringLiteral("trim")] = static_cast<double>(d.trim.target());
+  m[QStringLiteral("filter")] = static_cast<double>(d.filterPos);
+  m[QStringLiteral("echo")] = static_cast<double>(d.fxSend);
+  m[QStringLiteral("splitCue")] = splitCue_;
+  m[QStringLiteral("cueMix")] = cueMix_;
+  m[QStringLiteral("automix")] = automix_;
+  m[QStringLiteral("fxSlot")] = -1;
+  int cueMask = 0;
+  QVariantList cueList;
+  for (int i = 0; i < 8; ++i) {
+    if (meta.cues[i] >= 0.0) cueMask |= (1 << i);
+    cueList.append(meta.cues[i]);
+  }
+  m[QStringLiteral("cueMask")] = cueMask;
+  m[QStringLiteral("cues")] = cueList;
+  QVariantList suggested;
+  for (const auto& sc : meta.smart.suggestedCues) {
+    if (suggested.size() >= 4) break;
+    suggested.append(QVariantMap{
+      {"label", QString::fromStdString(sc.label)},
+      {"frame", static_cast<qint64>(sc.timeSec * 48000.0)},
+      {"timeSec", sc.timeSec}
+    });
+  }
+  m[QStringLiteral("suggestedCues")] = suggested;
+  return m;
+}
+
+void StudioBackend::perform(const QVariantMap& cmd) {
+  if (controlsLocked_) return;
+  const int id = cmd.value(QStringLiteral("id")).toInt();
+  const QString op = cmd.value(QStringLiteral("op")).toString();
+  const int k = cmd.value(QStringLiteral("k")).toInt();
+  const double v = cmd.value(QStringLiteral("value")).toDouble();
+
+  // When running as a connected Phantom Link mobile controller, forward commands over encrypted link.
+  if (link_.status().value("role") == QLatin1String("client") &&
+      link_.status().value("state").toInt() == static_cast<int>(LinkConnectionState::Connected)) {
+    if (op == QLatin1String("wheel")) {
+      link_.sendJogEvent(id, cmd.value("drag").toBool(), cmd.value("bend").toDouble(), cmd.value("bend").toDouble());
+    } else if (op == QLatin1String("level") || op == QLatin1String("filter") || op == QLatin1String("tempo")) {
+      link_.sendContinuousControl(cmd);
+    } else {
+      link_.sendCommand(cmd);
+    }
+    return;
+  }
+
+  if (automix_ && op!="automix" && (id<2 || op=="level" || op=="curve")) endAutomix("Manual takeover");
+  if (op == QStringLiteral("level")) {
+    if (k >= 0 && k < static_cast<int>(mixerValues_.size())) {
+      mixerValues_[static_cast<std::size_t>(k)] = v;
+      if (k == 0) {
+        smart_.interruptForManualTakeover();
+        setCurve(curveIdx_);
+      } else if (k == 1) {
+        engine_.setMasterGain(static_cast<float>(v));
+      } else if (k >= 2) {
+        const int dIdx = (k - 2) / 4;
+        const int sub = (k - 2) % 4;
+        if (dIdx >= 0 && dIdx < 4) {
+          if (sub == 0) engine_.deck(static_cast<std::size_t>(dIdx)).volume.setTarget(static_cast<float>(v));
+          else {
+            const float lo = static_cast<float>((mixerValues_[2 + dIdx * 4 + 1] - 1.0) * 18.0);
+            const float md = static_cast<float>((mixerValues_[2 + dIdx * 4 + 2] - 1.0) * 18.0);
+            const float hi = static_cast<float>((mixerValues_[2 + dIdx * 4 + 3] - 1.0) * 18.0);
+            engine_.setDeckEq(static_cast<std::size_t>(dIdx), lo, md, hi, engine_.deck(static_cast<std::size_t>(dIdx)).isolatorMode);
+          }
+        }
+      }
+    }
+    return;
+  }
+  if (op == QStringLiteral("splitCue")) { setSplitCue(v >= 0.5); return; }
+  if (op == QStringLiteral("cueMix")) { setCueMix(v); return; }
+  if (op == QStringLiteral("automix")) { setAutomix(v >= 0.5); return; }
+  if (op == QStringLiteral("curve")) { setCurve(k); return; }
+
+  if (id < 0 || id >= 4) return;
+  auto& d = engine_.deck(static_cast<std::size_t>(id));
+  if (op == QStringLiteral("play")) {
+    const bool wantPlay = v >= 0.5;
+    if (wantPlay && d.frames() == 0) {
+      d.playing = false;
+      emit problem(QStringLiteral("Load a track on Deck %1 first.").arg(QChar('A' + id)));
+      emit changed();
+      return;
+    }
+    if (wantPlay && previewDeck_ == id) stopTransitionPreview();
+    if (wantPlay && !d.playing && d.stream) updateTrack(deckMeta_[id].path,"play",true);
+    d.playing = wantPlay;
+  }
+  else if (op == QStringLiteral("seek")) d.playhead = std::clamp(v, 0.0, 1.0) * static_cast<double>(d.frames());
+  else if (op == QStringLiteral("tempo")) d.rate = std::clamp(static_cast<float>(v), 0.5f, 2.0f);
+  else if (op == QStringLiteral("trim")) d.trim.setTarget(static_cast<float>(std::clamp(v, 0.0, 2.0)));
+  else if (op == QStringLiteral("filter")) engine_.setDeckFilter(static_cast<std::size_t>(id), static_cast<float>(v));
+  else if (op == QStringLiteral("keyLock")) d.keyLock = v >= 0.5;
+  else if (op == QStringLiteral("slip")) d.slipMode = v >= 0.5;
+  else if (op == QStringLiteral("reverse")) d.reverse = v >= 0.5;
+  else if (op == QStringLiteral("pfl")) d.pfl = v >= 0.5;
+  else if (op == QStringLiteral("match")) {
+    const std::size_t partner = static_cast<std::size_t>(id ^ 1);
+    engine_.syncDeckBpm(static_cast<std::size_t>(id), partner);
+    // Align beat phase cleanly when partner is playing and both BPMs are valid.
+    const auto& p = engine_.deck(partner);
+    if (p.frames() > 0 && d.frames() > 0 && p.bpm > 20.0f && d.bpm > 20.0f) {
+      const double effBpmP = p.bpm * p.rate;
+      const double beatSecP = 60.0 / effBpmP;
+      const double pSec = p.playhead / 48000.0 - deckMeta_[partner].smart.beatOffsetSec;
+      const double phaseP = std::fmod(std::fmod(pSec, beatSecP) + beatSecP, beatSecP) / beatSecP;
+      const double effBpmD = d.bpm * d.rate;
+      const double beatSecD = 60.0 / effBpmD;
+      const double dSec = d.playhead / 48000.0 - deckMeta_[id].smart.beatOffsetSec;
+      const double phaseD = std::fmod(std::fmod(dSec, beatSecD) + beatSecD, beatSecD) / beatSecD;
+      double diff = phaseP - phaseD;
+      if (diff > 0.5) diff -= 1.0;
+      if (diff < -0.5) diff += 1.0;
+      d.playhead = std::clamp(d.playhead + diff * beatSecD * 48000.0, 0.0, static_cast<double>(d.frames()));
+    }
+  }
+  else if (op == QStringLiteral("loop")) {
+    if (d.loopEnabled) d.loopEnabled = false;
+    else if (d.bpm > 0.0f) {
+      const double frames = (60.0 / d.bpm) * std::max(1, k) * 48000.0;
+      engine_.setDeckLoop(static_cast<std::size_t>(id), d.playhead, std::min<double>(d.frames(), d.playhead + frames), true);
+    }
+    saveCues(id);
+  } else if (op == QStringLiteral("jump") && d.bpm > 0.0f) {
+    const double delta = (60.0 / d.bpm) * k * 48000.0;
+    d.playhead = std::clamp(d.playhead + delta, 0.0, static_cast<double>(d.frames()));
+  } else if (op == QStringLiteral("pad") && k >= 0 && k < 8) {
+    auto& cue = deckMeta_[id].cues[static_cast<std::size_t>(k)];
+    if (cue < 0.0) { cue = d.playhead; saveCues(id); }
+    else d.playhead = cue;
+  } else if (op == QStringLiteral("clearCue") && k >= 0 && k < 8) {
+    deckMeta_[id].cues[static_cast<std::size_t>(k)] = -1.0; saveCues(id);
+  } else if (op == QStringLiteral("sampler")) {
+    soundboard_.triggerPad(k);
+  } else if (op == QStringLiteral("wheel")) {
+    const bool drag = cmd.value(QStringLiteral("drag")).toBool();
+    const double bend = cmd.value(QStringLiteral("bend")).toDouble();
+    engine_.setDeckScratch(static_cast<std::size_t>(id), drag, static_cast<float>(bend));
+  }
+  emit changed();
+}
+
+QVariantMap StudioBackend::buildLinkSnapshot() const {
+  QVariantList decks;
+  for (int i = 0; i < 4; ++i) decks.append(state(i));
+  QVariantList mix;
+  for (double mv : mixerValues_) mix.append(mv);
+  return QVariantMap{
+    {"kind", "snapshot"},
+    {"decks", decks},
+    {"mixer", mix},
+    {"libraryCount", library_.size()},
+    {"safeMode", safeMode()},
+    {"concertMode", concertMode_}
+  };
+}
+
+QVariantMap StudioBackend::buildLinkDelta() const {
+  QVariantList decks;
+  for (int i = 0; i < 4; ++i) {
+    const auto& d = engine_.deck(static_cast<std::size_t>(i));
+    decks.append(QVariantMap{
+      {"id", i},
+      {"frame", static_cast<qint64>(d.playhead)},
+      {"count", static_cast<qint64>(d.frames())},
+      {"speed", static_cast<double>(d.rate)},
+      {"bpm", static_cast<double>(d.bpm)},
+      {"playing", d.playing},
+      {"reverse", d.reverse},
+      {"slipMode", d.slipMode},
+      {"scratching", d.scratching},
+      {"peak", static_cast<double>(d.peakMeter)}
+    });
+  }
+  return QVariantMap{
+    {"kind", "delta"},
+    {"decks", decks},
+    {"crossfade", mixerValues_[0]},
+    {"master", mixerValues_[1]}
+  };
+}
+
+QVariantMap StudioBackend::linkState() const {
+  QVariantMap m = link_.status();
+  m[QStringLiteral("assignment")] = m.value("mode", 0);
+  return m;
+}
+
+QVariantMap StudioBackend::linkPairingInfo() const { return link_.pairingInfo(); }
+QVariantList StudioBackend::linkDiscoveredHosts() const { return link_.discoveredHosts(); }
+QVariantList StudioBackend::linkConnectedControllers() const { return link_.connectedControllers(); }
+QVariantList StudioBackend::linkTrustedDevices() const { return link_.trustedDevices(); }
+QVariantList StudioBackend::linkPendingApprovals() const { return link_.pendingApprovals(); }
+QVariantMap StudioBackend::linkLatencyMetrics() const { return link_.latencyMetrics(); }
+QVariantMap StudioBackend::linkRemoteState() const { return link_.remoteSessionState(); }
+QVariantList StudioBackend::linkRemoteLibrary() const { return link_.remoteLibraryItems(); }
+
+void StudioBackend::linkStartHost(int mode, const QString& sessionName, int port, bool requireApproval) {
+  link_.startHost(mode, sessionName, static_cast<quint16>(std::clamp(port, 0, 65535)), requireApproval);
+  link_.publishHostStateSnapshot(buildLinkSnapshot());
+}
+void StudioBackend::linkStopSession() { link_.stopSession(); }
+void StudioBackend::linkRefreshPin() { link_.refreshPairingPin(); }
+void StudioBackend::linkSetRequireApproval(bool require) { link_.setRequireApproval(require); }
+void StudioBackend::linkApprovePending(const QString& deviceId, int deckMask, bool allowMixer, bool allowLibrary, bool allowTransfer) {
+  link_.approvePending(deviceId, deckMask, allowMixer, allowLibrary, allowTransfer);
+}
+void StudioBackend::linkRejectPending(const QString& deviceId) { link_.rejectPending(deviceId); }
+void StudioBackend::linkAssignController(const QString& deviceId, int deckMask, bool allowMixer, bool allowLibrary, bool allowTransfer) {
+  link_.setControllerAssignment(deviceId, deckMask, allowMixer, allowLibrary, allowTransfer);
+}
+void StudioBackend::linkDisconnectController(const QString& deviceId) { link_.disconnectController(deviceId); }
+void StudioBackend::linkRevokeDevice(const QString& deviceId) { link_.revokeDevice(deviceId); }
+void StudioBackend::linkStartDiscovery() { link_.startDiscovery(); }
+void StudioBackend::linkStopDiscovery() { link_.stopDiscovery(); }
+void StudioBackend::linkConnectManual(const QString& ip, int port, const QString& pin, const QString& expectedFp, int mode) {
+  link_.connectManual(ip, static_cast<quint16>(std::clamp(port, 1, 65535)), pin, expectedFp, mode);
+}
+void StudioBackend::linkConnectQr(const QString& qrUri, int mode) { link_.connectFromQrUri(qrUri, mode); }
+void StudioBackend::linkSendJog(int deckIdx, bool touching, double velocity, double bend) {
+  link_.sendJogEvent(deckIdx, touching, velocity, bend);
+}
+void StudioBackend::linkBrowseRemoteLibrary(const QString& query, int offset, int limit) {
+  link_.requestLibraryBrowse(query, offset, limit);
+}
+void StudioBackend::linkLoadRemoteTrack(int deckIdx, const QString& canonicalPath) {
+  link_.requestTrackLoad(deckIdx, canonicalPath);
+}
+void StudioBackend::linkRequestTrackTransfer(const QString& canonicalPath, const QString& saveDir) {
+  link_.requestTrackTransfer(canonicalPath, saveDir);
+}
+
+// ---- Concert Mode, Mic Mixer & Plugin Rack ----
+bool StudioBackend::enableMicrophone(bool on, int inputDeviceIndex, bool confirmed) {
+  if (on && !confirmed) { emit problem("Confirm the microphone route first."); return false; }
+  if (!on) {
+    if (audioSource_) { audioSource_->stop(); audioSource_.reset(); }
+    micSourceIo_ = nullptr;
+    audioIo_.inputActive=false;
+    audioIo_.clearInput();
+    vocal_=VocalAdvisor{};
+    emit concertUpdated();
+    return true;
+  }
+  if (!audioSink_) { emit problem("Start an output before opening the microphone."); return false; }
+  if (inputList_.isEmpty()) {
+    emit problem(QStringLiteral("No physical microphone input device detected."));
+    return false;
+  }
+  const int idx = inputDeviceIndex >= 0 ? std::clamp(inputDeviceIndex, 0, static_cast<int>(inputList_.size()) - 1) : 0;
+  QAudioFormat fmt;
+  fmt.setSampleRate(48000);
+  fmt.setChannelCount(1);
+  fmt.setSampleFormat(QAudioFormat::Float);
+  if (!inputList_[idx].isFormatSupported(fmt)) {
+    emit problem(QStringLiteral("Selected microphone does not support 48 kHz mono float input."));
+    return false;
+  }
+  inputId_=inputList_[idx].id();
+  audioSource_ = std::make_unique<QAudioSource>(inputList_[idx], fmt);
+  micSourceIo_ = audioSource_->start();
+  if (micSourceIo_) {
+    audioIo_.inputActive=true;
+    connect(micSourceIo_, &QIODevice::readyRead, this, [this]() {
+      if (!micSourceIo_) return;
+      const QByteArray bytes = micSourceIo_->readAll();
+      if (bytes.size() >= 4) {
+        const auto* samples=reinterpret_cast<const float*>(bytes.constData());
+        auto count=size_t(bytes.size())/sizeof(float);
+        audioIo_.pushLiveMicBlock(samples,count);
+        vocal_.push(samples,count);
+      }
+    });
+  }
+  if (!micSourceIo_) { audioSource_.reset(); emit problem("Could not open microphone."); }
+  emit concertUpdated();
+  return micSourceIo_ != nullptr;
+}
+
+void StudioBackend::setMicGain(int ch, double gain01) {
+  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return;
+  engine_.mic(static_cast<std::size_t>(ch)).gain.setTarget(static_cast<float>(std::clamp(gain01, 0.0, 0.9)));
+  emit concertUpdated();
+}
+
+void StudioBackend::setMicMute(int ch, bool muted) {
+  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return;
+  engine_.mic(static_cast<std::size_t>(ch)).mute = muted;
+  emit concertUpdated();
+}
+
+void StudioBackend::setMicMonitor(int ch, bool enabled) {
+  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return;
+  engine_.mic(static_cast<std::size_t>(ch)).monitorEnabled = enabled;
+  emit concertUpdated();
+}
+
+void StudioBackend::setMicEq(int ch, double hpfHz, double lowDb, double midDb, double highDb) {
+  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return;
+  engine_.setMicEq(static_cast<std::size_t>(ch), static_cast<float>(hpfHz), static_cast<float>(lowDb), static_cast<float>(midDb), static_cast<float>(highDb));
+  emit concertUpdated();
+}
+
+QStringList StudioBackend::micPresets() const {
+  return {
+    QStringLiteral("Clean Voice"), QStringLiteral("Professional MC"), QStringLiteral("Concert Vocals"),
+    QStringLiteral("Radio Announcer"), QStringLiteral("Karaoke"), QStringLiteral("Podcast"),
+    QStringLiteral("Deep Voice"), QStringLiteral("Live Hall"), QStringLiteral("Festival Hype"),
+    QStringLiteral("Clean Vocal"), QStringLiteral("Live Singer"), QStringLiteral("Rap Vocal"),
+    QStringLiteral("Radio Voice"), QStringLiteral("Festival Announcer"), QStringLiteral("Studio Vocal"),
+    QStringLiteral("Concert Hall"), QStringLiteral("Reggae Dub"), QStringLiteral("Custom")
+  };
+}
+
+void StudioBackend::applyMicPreset(int ch, const QString& presetName) {
+  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return;
+  if (audioSource_) { emit problem("Disconnect live input before replacing its plugin chain."); return; }
+  const QMap<QString,QString> names{{"Clean Vocal","Clean Voice"},{"Live Singer","Concert Vocals"},
+    {"Radio Voice","Radio Announcer"},{"Festival Announcer","Festival Hype"},{"Concert Hall","Live Hall"},
+    {"Studio Vocal","Podcast"},{"Rap Vocal","Professional MC"},{"Reggae Dub","Karaoke"}};
+  auto& mic=engine_.mic(ch);
+  auto gain=mic.gain.target();
+  audioIo_.beginDeckChange();
+  engine_.applyMicPreset(ch,names.value(presetName,presetName).toStdString());
+  mic.gain.setTarget(std::min(gain,0.55f));
+  if (presetName=="Reggae Dub") {
+    auto* delay=mic.rack.pluginAt(1);
+    if (delay) { delay->setParam("timeMs",375); delay->setParam("feedback",0.48f); delay->setParam("wet",0.28f); }
+  }
+  if (presetName=="Rap Vocal") engine_.setMicEq(ch,90,-1,2,1);
+  audioIo_.endDeckChange();
+  emit concertUpdated();
+}
+
+QVariantList StudioBackend::builtInPlugins() const {
+  QVariantList out;
+  for (const auto& info : listBuiltInPlugins()) {
+    QVariantMap m;
+    m[QStringLiteral("id")] = QString::fromStdString(info.id);
+    m[QStringLiteral("name")] = QString::fromStdString(info.name);
+    m[QStringLiteral("category")] = info.category == PluginCategory::Vocal ? QStringLiteral("vocal")
+                                  : (info.category == PluginCategory::Protection ? QStringLiteral("protection") : QStringLiteral("creative"));
+    m[QStringLiteral("latencySamples")] = static_cast<int>(info.latencySamples);
+    out.append(m);
+  }
+  return out;
+}
+
+QVariantList StudioBackend::micRackSlots(int ch) const {
+  QVariantList out;
+  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return out;
+  const auto& rack = const_cast<AudioEngine&>(engine_).mic(static_cast<std::size_t>(ch)).rack;
+  for (std::size_t i = 0; i < rack.count(); ++i) {
+    auto* p = const_cast<PluginRack&>(rack).pluginAt(i);
+    if (!p) continue;
+    QVariantMap m;
+    m[QStringLiteral("id")] = QString::fromStdString(p->info().id);
+    m[QStringLiteral("name")] = QString::fromStdString(p->info().name);
+    m["latency"]=int(p->info().latencySamples);
+    m[QStringLiteral("bypass")] = p->bypassed();
+    out.append(m);
+  }
+  return out;
+}
+
+bool StudioBackend::micAddPlugin(int ch, const QString& pluginId) {
+  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return false;
+  if (audioSource_) { emit problem("Disconnect live input before changing the rack order."); return false; }
+  audioIo_.beginDeckChange();
+  const bool ok = engine_.mic(static_cast<std::size_t>(ch)).rack.addPlugin(pluginId.toStdString()) >= 0;
+  audioIo_.endDeckChange();
+  emit concertUpdated();
+  return ok;
+}
+
+bool StudioBackend::micMovePlugin(int ch, int fromIdx, int toIdx) {
+  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return false;
+  if (audioSource_) { emit problem("Disconnect live input before changing the rack order."); return false; }
+  audioIo_.beginDeckChange();
+  const bool ok = engine_.mic(static_cast<std::size_t>(ch)).rack.movePlugin(static_cast<std::size_t>(fromIdx), static_cast<std::size_t>(toIdx));
+  audioIo_.endDeckChange();
+  emit concertUpdated();
+  return ok;
+}
+
+bool StudioBackend::micRemovePlugin(int ch, int idx) {
+  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return false;
+  if (audioSource_) { emit problem("Disconnect live input before changing the rack order."); return false; }
+  audioIo_.beginDeckChange();
+  const bool ok = engine_.mic(static_cast<std::size_t>(ch)).rack.removePlugin(static_cast<std::size_t>(idx));
+  audioIo_.endDeckChange();
+  emit concertUpdated();
+  return ok;
+}
+
+void StudioBackend::micSetPluginBypass(int ch, int idx, bool bypassed) {
+  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return;
+  if (auto* p = engine_.mic(static_cast<std::size_t>(ch)).rack.pluginAt(static_cast<std::size_t>(idx))) {
+    // Bypass is lock-free std::atomic<bool>; never stalls audio callback.
+    p->setBypass(bypassed);
+    emit concertUpdated();
+  }
+}
+
+void StudioBackend::setTalkover(bool enabled, double sensDb, double depthDb, double attMs, double relMs, bool freqSel, bool overrideOn) {
+  TalkoverConfig tc;
+  tc.enabled = enabled;
+  tc.sensitivityDb = static_cast<float>(sensDb);
+  tc.depthDb = static_cast<float>(depthDb);
+  tc.attackMs = static_cast<float>(attMs);
+  tc.releaseMs = static_cast<float>(relMs);
+  tc.frequencySelective = freqSel;
+  tc.manualOverride = overrideOn;
+  engine_.setTalkover(tc);
+  emit concertUpdated();
+}
+
+void StudioBackend::triggerSampler(int padIdx) {
+  if (controlsLocked_) return;
+  soundboard_.triggerPad(padIdx);
+}
+
+void StudioBackend::setSoundboardVolume(double vol01) {
+  soundboard_.setVolume(static_cast<float>(std::clamp(vol01, 0.0, 1.0)));
+  emit concertUpdated();
+}
+
+void StudioBackend::stopAllSamples() {
+  soundboard_.stopAll();
+  soundcheck_.stopTestTone();
+  emit concertUpdated();
+}
+
+QStringList StudioBackend::concertScenes() const {
+  QStringList out;
+  if (!catalog_) return out;
+  sqlite3_stmt* stmt{};
+  if (sqlite3_prepare_v2(catalog_, "SELECT name FROM concert_scenes_v1 ORDER BY name", -1, &stmt, nullptr) == SQLITE_OK) {
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+      out.append(QString::fromUtf8(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0))));
+    }
+  }
+  sqlite3_finalize(stmt);
+  return out;
+}
+
+bool StudioBackend::saveConcertScene(const QString& name) {
+  const QString trimmed = name.trimmed().left(80);
+  if (trimmed.isEmpty() || !catalog_) return false;
+  const auto& m0 = engine_.mic(0);
+  QVariantList rackList;
+  for (std::size_t i = 0; i < m0.rack.count(); ++i) {
+    if (auto* p = const_cast<PluginRack&>(m0.rack).pluginAt(i)) {
+      rackList.append(QVariantMap{{"id", QString::fromStdString(p->info().id)}, {"bypass", p->bypassed()}});
+    }
+  }
+  QVariantMap scene{
+    {"mic0Gain", std::min(0.85f, m0.gain.target())},
+    {"mic0Hpf", m0.hpfHz},
+    {"mic0Low", m0.eqLowDb},
+    {"mic0Mid", m0.eqMidDb},
+    {"mic0High", m0.eqHighDb},
+    {"mic0Rack", rackList},
+    {"soundboardVolume", soundboard_.volume()},
+    {"safeMode", safeMode()},
+  };
+  sqlite3_stmt* stmt{};
+  if (sqlite3_prepare_v2(catalog_, "INSERT OR REPLACE INTO concert_scenes_v1 VALUES(?,?)", -1, &stmt, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_text(stmt, 1, trimmed.toUtf8(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, QJsonDocument::fromVariant(scene).toJson(QJsonDocument::Compact), -1, SQLITE_TRANSIENT);
+  const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+  sqlite3_finalize(stmt);
+  if (ok) emit concertUpdated();
+  return ok;
+}
+
+bool StudioBackend::recallConcertScene(const QString& name) {
+  if (name.isEmpty() || !catalog_) return false;
+  sqlite3_stmt* stmt{};
+  if (sqlite3_prepare_v2(catalog_, "SELECT data FROM concert_scenes_v1 WHERE name=?", -1, &stmt, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_text(stmt, 1, name.toUtf8(), -1, SQLITE_TRANSIENT);
+  QVariantMap scene;
+  bool found = false;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    scene = QJsonDocument::fromJson(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0))).toVariant().toMap();
+    found = !scene.isEmpty();
+  }
+  sqlite3_finalize(stmt);
+  if (!found) return false;
+
+  // Safe recall: smoothed conservative gain, never stops active deck playback.
+  const float safeGain = std::clamp(scene.value("mic0Gain", 0.5).toFloat(), 0.0f, 0.85f);
+  engine_.mic(0).gain.setTarget(safeGain);
+  engine_.setMicEq(0,
+                   scene.value("mic0Hpf", 85.0).toFloat(),
+                   scene.value("mic0Low", 0.0).toFloat(),
+                   scene.value("mic0Mid", 0.0).toFloat(),
+                   scene.value("mic0High", 0.0).toFloat());
+  soundboard_.setVolume(std::clamp(scene.value("soundboardVolume", 0.75).toFloat(), 0.0f, 1.0f));
+  if (!audioSource_ && scene.contains("mic0Rack")) {
+    audioIo_.beginDeckChange();
+    auto& rack = engine_.mic(0).rack;
+    rack.clear();
+    for (const auto& item : scene.value("mic0Rack").toList()) {
+      const auto m = item.toMap();
+      const int idx = rack.addPlugin(m.value("id").toString().toStdString());
+      if (idx >= 0 && rack.pluginAt(idx)) rack.pluginAt(idx)->setBypass(m.value("bypass").toBool());
+    }
+    audioIo_.endDeckChange();
+  }
+  emit concertUpdated();
+  return true;
+}
+
+bool StudioBackend::deleteConcertScene(const QString& name) {
+  if (name.isEmpty() || !catalog_) return false;
+  sqlite3_stmt* stmt{};
+  if (sqlite3_prepare_v2(catalog_, "DELETE FROM concert_scenes_v1 WHERE name=?", -1, &stmt, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_text(stmt, 1, name.toUtf8(), -1, SQLITE_TRANSIENT);
+  const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+  sqlite3_finalize(stmt);
+  if (ok) emit concertUpdated();
+  return ok;
+}
+
+// ---- Soundcheck, Smart Engine, Multitrack Recorder & Diagnostics ----
+void StudioBackend::soundcheckActivateTone(int target, double freqHz, double levelDb) {
+  soundcheck_.activateTestTone(static_cast<TestToneTarget>(std::clamp(target, 0, 6)),
+                               static_cast<float>(freqHz),
+                               static_cast<float>(levelDb));
+  emit concertUpdated();
+}
+
+void StudioBackend::soundcheckStopTone() {
+  soundcheck_.stopTestTone();
+  emit concertUpdated();
+}
+
+QVariantMap StudioBackend::soundcheckStatus() {
+  soundcheck_.checkRecordingStorage(QDir::tempPath().toStdString());
+  const auto st = soundcheck_.status(engine_.diagnostics());
+  QVariantMap m;
+  m[QStringLiteral("testToneActive")] = st.testToneActive;
+  m[QStringLiteral("testToneDb")] = st.testToneDb;
+  m[QStringLiteral("backgroundNoiseFloorDb")] = st.backgroundNoiseFloorDb;
+  m[QStringLiteral("feedbackRiskWarning")] = st.feedbackRiskWarning;
+  m[QStringLiteral("masterHeadroomDb")] = st.masterHeadroomDb;
+  m[QStringLiteral("totalPluginLatencyMs")] = st.totalPluginLatencyMs;
+  m[QStringLiteral("availableStorageMb")] = static_cast<double>(st.availableStorageBytes) / (1024.0 * 1024.0);
+  m[QStringLiteral("storageAdequate")] = st.storageAdequate;
+  return m;
+}
+
+bool StudioBackend::soundcheckSaveVenue(const QString& venueName) {
+  VenueProfile vp;
+  vp.name = venueName.isEmpty() ? "Default Venue" : venueName.toStdString();
+  vp.sampleRate = engine_.diagnostics().sampleRate;
+  vp.bufferSize = engine_.diagnostics().bufferSize;
+  vp.mic0Gain = engine_.mic(0).gain.target();
+  vp.mic0HpfHz = engine_.mic(0).hpfHz;
+  const QString path = QDir::tempPath() + QStringLiteral("/djfila_venue_") + QString::fromStdString(vp.name) + QStringLiteral(".cfg");
+  return soundcheck_.saveVenueProfile(path.toStdString(), vp);
+}
+
+void StudioBackend::setSmartMode(int modeIdx) {
+  if (automix_ && modeIdx!=2) endAutomix("Manual takeover");
+  smart_.setMode(static_cast<SmartMode>(std::clamp(modeIdx, 0, 2)));
+  emit changed();
+}
+
+QVariantList StudioBackend::smartRecommendations(int deckIdx) {
+  QVariantList out;
+  if (deckIdx < 0 || deckIdx >= 4) return out;
+  const auto& active = deckMeta_[deckIdx].smart;
+  QSet<QString> loadedPaths;
+  for (int i = 0; i < 4; ++i) {
+    if (!deckMeta_[i].path.isEmpty()) loadedPaths.insert(deckMeta_[i].path);
+  }
+  const auto recs = SmartEngine::recommendNextTracks(active, smart_.listCachedTracks());
+  for (const auto& r : recs) {
+    const QString path = QString::fromStdString(r.track.trackId);
+    if (dismissedRecs_.contains(path) || loadedPaths.contains(path)) continue;
+    QVariantMap m;
+    m[QStringLiteral("path")] = path;
+    m[QStringLiteral("name")] = QString::fromStdString(r.track.name);
+    m[QStringLiteral("bpm")] = r.track.bpm;
+    m[QStringLiteral("camelot")] = QString::fromStdString(r.track.camelot);
+    m[QStringLiteral("energy")] = r.track.energy;
+    m[QStringLiteral("score")] = r.score;
+    m[QStringLiteral("reason")] = QString::fromStdString(r.reason);
+    out.append(m);
+    if (out.size() >= 3) break;
+  }
+  // If fewer than 3 cached tracks exist, supplement from indexed local library catalog
+  if (out.size() < 3) {
+    QSet<QString> used;
+    for (const auto& item : out) used.insert(item.toMap().value("path").toString());
+    for (const auto& row : library_) {
+      if (out.size() >= 3) break;
+      const auto e = row.toMap();
+      const QString p = e.value("path").toString();
+      if (p.isEmpty() || !e.value("exists", true).toBool() || loadedPaths.contains(p) ||
+          dismissedRecs_.contains(p) || used.contains(p)) continue;
+      const double bpm = e.value("bpm").toDouble();
+      const double diff = (active.bpm > 0 && bpm > 0) ? std::abs(bpm - active.bpm) : 0.0;
+      const QString reason = bpm > 0
+          ? QStringLiteral("%1 BPM (%2%3 BPM)").arg(bpm, 0, 'f', 1).arg(bpm >= active.bpm ? "+" : "-").arg(diff, 0, 'f', 1)
+          : QStringLiteral("Ready in local library");
+      out.append(QVariantMap{
+        {"path", p},
+        {"name", e.value("name").toString()},
+        {"bpm", bpm},
+        {"camelot", e.value("key").toString()},
+        {"energy", 0.5},
+        {"score", std::max(0.1, 1.0 - diff / 25.0)},
+        {"reason", reason}
+      });
+      used.insert(p);
+    }
+  }
+  return out;
+}
+
+void StudioBackend::dismissRecommendation(const QString& path) {
+  if (path.isEmpty()) return;
+  dismissedRecs_.insert(path);
+  emit changed();
+}
+
+void StudioBackend::clearDismissedRecommendations() {
+  dismissedRecs_.clear();
+  emit changed();
+}
+
+QVariantMap StudioBackend::analysisProfile(int id) const {
+  if (id<0 || id>=4) return {};
+  return deckMeta_[id].profile;
+}
+
+bool StudioBackend::correctGrid(int id,double bpm,double offsetMs) {
+  if (id<0 || id>=4 || !std::isfinite(bpm) || !std::isfinite(offsetMs) ||
+      bpm<40 || bpm>260 || offsetMs<0 || offsetMs>60000/bpm || engine_.deck(id).playing) return false;
+  auto& meta=deckMeta_[id];
+  if (meta.path.isEmpty() || !engine_.deck(id).stream) return false;
+  meta.smart=smart_.applyManualOverride(meta.path.toStdString(),bpm,"",offsetMs/1000);
+  engine_.deck(id).bpm=bpm;
+  for (auto& row:library_) {
+    auto entry=row.toMap();
+    if (entry["path"]!=meta.path) continue;
+    entry["bpm"]=bpm;
+    entry["status"]="Manual grid";
+    row=entry;
+    saveEntry(entry);
+    break;
+  }
+  emit catalogChanged();
+  emit changed();
+  return true;
+}
+
+bool StudioBackend::halfBpm(int id) {
+  if (id < 0 || id >= 4 || engine_.deck(id).frames() == 0) return false;
+  const double cur = engine_.deck(id).bpm;
+  const double next = cur * 0.5;
+  if (next < 40.0 || next > 260.0) return false;
+  auto& meta = deckMeta_[id];
+  engine_.deck(id).bpm = static_cast<float>(next);
+  meta.smart.bpm = static_cast<float>(next);
+  meta.smart.manualOverride = true;
+  meta.smart.bpmConfidence = 1.0f;
+  if (!meta.path.isEmpty()) {
+    meta.smart = smart_.applyManualOverride(meta.path.toStdString(), next, "", meta.smart.beatOffsetSec);
+    for (auto& row : library_) {
+      auto entry = row.toMap();
+      if (entry["path"] != meta.path) continue;
+      entry["bpm"] = next;
+      entry["status"] = "Manual grid";
+      row = entry;
+      saveEntry(entry);
+      break;
+    }
+    emit catalogChanged();
+  }
+  emit changed();
+  return true;
+}
+
+bool StudioBackend::doubleBpm(int id) {
+  if (id < 0 || id >= 4 || engine_.deck(id).frames() == 0) return false;
+  const double cur = engine_.deck(id).bpm;
+  const double next = cur * 2.0;
+  if (next < 40.0 || next > 260.0) return false;
+  auto& meta = deckMeta_[id];
+  engine_.deck(id).bpm = static_cast<float>(next);
+  meta.smart.bpm = static_cast<float>(next);
+  meta.smart.manualOverride = true;
+  meta.smart.bpmConfidence = 1.0f;
+  if (!meta.path.isEmpty()) {
+    meta.smart = smart_.applyManualOverride(meta.path.toStdString(), next, "", meta.smart.beatOffsetSec);
+    for (auto& row : library_) {
+      auto entry = row.toMap();
+      if (entry["path"] != meta.path) continue;
+      entry["bpm"] = next;
+      entry["status"] = "Manual grid";
+      row = entry;
+      saveEntry(entry);
+      break;
+    }
+    emit catalogChanged();
+  }
+  emit changed();
+  return true;
+}
+
+bool StudioBackend::setDownbeatHere(int id) {
+  if (id < 0 || id >= 4 || engine_.deck(id).frames() == 0) return false;
+  auto& meta = deckMeta_[id];
+  const double bpm = std::max(40.0, static_cast<double>(engine_.deck(id).bpm));
+  const double beatSec = 60.0 / bpm;
+  const double curSec = engine_.deck(id).playhead / 48000.0;
+  const double offsetSec = std::fmod(curSec, beatSec);
+  meta.smart.beatOffsetSec = offsetSec;
+  meta.smart.manualOverride = true;
+  meta.smart.bpmConfidence = 1.0f;
+  if (!meta.path.isEmpty()) {
+    meta.smart = smart_.applyManualOverride(meta.path.toStdString(), bpm, "", offsetSec);
+  }
+  emit changed();
+  return true;
+}
+
+bool StudioBackend::nudgeGrid(int id, double deltaMs) {
+  if (id < 0 || id >= 4 || engine_.deck(id).frames() == 0 || !std::isfinite(deltaMs)) return false;
+  auto& meta = deckMeta_[id];
+  const double bpm = std::max(40.0, static_cast<double>(engine_.deck(id).bpm));
+  const double beatSec = 60.0 / bpm;
+  const double nextOff = std::fmod(std::fmod(meta.smart.beatOffsetSec + deltaMs / 1000.0, beatSec) + beatSec, beatSec);
+  meta.smart.beatOffsetSec = nextOff;
+  meta.smart.manualOverride = true;
+  if (!meta.path.isEmpty()) {
+    meta.smart = smart_.applyManualOverride(meta.path.toStdString(), bpm, "", nextOff);
+  }
+  emit changed();
+  return true;
+}
+
+QVariantMap StudioBackend::deckSyncState(int deckIdx) const {
+  QVariantMap m{{"state", 0}, {"label", QStringLiteral("Off")}, {"bpmDelta", 0.0}, {"beatPhaseMs", 0.0}, {"phrasePhaseMs", 0.0}};
+  if (deckIdx < 0 || deckIdx >= 4) return m;
+  const int partner = deckIdx ^ 1;
+  const auto& d = engine_.deck(static_cast<std::size_t>(deckIdx));
+  const auto& p = engine_.deck(static_cast<std::size_t>(partner));
+  if (d.frames() == 0 || p.frames() == 0 || d.bpm < 20.0f || p.bpm < 20.0f) return m;
+
+  const double effD = static_cast<double>(d.bpm) * d.rate;
+  const double effP = static_cast<double>(p.bpm) * p.rate;
+  const double bpmDelta = std::abs(effD - effP);
+  m["bpmDelta"] = bpmDelta;
+  if (bpmDelta > 0.15) return m;
+
+  // Tempo is matched; now verify actual beat & 8-bar phrase phase from authoritative audio playheads.
+  const double beatSec = 60.0 / effP;
+  const double dSec = d.playhead / 48000.0 - deckMeta_[deckIdx].smart.beatOffsetSec;
+  const double pSec = p.playhead / 48000.0 - deckMeta_[partner].smart.beatOffsetSec;
+  auto wrapErrMs = [](double a, double b, double period) {
+    const double pa = std::fmod(std::fmod(a, period) + period, period);
+    const double pb = std::fmod(std::fmod(b, period) + period, period);
+    double diff = std::abs(pa - pb);
+    if (diff > period * 0.5) diff = period - diff;
+    return diff * 1000.0;
+  };
+  const double beatErrMs = wrapErrMs(dSec, pSec, beatSec);
+  const double phraseErrMs = wrapErrMs(dSec, pSec, beatSec * 32.0);
+  m["beatPhaseMs"] = beatErrMs;
+  m["phrasePhaseMs"] = phraseErrMs;
+
+  if (beatErrMs <= 25.0 && phraseErrMs <= 50.0) {
+    m["state"] = 3;
+    m["label"] = QStringLiteral("Phrase");
+  } else if (beatErrMs <= 25.0) {
+    m["state"] = 2;
+    m["label"] = QStringLiteral("Beat");
+  } else {
+    m["state"] = 1;
+    m["label"] = QStringLiteral("Tempo");
+  }
+  return m;
+}
+
+bool StudioBackend::startTransitionPreview(int fromDeck, int toDeck) {
+  Q_UNUSED(fromDeck);
+  if (toDeck < 0 || toDeck >= 4) return false;
+  if (previewDeck_ == toDeck) return true;
+  if (previewDeck_ >= 0) stopTransitionPreview();
+  if (!engine_.hardwareCapabilities().supportsIndependentHeadphoneBus() && !splitCue_) {
+    emit problem(QStringLiteral("Private transition preview requires a 4-channel headphone bus or Split Cue."));
+    return false;
+  }
+  auto& d = engine_.deck(static_cast<std::size_t>(toDeck));
+  if (d.frames() == 0) {
+    emit problem(QStringLiteral("Load a track on Deck %1 before previewing.").arg(QChar('A' + toDeck)));
+    return false;
+  }
+  previewDeck_ = toDeck;
+  previewPrevPlaying_ = d.playing;
+  previewPrevPfl_ = d.pfl;
+  previewPrevPlayhead_ = d.playhead;
+
+  // Hard isolation: cuePreviewOnly guarantees 0.0f Master/Audience output while routing cleanly to Headphones.
+  d.cuePreviewOnly = true;
+  d.pfl = true;
+  if (!deckMeta_[toDeck].smart.suggestedCues.empty()) {
+    d.playhead = std::clamp(deckMeta_[toDeck].smart.suggestedCues.front().timeSec * 48000.0,
+                            0.0, static_cast<double>(d.frames()));
+  }
+  d.playing = true;
+  emit changed();
+  return true;
+}
+
+void StudioBackend::stopTransitionPreview() {
+  if (previewDeck_ < 0 || previewDeck_ >= 4) return;
+  auto& d = engine_.deck(static_cast<std::size_t>(previewDeck_));
+  d.cuePreviewOnly = false;
+  d.pfl = previewPrevPfl_;
+  d.playing = previewPrevPlaying_;
+  d.playhead = previewPrevPlayhead_;
+  previewDeck_ = -1;
+  emit changed();
+}
+
+QVariantList StudioBackend::actionableAlerts() const {
+  QVariantList alerts;
+  auto push = [&](const QString& id, const QString& severity, const QString& text) {
+    if (dismissedAlerts_.contains(id)) return;
+    alerts.append(QVariantMap{{"id", id}, {"severity", severity}, {"text", text}});
+  };
+  const auto diag = engine_.diagnostics();
+  quint64 stalls = 0;
+  for (const auto& s : sources_) if (s) stalls += s->stalls.load();
+  if (stalls > 0) push(QStringLiteral("decoder_starvation"), QStringLiteral("warn"), QStringLiteral("Audio decoder stalled (%1). Check storage speed.").arg(stalls));
+  if (diag.clippingEvents > 0) push(QStringLiteral("clipping"), QStringLiteral("danger"), QStringLiteral("Master clipping detected (%1 events). Lower gain.").arg(diag.clippingEvents));
+  if (recorder_.status().diskWarning) push(QStringLiteral("low_storage"), QStringLiteral("danger"), QStringLiteral("Low recording storage space."));
+  if (diag.dspLoadPercent > 80.0 || audioIo_.callbackMisses.load() > 0) {
+    push(QStringLiteral("cpu_overload"), QStringLiteral("warn"), QStringLiteral("High DSP load (%1%). Increase buffer or enable Safe Mode.").arg(diag.dspLoadPercent, 0, 'f', 0));
+  }
+  for (int i = 0; i < 4; ++i) {
+    const auto& d = engine_.deck(static_cast<std::size_t>(i));
+    if (d.playing && d.frames() > 0 && !deckMeta_[i].smart.manualOverride && deckMeta_[i].smart.bpmConfidence < 0.72f) {
+      push(QStringLiteral("uncertain_grid_%1").arg(i), QStringLiteral("info"),
+           QStringLiteral("Deck %1 beat grid uncertain (%2%). Tap Sense to confirm.").arg(QChar('A' + i)).arg(int(deckMeta_[i].smart.bpmConfidence * 100)));
+    }
+  }
+  return alerts;
+}
+
+void StudioBackend::dismissAlert(const QString& alertId) {
+  if (alertId.isEmpty()) return;
+  dismissedAlerts_.insert(alertId);
+  emit changed();
+}
+
+QVariantMap StudioBackend::smartTransitionPlan(int fromDeck, int toDeck) {
+  QVariantMap m;
+  if (fromDeck < 0 || fromDeck >= 4 || toDeck < 0 || toDeck >= 4) return m;
+  const auto& a=deckMeta_[fromDeck].smart;
+  const auto& b=deckMeta_[toDeck].smart;
+  m["gridConfidence"]=std::min(a.bpmConfidence,b.bpmConfidence);
+  m["keyConfidence"]=std::min(a.keyConfidence,b.keyConfidence);
+  m["gridWarning"]=a.isVariableTempo || b.isVariableTempo || std::min(a.bpmConfidence,b.bpmConfidence)<0.75;
+  m["energyDelta"]=b.energy-a.energy;
+  m["ready"]=engine_.deck(fromDeck).frames()>0 && engine_.deck(toDeck).frames()>0;
+  for (auto id:{fromDeck,toDeck}) {
+    const auto& meta=deckMeta_[id];
+    if (meta.smart.manualOverride) continue;
+    for (const auto& region:meta.profile.value("tempo").toList()) {
+      if (std::abs(region.toMap()["bpm"].toDouble()-meta.smart.bpm)>4) m["gridWarning"]=true;
+    }
+  }
+  const auto p = SmartEngine::planTransition(deckMeta_[fromDeck].smart, deckMeta_[toDeck].smart, 8);
+  if (a.bpm>0 && !m["gridWarning"].toBool() && m["ready"].toBool()) {
+    const auto& meta=deckMeta_[fromDeck];
+    const double end=meta.profile.value("exit",engine_.deck(fromDeck).frames()/48000.).toDouble();
+    const double phrase=4*8*60/a.bpm;
+    const int phrases=int(std::floor((end-p.durationSec-a.beatOffsetSec)/phrase));
+    if (phrases>=0) m["suggestedExit"]=a.beatOffsetSec+phrases*phrase;
+  }
+  m[QStringLiteral("bars")] = p.bars;
+  m[QStringLiteral("durationSec")] = p.durationSec;
+  m[QStringLiteral("harmonic")] = p.harmonic;
+  m[QStringLiteral("vocalCollision")] = p.vocalCollision;
+  m[QStringLiteral("bassCollision")] = p.bassCollision;
+  m[QStringLiteral("gainMatchDb")] = p.gainMatchDb;
+  m[QStringLiteral("style")] = QString::fromStdString(p.style);
+  m[QStringLiteral("eqAdvice")] = QString::fromStdString(p.eqAdvice);
+  return m;
+}
+
+bool StudioBackend::startMultitrackRecording(const QString& dirPath, bool float32) {
+  if (recorder_.active()) return false;
+  const QString baseDir = dirPath.isEmpty()
+    ? QDir(QStandardPaths::writableLocation(QStandardPaths::MusicLocation)).filePath("DjFila/Recordings") : dirPath;
+  if (!QDir().mkpath(baseDir)) { emit problem("Recording folder unavailable"); return false; }
+  sessionFolder_=baseDir;
+  const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_hhmmss_zzz"));
+  const std::vector<RecorderStemSpec> stems = {
+    {"master", QDir(baseDir).filePath(QStringLiteral("DjFila_%1_master.wav").arg(stamp)).toStdString()},
+    {"music", QDir(baseDir).filePath(QStringLiteral("DjFila_%1_music.wav").arg(stamp)).toStdString()},
+    {"mic", QDir(baseDir).filePath(QStringLiteral("DjFila_%1_mic.wav").arg(stamp)).toStdString()},
+  };
+  const bool ok = recorder_.start(engine_.diagnostics().sampleRate, float32 ? WavFormat::Float32 : WavFormat::Pcm16, stems);
+  if (!ok) emit problem(QString::fromStdString(recorder_.status().lastError));
+  emit changed();
+  return ok;
+}
+
+void StudioBackend::stopMultitrackRecording() {
+  recorder_.stop();
+  emit changed();
+}
+
+QVariantMap StudioBackend::recorderStatus() const {
+  const auto st = recorder_.status();
+  QVariantMap m;
+  m[QStringLiteral("active")] = st.active;
+  m[QStringLiteral("float32")] = st.format == WavFormat::Float32;
+  m[QStringLiteral("framesWritten")] = static_cast<qint64>(st.framesWritten);
+  m[QStringLiteral("droppedFrames")] = static_cast<qint64>(st.droppedFrames);
+  m[QStringLiteral("bytesWritten")] = static_cast<qint64>(st.bytesWritten);
+  m["folder"]=sessionFolder_;
+  m["queuedFrames"]=qulonglong(st.queuedFrames);
+  m[QStringLiteral("diskWarning")] = st.diskWarning;
+  m[QStringLiteral("lastError")] = QString::fromStdString(st.lastError);
+  return m;
+}
+
+QVariantMap StudioBackend::diagnosticsMap() const {
+  const auto d = engine_.diagnostics();
+  QVariantMap m;
+  m[QStringLiteral("sampleRate")] = d.sampleRate;
+  m[QStringLiteral("bufferSize")] = static_cast<int>(d.bufferSize);
+  m[QStringLiteral("estimatedLatencyMs")] = d.estimatedLatencyMs;
+  m[QStringLiteral("lastProcessMs")] = d.lastProcessMs;
+  m[QStringLiteral("peakProcessMs")] = d.peakProcessMs;
+  quint64 stalls=0, errors=0;
+  for (auto& src:sources_) if (src) { stalls+=src->stalls.load(); errors+=src->failures.load(); }
+  m["callbackMisses"]=qulonglong(audioIo_.callbackMisses.load());
+  m["editConflicts"]=qulonglong(audioIo_.editConflicts.load());
+  m["inputDrops"]=qulonglong(audioIo_.inputDrops.load());
+  m["inputStarved"]=qulonglong(audioIo_.inputStarved.load());
+  m["indexPaused"]=pauseIndex_.load();
+  m["decoderStalls"]=stalls;
+  m["decoderErrors"]=errors;
+  m[QStringLiteral("dspLoadPercent")] = d.dspLoadPercent;
+  m[QStringLiteral("underruns")] = static_cast<qint64>(d.underruns);
+  m[QStringLiteral("overruns")] = static_cast<qint64>(d.overruns);
+  m[QStringLiteral("clippingEvents")] = static_cast<qint64>(d.clippingEvents);
+  m[QStringLiteral("activePlugins")] = static_cast<int>(d.activePlugins);
+  m[QStringLiteral("masterLufs")] = d.masterLufs;
+  m[QStringLiteral("masterTruePeak")] = d.masterTruePeak;
+  m[QStringLiteral("headroomDb")] = d.headroomDb;
+  m[QStringLiteral("safeMode")] = d.safeMode;
+  m[QStringLiteral("emergencyMicMute")] = d.emergencyMicMute;
+  m[QStringLiteral("deviceConnected")] = d.deviceConnected;
+  return m;
+}
+
+QVariantMap StudioBackend::hardwareCapsMap() const {
+  const auto& c = engine_.hardwareCapabilities();
+  QVariantMap m;
+  m[QStringLiteral("outputDevice")] = QString::fromStdString(c.outputDeviceName);
+  m[QStringLiteral("inputDevice")] = QString::fromStdString(c.inputDeviceName);
+  m[QStringLiteral("outputChannels")] = c.physicalOutputChannels;
+  m[QStringLiteral("inputChannels")] = c.physicalInputChannels;
+  m[QStringLiteral("hasHeadphoneBus")] = c.supportsIndependentHeadphoneBus();
+  m[QStringLiteral("hasBoothBus")] = c.supportsIndependentBoothBus();
+  m[QStringLiteral("hasStageBus")] = c.supportsStageMonitorBus();
+  return m;
+}
+
+} // namespace djfila

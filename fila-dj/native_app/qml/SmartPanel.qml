@@ -1,0 +1,100 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+ScrollView {
+    id: root
+    contentWidth: availableWidth
+    property var plan: studio.smartTransitionPlan(0, 1)
+    property int mode: studio.smartMode()
+    property var profile: studio.analysisProfile(targetDeck.currentIndex)
+    function refresh() {
+        root.profile=studio.analysisProfile(targetDeck.currentIndex)
+        root.plan=studio.smartTransitionPlan(0,1)
+        curve.requestPaint()
+    }
+    property var recs: studio.smartRecommendations(0)
+
+    Connections {
+        target: studio
+        function onLoaded(deck) { root.refresh() }
+        function onAnalysisReady(deck) { root.refresh() }
+    }
+    ColumnLayout {
+        width: root.availableWidth - 24
+        x: 12; y: 12; spacing: 12
+
+        Label { text: "PHANTOM QUANTUM DSP — SMART ENGINE (SQLite3 CACHE)"; color: "#9B6DFF"; font.bold: true; font.pixelSize: 18 }
+        GridLayout {
+            columns: root.width < 580 ? 2 : 4
+            Button { text: "1. Manual"; highlighted: root.mode === 0; onClicked: { studio.setSmartMode(0); root.mode=studio.smartMode() } }
+            Button { text: "2. Assisted"; highlighted: root.mode === 1; onClicked: { studio.setSmartMode(1); root.mode=studio.smartMode() } }
+            Button { text: "3. Automatic"; highlighted: root.mode === 2; onClicked: { studio.setSmartMode(2); root.mode=studio.smartMode() } }
+            Button { text: "Refresh Plan"; onClicked: { root.plan = studio.smartTransitionPlan(0, 1); root.recs = studio.smartRecommendations(0) } }
+        }
+        Label {
+            Layout.fillWidth: true; wrapMode: Text.Wrap
+            color: root.plan.gridWarning ? "#ffbc69" : "#70e8bf"
+            text: "Opening estimate · weaker deck confidence   Grid " + Math.round(100*root.plan.gridConfidence) +
+                  "%   Key " + Math.round(100*root.plan.keyConfidence) + "%" +
+                  (root.plan.gridWarning ? "   Check beats before sync" : "")
+        }
+        RowLayout {
+            ComboBox { id: targetDeck; model: ["A","B","C","D"]; onActivated: root.refresh() }
+            TextField { id: bpm; placeholderText: "BPM"; Layout.fillWidth: true }
+            TextField { id: offset; placeholderText: "Offset ms"; Layout.fillWidth: true }
+            Button {
+                text: "Set grid"
+                onClicked: {
+                    let ok = studio.correctGrid(targetDeck.currentIndex, Number(bpm.text), Number(offset.text))
+                    feedback.text = ok ? "Grid saved" : "Pause a loaded track. Use 40–260 BPM and an offset within one beat."
+                    root.plan = studio.smartTransitionPlan(0,1)
+                }
+            }
+        }
+        Canvas {
+            id: curve
+            Layout.fillWidth: true
+            Layout.preferredHeight: 82
+            visible: !!root.profile.curve
+            onPaint: {
+                let c=getContext("2d")
+                c.clearRect(0,0,width,height)
+                let data=root.profile.curve || []
+                for(let i=0;i<data.length;i++) {
+                    let size=data[i]*height
+                    c.fillStyle=data[i]>.8 ? "#a78bfa" : "#20d8ff"
+                    c.fillRect(i*width/data.length,height-size,Math.max(1,width/data.length-1),size)
+                }
+            }
+        }
+        Label {
+            visible: !!root.profile.curve
+            Layout.fillWidth: true; wrapMode: Text.Wrap; color: "#adbed4"
+            text: "Estimated peak energy · " + ["entry","drop","breakdown","exit"]
+                  .filter(k => root.profile[k] !== undefined)
+                  .map(k => k + " " + Number(root.profile[k]).toFixed(1) + "s").join(" · ") +
+                  ((root.profile.tempo || []).length ? "\nLocal BPM by 12 s window · " + root.profile.tempo.map(t => Math.round(t.seconds)+"s "+Math.round(t.bpm)).join("  ") : "")
+        }
+        Label { id: feedback; color: "#99acc4"; Layout.fillWidth: true; wrapMode: Text.Wrap }
+        Label { text: "Stems disabled · no validated local model and runtime"; color: "#99acc4"; wrapMode: Text.Wrap; Layout.fillWidth: true }
+        Rectangle {
+            Layout.fillWidth: true
+            color: "#111620"; radius: 10; border.color: "#253044"
+            implicitHeight: planLbl.implicitHeight + 20
+            Label {
+                id: planLbl
+                anchors.fill: parent; anchors.margins: 10
+                color: "#e2e8f0"; wrapMode: Text.Wrap
+                text: !root.plan.ready ? "Load decks A and B for a transition estimate" :
+                      "A → B Transition (" + (root.plan.bars || 8) + " bars · " + Number(root.plan.durationSec || 0).toFixed(1) + "s · " + (root.plan.style || "fade") + ")" +
+                      (root.plan.suggestedExit !== undefined ? "\nEstimated 8-bar boundary · " + root.plan.suggestedExit.toFixed(1) + "s" : "") +
+                      "\nHarmonic: " + (root.plan.harmonic ? "YES" : "NO") +
+                      " · Vocal Collision: " + (root.plan.vocalCollision ? "WARNING" : "CLEAR") +
+                      " · Bass Collision: " + (root.plan.bassCollision ? "WARNING" : "CLEAR") +
+                      "\nGain Match: " + Number(root.plan.gainMatchDb || 0).toFixed(1) + " dB" +
+                      "\nEQ Advice: " + (root.plan.eqAdvice || "Load tracks on Decks A & B")
+            }
+        }
+    }
+}

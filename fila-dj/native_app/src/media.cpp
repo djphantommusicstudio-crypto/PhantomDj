@@ -1,0 +1,160 @@
+#include "media.hpp"
+#include "wav_reader.hpp"
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QStandardPaths>
+#if !defined(Q_OS_ANDROID)
+#include <QProcess>
+#endif
+#include <cmath>
+#include <cstring>
+
+namespace djfila {
+#if !defined(Q_OS_ANDROID) && !defined(DJFILA_HAS_LIBAV)
+static QByteArray run(QString program, QStringList args, int limit) {
+  QProcess p;
+  auto exe = QStandardPaths::findExecutable(program);
+  if (exe.isEmpty()) return {};
+  p.setStandardErrorFile(QProcess::nullDevice());
+  p.start(exe, QStringList{"-v","error","-protocol_whitelist","file",
+    "-format_whitelist","mp3,wav,flac,aac,mov,mp4,m4a,3gp,3g2,mj2,ogg,aiff,matroska,webm,wv,ape,au"} + args);
+  if (!p.waitForFinished(20000)) { p.kill(); p.waitForFinished(); return {}; }
+  if (p.exitStatus()!=QProcess::NormalExit || p.exitCode() || p.bytesAvailable()>limit) return {};
+  return p.readAllStandardOutput();
+}
+#endif
+
+QVariantMap Media::probe(const QString& file) {
+#ifdef DJFILA_HAS_LIBAV
+  LocalDecoder probe;
+  return probe.open(file) ? probe.metadata() : QVariantMap{};
+#elif defined(Q_OS_ANDROID) || defined(PHANTOM_TEST_WAV_FALLBACK)
+  WavReader reader;
+  if (!reader.open(file)) return {};
+  return {{"duration",reader.outputFrames()/48000.},{"tags",QVariantMap{}}};
+#else
+  if (!QFileInfo(file).isFile()) return {};
+  auto data=run("ffprobe",{"-select_streams","a:0","-show_entries",
+    "stream=codec_type:stream_tags=title,artist,album,genre:format=duration:format_tags=title,artist,album,genre",
+    "-of","json","-i",file},65536);
+  auto root=QJsonDocument::fromJson(data).toVariant().toMap();
+  auto streams=root.value("streams").toList();
+  if (streams.isEmpty()) return {};
+  auto format=root.value("format").toMap();
+  QVariantMap tags;
+  for (const auto& source:{streams.first().toMap().value("tags").toMap(),format.value("tags").toMap()}) {
+    for (auto it=source.begin();it!=source.end();++it) tags[it.key().toLower()]=it.value();
+  }
+  format["tags"]=tags;
+  return format;
+#endif
+}
+
+bool Media::prepare() {
+#ifdef DJFILA_HAS_LIBAV
+  decoder=std::make_unique<LocalDecoder>();
+  if (!decoder->open(path)) return false;
+  auto format=decoder->metadata();
+  scratch.resize(2*(chunk+1));
+#else
+  auto format=probe(path);
+#endif
+  double seconds = format["duration"].toDouble();
+  if (!std::isfinite(seconds) || seconds<=0 || seconds>86400*30) return false;
+  length = size_t(std::ceil(seconds*48000));
+  wave=QString(int(std::clamp<size_t>(frames()/480,1,65536)),QChar(48));
+  tags = format["tags"].toMap();
+  if (!fill(0) || frames()<2) return false;
+  for (size_t i=0;i<std::min(chunk,frames());++i) {
+    left.push_back(slots_[0].pcm[2*i]);
+    right.push_back(slots_[0].pcm[2*i+1]);
+  }
+  return true;
+}
+
+bool Media::fill(size_t index) {
+  auto& slot = slots_[index%3];
+  if (slot.index==index || index*chunk>=frames()) return true;
+#ifdef DJFILA_HAS_LIBAV
+  const qint64 start=qint64(index*chunk);
+  const int guard=start==nextFrame ? 1 : 0;
+  if (guard) std::copy(overlap.begin(),overlap.end(),scratch.begin());
+  const int received=decoder->read(start+guard,scratch.data()+2*guard,int(chunk+1)-guard);
+  if (received<0 || (!received && !guard)) return false;
+  size_t n=size_t(received)+guard;
+  const void* pcm=scratch.data();
+  if (n==chunk+1) {
+    nextFrame=start+qint64(chunk);
+    overlap={scratch[2*chunk],scratch[2*chunk+1]};
+  } else nextFrame=-1;
+#elif defined(Q_OS_ANDROID) || defined(PHANTOM_TEST_WAV_FALLBACK)
+  WavReader reader;
+  if (!reader.open(path)) return false;
+  std::vector<float> tmp;
+  const int received = reader.read(qint64(index * chunk), int(chunk + 1), tmp);
+  if (received <= 0) return false;
+  const size_t n = size_t(received);
+  const void* pcm = tmp.data();
+#else
+  auto bytes = run("ffmpeg", {"-nostdin","-xerror","-ss",QString::number(index*8),
+    "-i",path,"-map","0:a:0","-vn","-af","aresample=48000,atrim=end_sample=384001",
+    "-ac","2","-f","f32le","pipe:1"}, (chunk+1)*8);
+  size_t n = bytes.size()/8;
+  const void* pcm=bytes.constData();
+#endif
+  if (!n) return false;
+  if (n<=chunk) length = index*chunk+n;
+  while (slot.busy.test_and_set()) std::this_thread::yield();
+  std::memcpy(slot.pcm.data(),pcm,n*8);
+  slot.index=index;
+  slot.busy.clear();
+  // Build peaks off the callback. Unseen regions stay empty.
+  QString peaks=waveform();
+  const size_t total=frames();
+  float low=0,mid=0;
+  for (size_t i=0;i<n && index*chunk+i<total;++i) {
+    float x=slot.pcm[2*i];
+    low+=0.028f*(x-low);
+    mid+=0.33f*(x-mid);
+    float a=std::abs(low),b=std::abs(mid-low),c=std::abs(x-mid);
+    int band=a>b && a>c ? 0 : (b>c ? 1 : 2);
+    int bin=(index*chunk+i)*peaks.size()/total;
+    int amp=int(std::min(15.f,std::abs(x)*22));
+    if (amp>((peaks.at(bin).unicode()-48)&15)) peaks[bin]=QChar(48+band*16+amp);
+  }
+  { std::lock_guard lock(waveMutex); wave=std::move(peaks); }
+  return true;
+}
+
+void Media::start() {
+  worker=std::jthread([this](std::stop_token stop){
+    while (!stop.stop_requested()) {
+      auto i=requested.load();
+      if (!fill(i) || !fill(i+1) || (i && !fill(i-1))) {
+        ++failures;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  });
+}
+
+bool Media::sample(size_t frame,float frac,float& l,float& r) noexcept {
+  size_t index=frame/chunk;
+  if (requested.load(std::memory_order_relaxed)!=index) requested.store(index);
+  auto& slot=slots_[index%3];
+  if (!slot.busy.test_and_set()) {
+    bool ok=slot.index==index && frame+1<frames();
+    if (ok) {
+      auto p=slot.pcm.data()+2*(frame%chunk);
+      l=std::lerp(p[0],p[2],frac);
+      r=std::lerp(p[1],p[3],frac);
+    }
+    slot.busy.clear();
+    if (ok) return true;
+  }
+  ++stalls;
+  return false;
+}
+}
