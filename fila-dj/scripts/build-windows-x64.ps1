@@ -41,11 +41,19 @@ foreach ($tool in @("cl", "cmake", "ninja")) {
   }
 }
 
-$VcpkgInstalled = if ($VcpkgRoot) { Join-Path $VcpkgRoot "installed\x64-windows" } else { "" }
+$LocalVcpkgInstalled = Join-Path $Root "build\vcpkg_installed\x64-windows"
+$VcpkgInstalled = if ($LocalVcpkgInstalled -and (Test-Path $LocalVcpkgInstalled)) {
+  $LocalVcpkgInstalled
+} elseif ($VcpkgRoot) {
+  Join-Path $VcpkgRoot "installed\x64-windows"
+} else { "" }
 $ToolchainArgs = @()
 if ($VcpkgRoot -and (Test-Path (Join-Path $VcpkgRoot "scripts\buildsystems\vcpkg.cmake"))) {
-  $ToolchainArgs += "-DCMAKE_TOOLCHAIN_FILE=$VcpkgRoot\scripts\buildsystems\vcpkg.cmake"
+  $ToolchainFile = Join-Path $VcpkgRoot "scripts\buildsystems\vcpkg.cmake"
+  $ToolchainArgs += "-DCMAKE_TOOLCHAIN_FILE=$ToolchainFile"
   $ToolchainArgs += "-DVCPKG_TARGET_TRIPLET=x64-windows"
+  $ToolchainArgs += "-DVCPKG_MANIFEST_MODE=ON"
+  $ToolchainArgs += "-DVCPKG_INSTALLED_DIR=$(Join-Path $Root "build\vcpkg_installed")"
 }
 
 Write-Host "=== 2. Configure & Build Native PHANTOM.exe (MSVC 2022 x64 Release) ===" -ForegroundColor Cyan
