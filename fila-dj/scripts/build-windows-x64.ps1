@@ -53,6 +53,7 @@ if ($VcpkgRoot -and (Test-Path (Join-Path $VcpkgRoot "scripts\buildsystems\vcpkg
   $ToolchainArgs += "-DCMAKE_TOOLCHAIN_FILE=$ToolchainFile"
   $ToolchainArgs += "-DVCPKG_TARGET_TRIPLET=x64-windows"
   $ToolchainArgs += "-DVCPKG_MANIFEST_MODE=ON"
+  $ToolchainArgs += "-DVCPKG_MANIFEST_DIR=$Root"
   $ToolchainArgs += "-DVCPKG_INSTALLED_DIR=$(Join-Path $Root "build\vcpkg_installed")"
 }
 
