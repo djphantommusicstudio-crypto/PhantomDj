@@ -1,0 +1,114 @@
+name: PHANTOM Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "fila-dj/native/**"
+      - "fila-dj/native_app/**"
+      - "fila-dj/vcpkg.json"
+      - "fila-dj/scripts/build-android-arm64.sh"
+      - ".github/workflows/android-build.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Build PHANTOM Android arm64-v8a APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK and NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform and build tools
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager             "platform-tools"             "platforms;android-35"             "build-tools;34.0.0"             "ndk;26.1.10909125"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/26.1.10909125" >> "$GITHUB_ENV"
+
+      - name: Install Qt 6.8.3 host and Android kits
+        shell: bash
+        run: |
+          python3 -m pip install --upgrade aqtinstall
+          python3 -m aqt install-qt linux desktop 6.8.3 gcc_64             --outputdir "$RUNNER_TEMP/Qt"             -m qtmultimedia
+          python3 -m aqt install-qt linux android 6.8.3 android_arm64_v8a             --outputdir "$RUNNER_TEMP/Qt"             -m qtmultimedia
+          echo "QT6_HOST_DIR=$RUNNER_TEMP/Qt/6.8.3/gcc_64" >> "$GITHUB_ENV"
+          echo "QT6_ANDROID_ARM64_DIR=$RUNNER_TEMP/Qt/6.8.3/android_arm64_v8a" >> "$GITHUB_ENV"
+
+      - name: Build arm64-v8a native dependencies
+        shell: bash
+        working-directory: fila-dj
+        run: |
+          git clone --depth 1 https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          export VCPKG_ROOT="$RUNNER_TEMP/vcpkg"
+          export VCPKG_CHAINLOAD_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake"
+          export VCPKG_CMAKE_SYSTEM_NAME=Android
+          export VCPKG_CMAKE_SYSTEM_VERSION=28
+          export VCPKG_TARGET_ARCHITECTURE=arm64
+          "$VCPKG_ROOT/vcpkg" install             --triplet arm64-android             --x-manifest-root "$GITHUB_WORKSPACE/fila-dj"
+          echo "VCPKG_ROOT=$VCPKG_ROOT" >> "$GITHUB_ENV"
+
+      - name: Configure and build PHANTOM APK
+        shell: bash
+        working-directory: fila-dj
+        run: |
+          set -euo pipefail
+          DEPS_DIR="$GITHUB_WORKSPACE/fila-dj/vcpkg_installed/arm64-android"
+          BUILD_DIR="$GITHUB_WORKSPACE/fila-dj/build/native_app_android_arm64"
+          test -d "$DEPS_DIR"
+          test -x "$QT6_ANDROID_ARM64_DIR/bin/qt-cmake"
+          test -f "$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake"
+
+          "$QT6_ANDROID_ARM64_DIR/bin/qt-cmake"             -S "$GITHUB_WORKSPACE/fila-dj/native_app"             -B "$BUILD_DIR"             -G Ninja             -DCMAKE_BUILD_TYPE=Release             -DQT_HOST_PATH="$QT6_HOST_DIR"             -DANDROID_NDK="$ANDROID_NDK_ROOT"             -DANDROID_SDK_ROOT="$ANDROID_HOME"             -DANDROID_ABI=arm64-v8a             -DANDROID_PLATFORM=android-28             -DCMAKE_PREFIX_PATH="$QT6_ANDROID_ARM64_DIR;$DEPS_DIR"             -DCMAKE_FIND_ROOT_PATH="$DEPS_DIR"             -DOPENSSL_ROOT_DIR="$DEPS_DIR"             -DPHANTOM_ANDROID_DEPS_DIR="$DEPS_DIR"             -DDJFILA_LIBAV=ON
+
+          cmake --build "$BUILD_DIR" --target apk --parallel 2
+
+          RAW_APK="$(find "$BUILD_DIR/android-build" -type f -name '*.apk' | head -n 1)"
+          test -n "$RAW_APK"
+          mkdir -p "$GITHUB_WORKSPACE/fila-dj/dist/android"
+          echo "RAW_APK=$RAW_APK" >> "$GITHUB_ENV"
+
+      - name: Sign and verify test APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          OUT="$GITHUB_WORKSPACE/fila-dj/dist/android"
+          KEYSTORE="$RUNNER_TEMP/phantom-dev.jks"
+          ALIGNED="$RUNNER_TEMP/phantom-aligned.apk"
+          APK="$OUT/PHANTOM-0.7.0-109-arm64-v8a.apk"
+
+          keytool -genkeypair -v             -keystore "$KEYSTORE"             -alias phantom-dev             -keyalg RSA             -keysize 2048             -validity 10000             -storepass phantom-local-dev             -keypass phantom-local-dev             -dname "CN=PHANTOM Local Dev, OU=Audio, O=PHANTOM, C=US"
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED"
+          "$BUILD_TOOLS/apksigner" sign             --ks "$KEYSTORE"             --ks-key-alias phantom-dev             --ks-pass pass:phantom-local-dev             --key-pass pass:phantom-local-dev             --out "$APK"             "$ALIGNED"
+
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK"
+          "$BUILD_TOOLS/aapt2" dump badging "$APK" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:"
+          unzip -l "$APK" | grep "lib/arm64-v8a/"
+          sha256sum "$APK" | tee "$APK.sha256"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PHANTOM-Android-arm64-v8a
+          path: |
+            fila-dj/dist/android/PHANTOM-0.7.0-109-arm64-v8a.apk
+            fila-dj/dist/android/PHANTOM-0.7.0-109-arm64-v8a.apk.sha256
+          if-no-files-found: error
+          retention-days: 14
