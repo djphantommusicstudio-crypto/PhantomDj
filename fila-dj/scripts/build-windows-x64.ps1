@@ -142,5 +142,5 @@ $HashLines | Set-Content -Encoding ascii (Join-Path $DistDir "PHANTOM-Windows-x6
   artifacts = $Artifacts
 } | ConvertTo-Json -Depth 4) | Set-Content -Encoding utf8 (Join-Path $DistDir "PHANTOM-Windows-x64.json")
 
-Write-Host "DONE. Verified Windows x64 artifacts in $DistDir:" -ForegroundColor Green
+Write-Host "DONE. Verified Windows x64 artifacts in ${DistDir}:" -ForegroundColor Green
 $HashLines | ForEach-Object { Write-Host "  $_" }
