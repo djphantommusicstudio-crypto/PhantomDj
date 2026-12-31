@@ -1292,7 +1292,7 @@ private slots:
     auto writeToneWav = [&](const QString& name, double freqHz) {
       const QString path = temp.filePath(name);
       const uint32_t sampleRate = 48000;
-      const uint32_t frames = sampleRate * 4;
+      const uint32_t frames = sampleRate * 8;
       const uint32_t dataBytes = frames * 4;
       QFile f(path);
       if (!f.open(QIODevice::WriteOnly)) return QString();
@@ -1511,6 +1511,11 @@ private slots:
     QCOMPARE(window->property("activeWorkspace").toInt(), 0);
 
     // 6. Window hide/show lifecycle while audio continues playing.
+    studio.perform({{"id", 0}, {"op", "seek"}, {"value", 0.05}});
+    studio.perform({{"id", 1}, {"op", "seek"}, {"value", 0.05}});
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 1}});
+    QTest::qWait(30);
     const qint64 frameA0 = studio.state(0).value(QStringLiteral("frame")).toLongLong();
     const qint64 frameB0 = studio.state(1).value(QStringLiteral("frame")).toLongLong();
     window->hide();
@@ -1527,8 +1532,8 @@ private slots:
 
     QVERIFY(blocksPulled.load() > 20);
     QCOMPARE(nonFinite.load(), 0);
-    QVERIFY(frameA1 != frameA0);
-    QVERIFY(frameB1 != frameB0);
+    QVERIFY(frameA1 > frameA0);
+    QVERIFY(frameB1 > frameB0);
     if (!warnings.isEmpty()) {
       for (const auto& w : warnings) qWarning() << "QML warning:" << w.toString();
     }
