@@ -3,6 +3,7 @@
 #include <QVariantMap>
 #include <thread>
 #include <mutex>
+#include <atomic>
 #ifdef DJFILA_HAS_LIBAV
 #include "local_decoder.hpp"
 #endif
@@ -40,6 +41,13 @@ class Media final : public PlaybackSource {
   std::array<float,2> overlap{};
   std::vector<float> scratch;
 #endif
+#if defined(Q_OS_ANDROID)
+  std::thread worker;
+  std::atomic_bool stopWorker{false};
+#else
   std::jthread worker;
+#endif
+ public:
+  ~Media();
 };
 }
