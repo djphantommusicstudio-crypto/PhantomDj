@@ -1,6 +1,7 @@
 #include <QTimer>
 #include <chrono>
 #include "android_saf.hpp"
+#include "audio_device_policy.hpp"
 #include "mic_input_adapter.hpp"
 #include "track_profile.hpp"
 #include "overview.hpp"
@@ -444,6 +445,15 @@ void StudioBackend::stopOutput(const QString& reason) {
   if (!reason.isEmpty()) emit problem(reason);
 }
 
+int StudioBackend::defaultOutputIndex() const {
+  std::vector<AudioOutputCandidate> options;
+  options.reserve(static_cast<std::size_t>(outputList_.size()));
+  for (const auto& d:outputList_)
+    options.push_back({d.id().toStdString(),d.description().toStdString()});
+  return defaultMediaOutputIndex(options,QMediaDevices::defaultAudioOutput().id().toStdString(),
+      PlatformAudioSession::preferredMediaOutputId().toStdString(),PlatformAudioSession::isAndroidPlatform());
+}
+
 void StudioBackend::refreshAudioDevices() {
   outputList_ = QMediaDevices::audioOutputs();
   inputList_ = QMediaDevices::audioInputs();
@@ -458,16 +468,16 @@ void StudioBackend::refreshAudioDevices() {
   if (audioSink_) {
     const auto it=std::find_if(outputList_.begin(),outputList_.end(),[this](auto& d){return d.id()==outputId_;});
     if (it==outputList_.end()) {
-      stopOutput(QStringLiteral("Output disconnected. Select an output in Diagnostics to resume."));
+      const auto reason=QStringLiteral("Output disconnected. Select an output in Diagnostics to resume.");
+      if (PlatformAudioSession::isAndroidPlatform()) interruptPlatformAudio(reason);
+      else stopOutput(reason);
       return;
     } else activeOutputIdx_=int(it-outputList_.begin());
   } else if (!outputList_.isEmpty()) {
     const auto it=std::find_if(outputList_.begin(),outputList_.end(),[this](auto& d){return d.id()==outputId_;});
     if (it!=outputList_.end()) activeOutputIdx_=int(it-outputList_.begin());
     else {
-      const auto def=QMediaDevices::defaultAudioOutput().id();
-      const auto found=std::find_if(outputList_.begin(),outputList_.end(),[&](auto& d){return d.id()==def;});
-      activeOutputIdx_=found==outputList_.end() ? 0 : int(found-outputList_.begin());
+      activeOutputIdx_=defaultOutputIndex();
     }
   }
   if (audioSink_ && !outputList_.isEmpty()) {
@@ -1013,13 +1023,7 @@ QVariantList StudioBackend::channelOptions(int index) const {
 }
 
 void StudioBackend::configure(int deviceIndex,int bufferSize) {
-  if (deviceIndex<0 && !outputList_.isEmpty()) {
-    // Startup uses the OS-selected default, not enumeration index zero. A
-    // fallback is only chosen when the OS does not provide a default endpoint.
-    const auto def=QMediaDevices::defaultAudioOutput().id();
-    const auto it=std::find_if(outputList_.begin(),outputList_.end(),[&](auto& d){return d.id()==def;});
-    deviceIndex=it==outputList_.end() ? 0 : int(it-outputList_.begin());
-  }
+  if (deviceIndex<0) deviceIndex=defaultOutputIndex();
   const auto options=channelOptions(deviceIndex);
   if (!options.isEmpty()) {
     const int channels=audioSink_ && deviceIndex==activeOutputIdx_ && options.contains(audioIo_.channels())
@@ -1050,9 +1054,11 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
   // On Android request focus before destroying the existing output. Failure
   // must not make the UI claim playback is ready or silently switch endpoint.
   if (!PlatformAudioSession::requestAudioFocus()) {
-    if (!audioSink_) outputError_=QStringLiteral("Audio focus denied.");
+    const auto detail=PlatformAudioSession::lastAudioFocusError();
+    const auto reason=detail.isEmpty() ? QStringLiteral("Android audio focus denied.") : detail;
+    if (!audioSink_) outputError_=reason;
     emit changed();
-    emit problem(QStringLiteral("Audio focus denied. Return to PHANTOM and try again."));
+    emit problem(reason + QStringLiteral(" Return to PHANTOM and press Play to retry."));
     return false;
   }
   std::array<int,4> buses{};
@@ -1108,6 +1114,7 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
     stopOutput(QStringLiteral("Could not start the selected output (error %1).").arg(int(error)));
     return false;
   }
+  platformAudioInterrupted_=false;
   emit changed();
   return true;
 }
@@ -1178,23 +1185,44 @@ bool StudioBackend::ensurePlatformAudioForPlayback() {
     platformAudioInterrupted_=false;
     return true;
   }
-  if (!platformAudioInterrupted_ || outputList_.isEmpty()) {
-    emit problem(QStringLiteral("Select an audio output in Diagnostics before resuming."));
+  // A cold Android launch intentionally has no sink/focus. Every explicit
+  // foreground Play can negotiate it, including a retry after focus denial.
+  refreshAudioDevices();
+  if (outputList_.isEmpty()) {
+    outputError_=QStringLiteral("No Android media audio output available.");
+    emit changed();
+    emit problem(outputError_);
     return false;
   }
-  int index=activeOutputIdx_;
+  int index=defaultOutputIndex();
+  int channels=2;
   if (platformAudioInterrupted_) {
     const auto it=std::find_if(outputList_.begin(), outputList_.end(),
         [this](const auto& device){return device.id()==interruptedOutputId_;});
     if (it==outputList_.end()) {
-      // Headphones or USB output may be gone. Never automatically move the
-      // master mix to the speakers; require deliberate device selection.
+      // Keep the previous explicit route after a headphone/USB disconnect.
+      // Never move a private cue/master to a loudspeaker automatically.
       emit problem(QStringLiteral("Previous output disconnected. Select an audio output in Diagnostics."));
       return false;
     }
     index=static_cast<int>(it-outputList_.begin());
+    channels=interruptedChannels_;
   }
-  if (!configureOutputs(index, activeBufferSize_, platformAudioInterrupted_ ? interruptedChannels_ : 2)) return false;
+  const auto options=channelOptions(index);
+  if (options.isEmpty()) {
+    outputError_=QStringLiteral("No suitable Android media output. Select a device in Diagnostics.");
+    emit changed();
+    emit problem(outputError_);
+    return false;
+  }
+  if (!options.contains(channels)) {
+    if (platformAudioInterrupted_) {
+      emit problem(QStringLiteral("Previous channel layout unavailable. Select an audio output in Diagnostics."));
+      return false;
+    }
+    channels=options.first().toInt();
+  }
+  if (!configureOutputs(index, activeBufferSize_, channels)) return false;
   platformAudioInterrupted_=false;
   return true;
 }

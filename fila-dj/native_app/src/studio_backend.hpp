@@ -315,6 +315,7 @@ private:
   void handleMidiControl(const MidiControlEvent& ev);
   QString midiProfilePath() const;
   void refreshAudioDevices();
+  int defaultOutputIndex() const;
   void stopOutput(const QString& reason);
   bool outputActive() const;
   void interruptPlatformAudio(const QString& reason);

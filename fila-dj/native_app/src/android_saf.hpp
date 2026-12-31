@@ -15,6 +15,8 @@ QString resolveMediaSourcePath(const QString& uriOrPath, QString& displayNameOut
 class PlatformAudioSession {
 public:
   static bool requestAudioFocus();
+  static QString preferredMediaOutputId();
+  static QString lastAudioFocusError();
   static void abandonAudioFocus();
   static void setKeepScreenOn(bool on);
   static int takeInterruptionEvents();

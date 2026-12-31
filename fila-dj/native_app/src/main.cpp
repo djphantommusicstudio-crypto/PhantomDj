@@ -48,7 +48,11 @@ int main(int argc, char* argv[]) {
       Qt::QueuedConnection);
   engine.load(entry);
   if (engine.rootObjects().isEmpty()) return -1;
+#ifndef Q_OS_ANDROID
   studio.configure(-1,256);
+#endif
+  // Android targetSdk 35 requires top-app audio focus. Configure the
+  // physical sink lazily on an actual foreground playback request.
   if (app.arguments().contains("--check-startup")) return 0;
   return app.exec();
 }

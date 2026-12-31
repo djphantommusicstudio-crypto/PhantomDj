@@ -9,6 +9,8 @@ on:
       - "fila-dj/native_app/**"
       - "fila-dj/vcpkg.json"
       - "fila-dj/scripts/build-android-arm64.sh"
+      - "fila-dj/scripts/stage-android-package.py"
+      - "fila-dj/scripts/verify-android-package.py"
       - ".github/workflows/android-build.yml"
 
 permissions:
@@ -112,6 +114,8 @@ jobs:
             --builddir "$BUILD_DIR" \
             --release \
             --aux-mode
+          # Qt 6.8 auxiliary deployment skips the project Android sources.
+          python3 "$GITHUB_WORKSPACE/fila-dj/scripts/stage-android-package.py" "$GITHUB_WORKSPACE/fila-dj/native_app/android" "$ANDROID_BUILD_DIR"
           cat >> "$ANDROID_BUILD_DIR/gradle.properties" <<EOF
           qtGradlePluginType=com.android.application
           qtAndroidDir=$QT6_ANDROID_ARM64_DIR/src/android/java
@@ -178,6 +182,12 @@ jobs:
           "$BUILD_TOOLS/aapt2" dump badging "$APK" > "$OUT/badging.txt"
           grep -E "package: name='org\.filadj\.studio' versionCode='${PHANTOM_ANDROID_VERSION_CODE}'" "$OUT/badging.txt"
           grep -E "native-code:.*arm64-v8a" "$OUT/badging.txt"
+          grep -F "application-label:'PHANTOM'" "$OUT/badging.txt"
+          python3 "$GITHUB_WORKSPACE/fila-dj/scripts/verify-android-package.py" "$APK"
+          "$BUILD_TOOLS/aapt2" dump xmltree --file AndroidManifest.xml "$APK" > "$OUT/manifest.txt"
+          grep -F "org.filadj.studio.fileprovider" "$OUT/manifest.txt"
+          grep -F "android.app.lib_name" "$OUT/manifest.txt"
+          grep -F "android.permission.REQUEST_INSTALL_PACKAGES" "$OUT/manifest.txt"
           unzip -l "$APK" | grep 'lib/arm64-v8a/'
           (cd "$OUT" && sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256")
           export APK SIGNING_MODE
@@ -201,5 +211,6 @@ jobs:
             fila-dj/dist/android/PHANTOM-Android-build.json
             fila-dj/dist/android/signer.txt
             fila-dj/dist/android/badging.txt
+            fila-dj/dist/android/manifest.txt
           if-no-files-found: error
           retention-days: 14

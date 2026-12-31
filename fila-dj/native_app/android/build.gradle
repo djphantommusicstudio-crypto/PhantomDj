@@ -1,40 +1,39 @@
 buildscript {
-    repositories {
-        google()
-        mavenCentral()
-    }
-    dependencies {
-        classpath 'com.android.tools.build:gradle:8.5.2'
-    }
+    repositories { google(); mavenCentral() }
+    dependencies { classpath 'com.android.tools.build:gradle:8.6.0' }
 }
-
-apply plugin: 'com.android.application'
-
+repositories { google(); mavenCentral() }
+apply plugin: qtGradlePluginType
+dependencies {
+    implementation fileTree(dir: 'libs', include: ['*.jar', '*.aar'])
+    implementation 'androidx.core:core:1.13.1'
+}
 android {
     namespace 'org.filadj.studio'
-    compileSdk 35
-
+    compileSdkVersion androidCompileSdkVersion
+    buildToolsVersion androidBuildToolsVersion
+    ndkVersion androidNdkVersion
+    packagingOptions.jniLibs.useLegacyPackaging true
     defaultConfig {
-        applicationId "org.filadj.studio"
-        minSdk 28
-        targetSdk 35
-        versionCode (System.getenv("PHANTOM_ANDROID_VERSION_CODE") ?: "109").toInteger()
-        versionName "0.7.0"
-        ndk {
-            abiFilters 'arm64-v8a'
-        }
+        applicationId 'org.filadj.studio'
+        minSdkVersion qtMinSdkVersion
+        targetSdkVersion qtTargetSdkVersion
+        ndk.abiFilters = qtTargetAbiList.split(",")
     }
-
     sourceSets {
         main {
             manifest.srcFile 'AndroidManifest.xml'
-            java.srcDirs = ['src']
-            res.srcDirs = ['res']
+            java.srcDirs = [qtAndroidDir + '/src', 'src', 'java']
+            aidl.srcDirs = [qtAndroidDir + '/src', 'src', 'aidl']
+            res.srcDirs = [qtAndroidDir + '/res', 'res']
+            resources.srcDirs = ['resources']
+            assets.srcDirs = ['assets']
+            jniLibs.srcDirs = ['libs']
         }
     }
-
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+    aaptOptions { noCompress 'rcc' }
 }

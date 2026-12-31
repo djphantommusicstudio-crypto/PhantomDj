@@ -10,7 +10,6 @@ import android.media.midi.MidiOutputPort;
 import android.media.midi.MidiReceiver;
 import android.os.Handler;
 import android.os.HandlerThread;
-import org.qtproject.qt.android.QtNative;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -61,7 +60,7 @@ public final class PhantomMidiBridge {
     public static boolean initialize() {
         synchronized (LOCK) {
             if (manager != null) return true;
-            Activity activity = QtNative.activity();
+            Activity activity = PhantomActivity.activity();
             if (activity == null) return false;
             MidiManager service = (MidiManager) activity.getApplicationContext().getSystemService(Context.MIDI_SERVICE);
             if (service == null) return false;

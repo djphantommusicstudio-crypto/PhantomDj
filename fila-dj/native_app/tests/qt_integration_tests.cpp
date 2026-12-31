@@ -1,3 +1,4 @@
+#include "audio_device_policy.hpp"
 #include <bit>
 #include <cstring>
 #include <atomic>
@@ -21,6 +22,7 @@
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQmlProperty>
 #include <QQuickStyle>
 #include <QtTest/QtTest>
 
@@ -72,6 +74,27 @@ private slots:
     QVERIFY(partial.empty());
     const auto tail=fragmented.consume(data.mid(3));
     QVERIFY(tail==expected);
+  }
+
+  void testMobileMediaOutputPolicy() {
+    using djfila::AudioOutputCandidate;
+    using djfila::defaultMediaOutputIndex;
+    std::vector<AudioOutputCandidate> devices{
+      {"1","Built in earpiece (Pixel 9)"},{"2","Built in speaker (Pixel 9)"},
+      {"3","Wired headphones"},{"4","USB audio"}};
+    // Never automatically use Qt's earpiece fallback for media.
+    QCOMPARE(defaultMediaOutputIndex({devices[0],devices[1]},"1","",true),1);
+    // Android 13+'s actual media routing takes precedence, including external devices.
+    QCOMPARE(defaultMediaOutputIndex(devices,"1","3",true),2);
+    QCOMPARE(defaultMediaOutputIndex(devices,"1","2",true),1);
+    QCOMPARE(defaultMediaOutputIndex(devices,"2","4",true),3);
+    // Older Android keeps the Qt default headset, even if speaker is present.
+    QCOMPARE(defaultMediaOutputIndex(devices,"3","",true),2);
+    // Unknown OS route must not silently spill into built-in speakers.
+    QCOMPARE(defaultMediaOutputIndex({devices[0],devices[1]},"2","9",true),-1);
+    QCOMPARE(defaultMediaOutputIndex({devices[0]},"1","",true),-1);
+    // Desktop default selection remains unchanged.
+    QCOMPARE(defaultMediaOutputIndex(devices,"1","3",false),0);
   }
 
   void testPlaylistMixAndTakeover() {
@@ -407,6 +430,52 @@ private slots:
     int releases = 0;
     for(const auto& sample : gestures) if(!sample.at(2).toBool()) ++releases;
     QCOMPARE(releases,1);
+    // Model real Android residual insets, with a portrait status/navigation band
+    // and a landscape cutout/navigation band. This exercises the same original
+    // Live layout and toolbar entry point without requiring a physical Android
+    // activity; the native Java calculation still needs on-device verification.
+    for (const auto& viewport : {QSize(390,844), QSize(844,390)}) {
+      const bool portrait = viewport.height() > viewport.width();
+      const int l = portrait ? 0 : 36, t = portrait ? 42 : 24;
+      const int r = portrait ? 0 : 12, b = 28;
+      window->resize(viewport);
+      window->setProperty("platformInsets", QVariantMap{{"top",t},{"bottom",b},{"left",l},{"right",r}});
+      window->setProperty("activeWorkspace",0);
+      QTest::qWait(80);
+      auto* content = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomSafeContent"));
+      auto* crossfader = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomCrossfader"));
+      QVERIFY(content && crossfader);
+      const QRectF safeRect(l,t,viewport.width()-l-r,viewport.height()-t-b);
+      QVERIFY(safeRect.adjusted(-1,-1,1,1).contains(content->mapRectToScene(content->boundingRect())));
+      QVERIFY(safeRect.adjusted(-1,-1,1,1).contains(crossfader->mapRectToScene(crossfader->boundingRect())));
+
+      QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+          studioButton->mapToScene(studioButton->boundingRect().center()).toPoint());
+      QTRY_VERIFY_WITH_TIMEOUT(studioMenu->property("opened").toBool(), 1500);
+      QRectF menuRect(studioMenu->property("x").toReal(), studioMenu->property("y").toReal(),
+                      studioMenu->property("width").toReal(), studioMenu->property("height").toReal());
+      QVERIFY(safeRect.adjusted(-1,-1,1,1).contains(menuRect));
+      auto* menuEntry = studioMenu->findChild<QQuickItem*>(QStringLiteral("phantomStudioLibraryEntry"));
+      QVERIFY(menuEntry);
+      const auto color = QQmlProperty::read(menuEntry, "contentItem.color").value<QColor>();
+      QVERIFY(color.isValid());
+      QVERIFY(qGray(color.rgb()) > 120);
+      QVERIFY(QMetaObject::invokeMethod(studioMenu, "close"));
+      QTRY_VERIFY_WITH_TIMEOUT(!studioMenu->property("opened").toBool(), 1500);
+
+      window->setProperty("activeWorkspace",5);
+      QTest::qWait(80);
+      auto* header = window->findChild<QQuickItem*>(QStringLiteral("phantomWorkspaceHeader"));
+      auto* chooser = window->findChild<QQuickItem*>(QStringLiteral("phantomWorkspaceChooser"));
+      QVERIFY(header && chooser);
+      QVERIFY(safeRect.adjusted(-1,-1,1,1).contains(chooser->mapRectToScene(chooser->boundingRect())));
+      QVERIFY(safeRect.adjusted(-1,-1,1,1).contains(content->mapRectToScene(content->boundingRect())));
+      QCOMPARE(QQmlProperty::read(chooser, "palette.windowText").value<QColor>(), QColor("#F1F3F7"));
+      QCOMPARE(QQmlProperty::read(chooser, "palette.toolTipText").value<QColor>(), QColor("#F1F3F7"));
+      // Playback is untouched while switching and reserving insets.
+      QVERIFY(studio.state(0).value("playing").toBool());
+    }
+    window->setProperty("platformInsets", QVariantMap{{"top",0},{"bottom",0},{"left",0},{"right",0}});
     // Diagnostics exposes full audio routing and emergency controls on both sizes.
     window->setProperty("activeWorkspace",5);
     for (QSize size:{QSize(390,844),QSize(844,390)}) {

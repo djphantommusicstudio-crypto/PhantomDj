@@ -839,6 +839,7 @@ Rectangle {
             Text { id: crossA; text: "A"; color: liveView.prefs.colors[0]; font.bold: true; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
             Slider {
                 id: cross
+                objectName: "phantomCrossfader"
                 width: Math.max(40, parent.width - linkButton.width - hubButton.width - crossA.width - crossB.width - studioButton.width - parent.spacing * 5)
                 height: parent.height
                 enabled: liveView.mixerAllowed

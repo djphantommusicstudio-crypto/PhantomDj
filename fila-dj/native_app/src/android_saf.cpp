@@ -152,6 +152,27 @@ bool PlatformAudioSession::requestAudioFocus() {
 #endif
 }
 
+QString PlatformAudioSession::preferredMediaOutputId() {
+#ifdef Q_OS_ANDROID
+  const auto id=QJniObject::callStaticObjectMethod(
+      "org/filadj/studio/PhantomBridge","preferredMediaOutputId","()Ljava/lang/String;");
+  return id.isValid() ? id.toString() : QString();
+#else
+  return {};
+#endif
+}
+
+QString PlatformAudioSession::lastAudioFocusError() {
+#ifdef Q_OS_ANDROID
+  const auto detail=QJniObject::callStaticObjectMethod(
+      "org/filadj/studio/PhantomBridge","lastAudioFocusError","()Ljava/lang/String;");
+  if (!detail.isValid()) return QStringLiteral("Android audio bridge unavailable.");
+  return detail.toString();
+#else
+  return {};
+#endif
+}
+
 void PlatformAudioSession::abandonAudioFocus() {
 #ifdef Q_OS_ANDROID
   QJniObject::callStaticMethod<void>(

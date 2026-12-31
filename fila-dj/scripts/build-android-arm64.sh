@@ -118,6 +118,8 @@ BADGING="$DIST_DIR/$(basename "$SIGNED_APK").badging.txt"
 "$BUILD_TOOLS/aapt2" dump badging "$SIGNED_APK" > "$BADGING"
 grep -E "package: name='org\.filadj\.studio' versionCode='$PHANTOM_ANDROID_VERSION_CODE'" "$BADGING"
 grep -E 'sdkVersion:|targetSdkVersion:|native-code:' "$BADGING"
+grep -F "application-label:'PHANTOM'" "$BADGING"
+python3 "$ROOT/scripts/verify-android-package.py" "$SIGNED_APK"
 "$BUILD_TOOLS/apksigner" verify --print-certs "$SIGNED_APK" | tee "$SIGNED_APK.signer.txt"
 unzip -l "$SIGNED_APK" | grep 'lib/arm64-v8a/'
 sha256sum "$SIGNED_APK" | tee "$SIGNED_APK.sha256"
