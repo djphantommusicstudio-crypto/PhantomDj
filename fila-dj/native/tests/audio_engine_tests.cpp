@@ -520,10 +520,65 @@ void testSmartEngineStability() {
     SmartEngine migrated(legacyPath);
     auto old=migrated.analyzeSync(pulse,pulse,sr,"legacy","Legacy","preview8-legacy",false,180.);
     assert(!old.fromCache && old.manualOverride && old.bpm==126. && old.beatOffsetSec==.02);
-    assert(old.durationSec==180. && old.camelot=="8A" && old.cacheVersion==3);
+    assert(old.durationSec==180. && old.camelot=="8A" && old.cacheVersion==4);
   }
   std::filesystem::remove(legacyPath,ec);
   std::cout<<"[PASS] Smart Engine truthful preview, noise rejection, stereo, and cache parity\n";
+}
+
+void testOpeningTempoRefinement() {
+  constexpr double sr=48000.;
+  auto makePulse=[&](double bpm,double seconds,double intro=0.,double start=0.,int variant=0) {
+    std::vector<float> samples(size_t(seconds*sr));
+    std::mt19937 rng(4);
+    for (size_t i=0;i<samples.size();++i) {
+      const double t=start+i/sr;
+      if (t<intro) continue;
+      const double period=60./bpm,phase=std::fmod(t-intro+.137,period);
+      const double off=std::fmod(t-intro+.137+period*.5,period);
+      const double accent=variant==1 && int((t-intro+.137)/period)%4!=0 ? .65 : 1.;
+      samples[i]=float(accent*.7*std::exp(-phase*30)*std::sin(kTwoPi*60*phase));
+      samples[i]+=0.02f*(float(rng()>>8)/16777215.f-.5f);
+      if (variant==2) samples[i]+=float(.17*std::exp(-off*85)*std::sin(kTwoPi*1600*off)+.12*std::sin(kTwoPi*191*t));
+    }
+    return samples;
+  };
+  for (double bpm:{65.,72.,92.,105.,120.,123.,128.,132.,145.,160.,174.,188.,200.}) {
+    for (int variant=0;variant<3;++variant) {
+      const auto x=makePulse(bpm,8.,0.,0.,variant);
+      const auto estimate=SmartEngine::estimateTempo(x,x,sr);
+      assert(std::abs(estimate.bpm-bpm)<1.);
+      assert(estimate.confidence>=.55);
+    }
+  }
+  SmartEngine smart;
+  std::vector<float> silence(size_t(sr*8),0.);
+  auto opening=smart.analyzeSync(silence,silence,sr,"later","Long intro","preview8-a",false,40.);
+  assert(opening.bpm==0. && !hasKnownTempo(opening));
+  auto window=makePulse(128.,12.,11.,8.,2);
+  auto anti=window;for(auto& x:anti)x=-x;
+  const auto estimate=SmartEngine::estimateTempo(window,anti,sr,8.);
+  assert(std::abs(estimate.bpm-128.)<1.);
+  assert(estimate.beatOffsetSec>=0. && estimate.beatOffsetSec<60./estimate.bpm);
+  SmartAnalysisResult refined;
+  assert(smart.refineCachedTempo(opening,estimate,refined));
+  assert(hasKnownTempo(refined) && std::abs(refined.bpm-128.)<1.);
+  auto reload=smart.analyzeSync(silence,silence,sr,"later","Long intro","preview8-a",false,40.);
+  assert(reload.fromCache && reload.bpm==refined.bpm);
+  smart.applyManualOverride("later",125.,"",.1);
+  assert(!smart.refineCachedTempo(opening,estimate,refined)); // manual override wins
+  reload=smart.analyzeSync(silence,silence,sr,"later","Long intro","preview8-a",false,40.);
+  assert(reload.manualOverride && reload.bpm==125.);
+  const auto true120=makePulse(120.,8.);
+  auto known=smart.analyzeSync(true120,true120,sr,"true120","Known","preview8-c",false,20.);
+  assert(hasKnownTempo(known) && std::abs(known.bpm-120.)<1.);
+  assert(SmartEngine::estimateTempo(silence,silence,sr).bpm==0.);
+  for (double hz:{55.,110.,191.,220.,311.,445.}) {
+    std::vector<float> sustained(size_t(sr*8));
+    for (size_t i=0;i<sustained.size();++i) sustained[i]=float(.3*std::sin(kTwoPi*hz*i/sr));
+    assert(SmartEngine::estimateTempo(sustained,sustained,sr).bpm==0.);
+  }
+  std::cout<<"[PASS] Tempo octave resistance, real 120, unknown intro, cached refinement and manual precedence\n";
 }
 
 void testReverseBoundaries() {
@@ -945,7 +1000,7 @@ void testDecoderRecovery() {
 
 int main(int argc,char** argv) {
   if(argc==2 && std::string_view(argv[1])=="--stability-only") {
-    testSmartEngineStability();testRealtimeControlOwnership();testTempoCoalescingAndOrdering();testPluginFaultQuarantine();
+    testSmartEngineStability();testOpeningTempoRefinement();testRealtimeControlOwnership();testTempoCoalescingAndOrdering();testPluginFaultQuarantine();
     testMalformedPcmGuard();testReverseBoundaries();testDecoderRecovery();
     std::cout<<"PHANTOM focused stability regressions passed.\n";return 0;
   }
@@ -959,6 +1014,7 @@ int main(int argc,char** argv) {
   testAll26PluginsRealSignals();
   testNativeSmartEngine();
   testSmartEngineStability();
+  testOpeningTempoRefinement();
   testRealtimeControlOwnership();
   testTempoCoalescingAndOrdering();
   testPluginFaultQuarantine();

@@ -335,6 +335,7 @@ StudioBackend::StudioBackend(QObject* parent)
     else if (cooldownTicks_>0) --cooldownTicks_;
     lastPressure_=pressure;
     pauseIndex_=concertMode_ || cooldownTicks_>0 || recorder_.active();
+    if (!pauseIndex_) for (int id=0;id<4;++id) maybeScheduleTempoRefinement(id);
   });
   protection->start(250);
   // Default mixer values: 0=crossfade(0.5), 1=master(0.8), 2+4*d={vol,low,mid,high}
@@ -970,10 +971,14 @@ bool StudioBackend::openTrack(int id, const QString& file) {
       if (meta.name.isEmpty()) meta.name=displayName;
       if (meta.name.isEmpty()) meta.name=QFileInfo(path).fileName();
       meta.smart=analysis;
+      meta.tempoRefinementPending=false;
+      meta.tempoRefinementDone=false;
+      meta.tempoGeneration=gen;
       meta.key=QString::fromStdString(analysis.key);
       meta.cues.fill(-1);
       audioIo_.beginDeckChange();
-      engine_.loadDeckBuffer(id,{}, {},analysis.bpm>0?analysis.bpm:120);
+      // The render fallback is never a detected BPM or a verified beat grid.
+      engine_.loadDeckBuffer(id,{}, {},hasKnownTempo(analysis)?analysis.bpm:120);
       engine_.deck(id).stream=src.get();
       auto old=std::exchange(sources_[id],src);
       audioIo_.endDeckChange();
@@ -986,13 +991,14 @@ bool StudioBackend::openTrack(int id, const QString& file) {
         entry["sourceUri"]=file;
         entry["sourceDisplayName"]=displayName;
       }
-      entry["bpm"]=analysis.bpm;
+      entry["bpm"]=hasKnownTempo(analysis)?analysis.bpm:0.;
       entry["energy"]=analysis.energy;
       entry["key"]=meta.key;
       entry["camelot"]=QString::fromStdString(analysis.camelot);
       entry["exists"]=true;
       entry["favorite"]=false;
-      entry["status"]=analysis.manualOverride ? "Manual grid" : "Estimated from opening window";
+      entry["status"]=analysis.manualOverride ? "Manual grid" :
+        hasKnownTempo(analysis) ? "Estimated tempo" : "Tempo unknown";
       for (int i=0;i<library_.size();++i) {
         auto prior=library_[i].toMap();
         if (prior["path"]!=path) continue;
@@ -1018,6 +1024,7 @@ bool StudioBackend::openTrack(int id, const QString& file) {
       meta.smallWave.clear();
       meta.profile.clear();
       meta.cover.clear();
+      maybeScheduleTempoRefinement(id);
       if (!pauseIndex_) indexer_.start([this,path,id,gen,frames=src->frames()] {
         if (gen != generation_[id].load()) return;
         auto wave=Overview::compute(path,frames,pauseIndex_);
@@ -1055,6 +1062,90 @@ bool StudioBackend::openTrack(int id, const QString& file) {
   return true;
 }
 
+void StudioBackend::maybeScheduleTempoRefinement(int id) {
+  if (id<0 || id>=4 || pauseIndex_) return;
+  auto& meta=deckMeta_[id];
+  const auto source=sources_[id]; // retains any temporary local document snapshot
+  const unsigned gen=generation_[id].load();
+  if (!source || meta.tempoGeneration!=gen || meta.path.isEmpty() || meta.smart.manualOverride ||
+      hasKnownTempo(meta.smart) || meta.tempoRefinementPending || meta.tempoRefinementDone) return;
+  const auto frames=source->frames();
+  if (frames<=Media::chunk) { meta.tempoRefinementDone=true;return; }
+  const auto path=meta.path; // stable catalog identity, not decoder snapshot path
+  const auto opening=meta.smart;
+  meta.tempoRefinementPending=true;
+  // Bounded separate decoder windows on the existing single low-priority
+  // index worker. The playing source's requested slot is never changed.
+  indexer_.start([this,id,gen,path,opening,frames,source] {
+    if (generation_[id].load()!=gen) return;
+    SmartAnalysisResult result;
+    bool valid=smart_.loadCached(opening.trackId,opening.signature,result,true) && hasKnownTempo(result);
+    bool interrupted=false;
+    if (!valid) {
+      std::vector<TempoEstimate> estimates;
+      const size_t window=std::min<size_t>(12*48000,frames);
+      const size_t latest=frames-window;
+      const std::array<size_t,3> starts{std::min(Media::chunk,latest),latest/2,latest-latest/4};
+      std::vector<size_t> visited;
+      for (const auto start:starts) {
+        if (generation_[id].load()!=gen) return;
+        if (pauseIndex_) { interrupted=true;break; }
+        if (std::find(visited.begin(),visited.end(),start)!=visited.end()) continue;
+        visited.push_back(start);
+        std::vector<float> l,r;
+        if (!Media::readTempoWindow(source->path,start,window,l,r,pauseIndex_)) {
+          if (pauseIndex_) { interrupted=true;break; }
+          continue;
+        }
+        const auto estimate=SmartEngine::estimateTempo(l,r,48000.,double(start)/48000.);
+        if (estimate.bpm>0. && estimate.confidence>=0.55) estimates.push_back(estimate);
+      }
+      if (generation_[id].load()!=gen) return;
+      if (!estimates.empty()) {
+        // Prefer credible agreement across windows.
+        auto score=[&](const TempoEstimate& a) {
+          double sum=a.confidence;
+          for (const auto& b:estimates) if (&a!=&b &&
+              std::abs(a.bpm-b.bpm)<=std::max(1.5,a.bpm*0.015)) sum+=0.7*b.confidence;
+          return sum;
+        };
+        auto best=*std::max_element(estimates.begin(),estimates.end(),
+          [&](const auto& a,const auto& b){return score(a)<score(b);});
+        const auto [lo,hi]=std::minmax_element(estimates.begin(),estimates.end(),
+          [](const auto& a,const auto& b){return a.bpm<b.bpm;});
+        best.varianceBpm=hi->bpm-lo->bpm;
+        valid=smart_.refineCachedTempo(opening,best,result);
+        if (!valid) valid=smart_.loadCached(opening.trackId,opening.signature,result,true) && hasKnownTempo(result);
+      }
+    }
+    QMetaObject::invokeMethod(this,[this,id,gen,path,result,valid,interrupted] {
+      if (generation_[id].load()!=gen || deckMeta_[id].path!=path) return;
+      auto& current=deckMeta_[id];
+      current.tempoRefinementPending=false;
+      current.tempoRefinementDone=!interrupted;
+      if (current.smart.manualOverride || hasKnownTempo(current.smart)) return;
+      if (valid && hasKnownTempo(result)) {
+        if (!submitControl({AudioControlOp::Bpm,id,result.bpm})) {
+          current.tempoRefinementDone=false;
+          return;
+        }
+        current.smart=result;
+        current.tempoRefinementDone=true;
+        for (auto& row:library_) {
+          auto entry=row.toMap();
+          if (entry["path"]!=path) continue;
+          entry["bpm"]=result.bpm;
+          entry["status"]=result.manualOverride ? "Manual grid" : "Estimated tempo";
+          row=entry;saveEntry(entry);
+          emit catalogChanged();break;
+        }
+        emit analysisReady(id);
+      }
+      emit changed();
+    },Qt::QueuedConnection);
+  });
+}
+
 bool StudioBackend::load(int deckIdx, const QUrl& url) {
   return openTrack(deckIdx, url.isLocalFile() ? url.toLocalFile() : url.toString(QUrl::FullyEncoded));
 }
@@ -1090,6 +1181,12 @@ bool StudioBackend::loadDemoTracks() {
     deckMeta_[d].name = nm;
     deckMeta_[d].key = QString::fromStdString(analysis.key.empty() ? "Am" : analysis.key);
     deckMeta_[d].smart = analysis;
+    // The built-in demo signal has an explicitly generated tempo.
+    deckMeta_[d].smart.bpm=124.;
+    deckMeta_[d].smart.bpmConfidence=1.;
+    deckMeta_[d].tempoRefinementPending=false;
+    deckMeta_[d].tempoRefinementDone=true;
+    deckMeta_[d].tempoGeneration=generation_[d].load();
     rebuildWaveSummary(d);
     emit loaded(d);
   }
@@ -1457,8 +1554,11 @@ QVariantMap StudioBackend::state(int deckIdx) const {
   m[QStringLiteral("frame")] = static_cast<qint64>(d.playhead);
   m[QStringLiteral("rate")] = 48000;
   m[QStringLiteral("speed")] = static_cast<double>(d.rate);
-  m[QStringLiteral("bpm")] = static_cast<double>(d.bpm);
-  m[QStringLiteral("beatFrame")] = static_cast<qint64>(meta.smart.beatOffsetSec * 48000.0);
+  const bool knownBpm=d.frames()>0 && hasKnownTempo(meta.smart);
+  m[QStringLiteral("bpm")] = knownBpm ? meta.smart.bpm : 0.;
+  m[QStringLiteral("beatFrame")] = knownBpm ? static_cast<qint64>(meta.smart.beatOffsetSec * 48000.0) : qint64(0);
+  m["bpmPending"]=meta.tempoRefinementPending;
+  m["bpmKnown"]=knownBpm;
   const bool isReady = d.frames() > 0;
   const auto syncInfo = deckSyncState(deckIdx);
   m[QStringLiteral("ready")] = isReady;
@@ -1469,8 +1569,8 @@ QVariantMap StudioBackend::state(int deckIdx) const {
   m[QStringLiteral("cuePreview")] = d.cuePreviewOnly;
   m[QStringLiteral("syncState")] = syncInfo.value("state");
   m[QStringLiteral("syncLabel")] = syncInfo.value("label");
-  m[QStringLiteral("gridConfirmed")] = meta.smart.manualOverride;
-  m[QStringLiteral("bpmConfidence")] = meta.smart.bpmConfidence;
+  m[QStringLiteral("gridConfirmed")] = knownBpm && meta.smart.manualOverride;
+  m[QStringLiteral("bpmConfidence")] = knownBpm ? meta.smart.bpmConfidence : 0.;
   m[QStringLiteral("camelot")] = QString::fromStdString(meta.smart.camelot);
   m[QStringLiteral("energy")] = meta.smart.energy;
   m[QStringLiteral("reverse")] = d.reverse;
@@ -1605,17 +1705,21 @@ void StudioBackend::perform(const QVariantMap& cmd) {
   else if(op=="reverse")submitControl({AudioControlOp::Reverse,id,0,0,0,0,v>=0.5});
   else if(op=="pfl")submitControl({AudioControlOp::Pfl,id,0,0,0,0,v>=0.5});
   else if(op=="match") {
-    submitControl({AudioControlOp::Match,id,deckMeta_[id^1].smart.beatOffsetSec,deckMeta_[id].smart.beatOffsetSec});
+    if (hasKnownTempo(deckMeta_[id].smart) && hasKnownTempo(deckMeta_[id^1].smart))
+      submitControl({AudioControlOp::Match,id,deckMeta_[id^1].smart.beatOffsetSec,deckMeta_[id].smart.beatOffsetSec});
+    else emit problem(QStringLiteral("Both decks need a detected or confirmed BPM before Sync."));
   } else if(op=="loop") {
     auto loop=d;
     if(loop.loopEnabled)loop.loopEnabled=false;
-    else if(loop.bpm>0 && loop.frames()) {
+    else if(hasKnownTempo(deckMeta_[id].smart) && loop.bpm>0 && loop.frames()) {
       const double frames=(60./loop.bpm)*std::clamp(k,1,64)*48000.;
       loop.loopStart=loop.playhead;loop.loopEnd=std::min(double(loop.frames()),loop.playhead+frames);
       loop.loopEnabled=loop.loopEnd>loop.loopStart+64.;
     }
     if(submitControl({AudioControlOp::LoopSet,id,loop.loopStart,loop.loopEnd,0,0,loop.loopEnabled}))saveCues(id,&loop);
-  } else if(op=="jump")submitControl({AudioControlOp::JumpBeats,id,double(k)});
+  } else if(op=="jump") {
+    if (hasKnownTempo(deckMeta_[id].smart)) submitControl({AudioControlOp::JumpBeats,id,double(k)});
+  }
   else if(op=="pad" && k>=0 && k<8) {
     auto& cue=deckMeta_[id].cues[std::size_t(k)];
     if(cue<0.){cue=d.playhead;saveCues(id);}else submitControl({AudioControlOp::SeekFrame,id,cue});
@@ -1652,6 +1756,7 @@ QVariantMap StudioBackend::buildLinkDelta() const {
     const auto d=deckSnapshot(i);
     const auto& meta = deckMeta_[i];
     const auto sync = deckSyncState(i);
+    const bool knownBpm=d.frames()>0 && hasKnownTempo(meta.smart);
     QVariantList cues;
     int mask = 0;
     for (int j = 0; j < 8; ++j) {
@@ -1663,8 +1768,8 @@ QVariantMap StudioBackend::buildLinkDelta() const {
       {"frame", static_cast<qint64>(d.playhead)},
       {"count", static_cast<qint64>(d.frames())},
       {"speed", static_cast<double>(d.rate)},
-      {"bpm", static_cast<double>(d.bpm)},
-      {"beatFrame", static_cast<qint64>(meta.smart.beatOffsetSec * 48000.0)},
+      {"bpm", knownBpm ? meta.smart.bpm : 0.},
+      {"beatFrame", knownBpm ? static_cast<qint64>(meta.smart.beatOffsetSec * 48000.0) : qint64(0)},
       {"ready", d.frames() > 0},
       {"playing", d.frames() > 0 && d.playing},
       {"decodeStatus",int(d.decodeStatus)},{"buffering",d.decodeStatus==PlaybackAvailability::Buffering},
@@ -2265,8 +2370,8 @@ bool StudioBackend::correctGrid(int id,double bpm,double offsetMs) {
 }
 
 bool StudioBackend::halfBpm(int id) {
-  if (id < 0 || id >= 4 || deckSnapshot(id).frames() == 0) return false;
-  const double cur = deckSnapshot(id).bpm;
+  if (id < 0 || id >= 4 || deckSnapshot(id).frames() == 0 || !hasKnownTempo(deckMeta_[id].smart)) return false;
+  const double cur = deckMeta_[id].smart.bpm;
   const double next = cur * 0.5;
   if (next < 40.0 || next > 260.0) return false;
   auto& meta = deckMeta_[id];
@@ -2292,8 +2397,8 @@ bool StudioBackend::halfBpm(int id) {
 }
 
 bool StudioBackend::doubleBpm(int id) {
-  if (id < 0 || id >= 4 || deckSnapshot(id).frames() == 0) return false;
-  const double cur = deckSnapshot(id).bpm;
+  if (id < 0 || id >= 4 || deckSnapshot(id).frames() == 0 || !hasKnownTempo(deckMeta_[id].smart)) return false;
+  const double cur = deckMeta_[id].smart.bpm;
   const double next = cur * 2.0;
   if (next < 40.0 || next > 260.0) return false;
   auto& meta = deckMeta_[id];
@@ -2319,9 +2424,9 @@ bool StudioBackend::doubleBpm(int id) {
 }
 
 bool StudioBackend::setDownbeatHere(int id) {
-  if (id < 0 || id >= 4 || deckSnapshot(id).frames() == 0) return false;
+  if (id < 0 || id >= 4 || deckSnapshot(id).frames() == 0 || !hasKnownTempo(deckMeta_[id].smart)) return false;
   auto& meta = deckMeta_[id];
-  const double bpm = std::max(40.0, static_cast<double>(deckSnapshot(id).bpm));
+  const double bpm = meta.smart.bpm;
   const double beatSec = 60.0 / bpm;
   const double curSec = deckSnapshot(id).playhead / 48000.0;
   const double offsetSec = std::fmod(curSec, beatSec);
@@ -2336,9 +2441,10 @@ bool StudioBackend::setDownbeatHere(int id) {
 }
 
 bool StudioBackend::nudgeGrid(int id, double deltaMs) {
-  if (id < 0 || id >= 4 || deckSnapshot(id).frames() == 0 || !std::isfinite(deltaMs)) return false;
+  if (id < 0 || id >= 4 || deckSnapshot(id).frames() == 0 || !std::isfinite(deltaMs) ||
+      !hasKnownTempo(deckMeta_[id].smart)) return false;
   auto& meta = deckMeta_[id];
-  const double bpm = std::max(40.0, static_cast<double>(deckSnapshot(id).bpm));
+  const double bpm = meta.smart.bpm;
   const double beatSec = 60.0 / bpm;
   const double nextOff = std::fmod(std::fmod(meta.smart.beatOffsetSec + deltaMs / 1000.0, beatSec) + beatSec, beatSec);
   meta.smart.beatOffsetSec = nextOff;
@@ -2356,7 +2462,8 @@ QVariantMap StudioBackend::deckSyncState(int deckIdx) const {
   const int partner = deckIdx ^ 1;
   const auto d=deckSnapshot(deckIdx);
   const auto p=deckSnapshot(partner);
-  if (d.frames() == 0 || p.frames() == 0 || d.bpm < 20.0f || p.bpm < 20.0f) return m;
+  if (d.frames() == 0 || p.frames() == 0 || d.bpm < 20.0f || p.bpm < 20.0f ||
+      !hasKnownTempo(deckMeta_[deckIdx].smart) || !hasKnownTempo(deckMeta_[partner].smart)) return m;
 
   const double effD = static_cast<double>(d.bpm) * d.rate;
   const double effP = static_cast<double>(p.bpm) * p.rate;

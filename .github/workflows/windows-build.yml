@@ -3,7 +3,7 @@ name: PHANTOM Windows Build
 on:
   workflow_dispatch:
   push:
-    branches: [main, compatibility-stabilization, audio-engine-stability, stability-integration, crash-recovery, android-tempo-anr, android-touch-mixer-redesign]
+    branches: [main, compatibility-stabilization, audio-engine-stability, stability-integration, crash-recovery, android-tempo-anr, android-touch-mixer-redesign, bpm-analysis-stability]
     paths:
       - "fila-dj/**"
       - ".github/workflows/windows-build.yml"
@@ -81,7 +81,7 @@ jobs:
       # The original packaging route remains unchanged. Run automated regression checks
       # after uploading the artifact so a failing test never erases packaging evidence.
       - name: Verify compatibility branch native tests
-        if: github.ref_name == 'compatibility-stabilization' || github.ref_name == 'audio-engine-stability' || github.ref_name == 'stability-integration' || github.ref_name == 'crash-recovery' || github.ref_name == 'android-tempo-anr' || github.ref_name == 'android-touch-mixer-redesign' || github.event_name == 'workflow_dispatch'
+        if: github.ref_name == 'compatibility-stabilization' || github.ref_name == 'audio-engine-stability' || github.ref_name == 'stability-integration' || github.ref_name == 'crash-recovery' || github.ref_name == 'android-tempo-anr' || github.ref_name == 'android-touch-mixer-redesign' || github.ref_name == 'bpm-analysis-stability' || github.event_name == 'workflow_dispatch'
         shell: pwsh
         working-directory: fila-dj
         run: |

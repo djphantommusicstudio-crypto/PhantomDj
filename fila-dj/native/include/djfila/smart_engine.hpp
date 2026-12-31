@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -31,7 +32,7 @@ struct SmartAnalysisResult {
   std::string trackId;
   std::string name;
   std::string signature;
-  int cacheVersion{3};
+  int cacheVersion{4};
   bool fromCache{false};
   bool manualOverride{false};
 
@@ -56,6 +57,19 @@ struct SmartAnalysisResult {
   double keyConfidence{0.0};
   std::vector<SuggestedCue> suggestedCues;
   std::vector<SuggestedLoop> suggestedLoops;
+};
+
+// Public analysis BPM is unknown unless there is credible evidence or an
+// explicit user-confirmed grid. The render engine's safe fallback is separate.
+inline bool hasKnownTempo(const SmartAnalysisResult& result) noexcept {
+  return std::isfinite(result.bpm) && result.bpm>=40.0 && result.bpm<=260.0 &&
+      (result.manualOverride || (std::isfinite(result.bpmConfidence) && result.bpmConfidence>=0.38));
+}
+struct TempoEstimate {
+  double bpm{};
+  double beatOffsetSec{}; // phase relative to the start of the entire track
+  double confidence{};
+  double varianceBpm{}; // disagreement across independently decoded windows
 };
 
 struct NextTrackRecommendation {
@@ -99,6 +113,13 @@ public:
       const std::string& signature = "",
       bool force = false,
       double sourceDurationSec = 0.0);
+
+  // Bounded later-window rhythm-only analysis. No full track PCM allocation,
+  // transport mutation or GUI-thread DSP is needed to recover an intro guess.
+  static TempoEstimate estimateTempo(const std::vector<float>& L,
+      const std::vector<float>& R,double sampleRate,double windowStartSec=0.0);
+  bool refineCachedTempo(const SmartAnalysisResult& opening,const TempoEstimate& estimate,
+                         SmartAnalysisResult& refined);
 
   void analyzeAsync(
       std::vector<float> L,

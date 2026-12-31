@@ -588,6 +588,90 @@ private slots:
     QVERIFY(!next.pending());
   }
 
+  void testLoadedTempoUnknownAndLaterWindowRecovery() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // Actual file/decoder/SmartEngine/StudioBackend loading, including
+    // 44.1 kHz source normalization to the 48 kHz transport clock.
+    auto writeFile=[&](const QString& name,int seconds,double bpm,double intro)->QString {
+      const auto path=dir.filePath(name);
+      QFile file(path);
+      if (!file.open(QIODevice::WriteOnly)) return {};
+      constexpr int rate=44100;
+      const int frames=seconds*rate;
+      const quint32 bytes=quint32(frames*4);
+      QDataStream stream(&file);stream.setByteOrder(QDataStream::LittleEndian);
+      stream.writeRawData("RIFF",4);stream<<quint32(36+bytes);
+      stream.writeRawData("WAVEfmt ",8);
+      stream<<quint32(16)<<quint16(1)<<quint16(2)<<quint32(rate)<<quint32(rate*4)<<quint16(4)<<quint16(16);
+      stream.writeRawData("data",4);stream<<bytes;
+      QByteArray pcm(qsizetype(bytes),0);
+      for (int i=0;i<frames;++i) {
+        const double t=double(i)/rate;
+        if (!(bpm>0.) || t<intro) continue;
+        const double phase=std::fmod(t-intro+.137,60./bpm);
+        const qint16 v=qint16(std::lround(18000.*std::exp(-phase*30)*std::sin(6.283185307179586*60*phase)));
+        qToLittleEndian(v,pcm.data()+4*i);qToLittleEndian(v,pcm.data()+4*i+2);
+      }
+      return file.write(pcm)==pcm.size() ? path : QString();
+    };
+    const auto longIntro=writeFile("later128.wav",30,128.,11.);
+    const auto silent=writeFile("silent.wav",3,0.,0.);
+    const auto actual120=writeFile("actual120.wav",8,120.,0.);
+    QVERIFY(!longIntro.isEmpty() && !silent.isEmpty() && !actual120.isEmpty());
+    auto storage=std::make_unique<djfila::StudioBackend>();
+    auto& studio=*storage;
+    auto blocker=std::make_shared<QSemaphore>();
+    studio.indexer_.start([blocker]{blocker->acquire();});
+    struct Unblock {
+      std::shared_ptr<QSemaphore> semaphore;bool pending=true;
+      void release(){if(pending){pending=false;semaphore->release();}}
+      ~Unblock(){release();}
+    } unblock{blocker};
+    QSignalSpy loaded(&studio,&djfila::StudioBackend::loaded);
+    QVERIFY(studio.openTrack(0,longIntro));
+    QVERIFY(studio.openTrack(1,silent));
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),2,15000);
+    // No fallback 120 is displayed or used for unknown-grid sync/loop.
+    QCOMPARE(studio.state(0).value("bpm").toDouble(),0.);
+    QCOMPARE(studio.state(1).value("bpm").toDouble(),0.);
+    QVERIFY(studio.state(0).value("bpmPending").toBool());
+    QVERIFY(!studio.state(0).value("bpmKnown").toBool());
+    QVERIFY(!studio.halfBpm(0));
+    studio.perform({{"id",0},{"op","loop"},{"k",4}});
+    QVERIFY(!studio.state(0).value("loop").toBool());
+    QCOMPARE(studio.deckSyncState(0).value("state").toInt(),0);
+    auto& io=studio.audioIo();
+    io.startStream(256,2,48000,djfila::DevicePcm::Int16,2048);
+    io.setRealtimeActive(true);
+    studio.perform({{"id",0},{"op","play"},{"value",1}});
+    QByteArray packet(2048*4,0);
+    QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
+    const auto before=studio.state(0).value("frame").toLongLong();
+    QVERIFY(studio.state(0).value("playing").toBool());
+    unblock.release();
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("bpmKnown").toBool(),15000);
+    QVERIFY(std::abs(studio.state(0).value("bpm").toDouble()-128.)<1.);
+    QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
+    QVERIFY(studio.state(0).value("frame").toLongLong()>before);
+    QVERIFY(studio.state(0).value("playing").toBool());
+    QVERIFY(std::abs(studio.audioEngine().deck(0).bpm-128.)<1.);
+    QCOMPARE(studio.state(1).value("bpm").toDouble(),0.);
+    QCOMPARE(studio.deckSyncState(0).value("state").toInt(),0);
+    QCOMPARE(io.rejectedControls(),quint64(0));
+    io.setRealtimeActive(false);io.stopStream();
+    studio.perform({{"id",0},{"op","play"},{"value",0}});
+    QVERIFY(studio.correctGrid(0,126.,0.));
+    QVERIFY(studio.openTrack(0,longIntro));
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),3,15000);
+    QCOMPARE(studio.state(0).value("bpm").toDouble(),126.);
+    QVERIFY(studio.state(0).value("gridConfirmed").toBool());
+    QVERIFY(studio.openTrack(1,actual120));
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),4,15000);
+    QVERIFY(studio.state(1).value("bpmKnown").toBool());
+    QVERIFY(std::abs(studio.state(1).value("bpm").toDouble()-120.)<1.);
+  }
+
   void testLocalMediaAndCatalog() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
