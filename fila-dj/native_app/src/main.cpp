@@ -10,6 +10,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
+#include <QStandardPaths>
 #include <QUrl>
 
 int main(int argc, char* argv[]) {
@@ -49,9 +50,15 @@ int main(int argc, char* argv[]) {
   QGuiApplication::setApplicationVersion(QStringLiteral("0.7.0"));
   QQuickStyle::setStyle(QStringLiteral("Basic"));
 
+  const bool startupCheck=app.arguments().contains("--check-startup");
+  const QString recoveryDir=QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+  djfila::SessionRecovery recovery(QDir(recoveryDir).filePath("recovery"));
+  if (!startupCheck && !recoveryDir.isEmpty()) recovery.begin();
+  const int result=[&] {
   phantomStartupTrace("main: constructing StudioBackend");
   PhantomStartupTraceEnd studioEnd{"main: StudioBackend destroyed"};
   djfila::StudioBackend studio;
+  if (!startupCheck && !recoveryDir.isEmpty()) studio.attachRecovery(&recovery);
   phantomStartupTrace("main: StudioBackend constructed");
   PhantomStartupTraceEnd qmlEnd{"main: QQmlApplicationEngine destroyed"};
   QQmlApplicationEngine engine;
@@ -84,9 +91,14 @@ int main(int argc, char* argv[]) {
 #endif
   // Android targetSdk 35 requires top-app audio focus. Configure the
   // physical sink lazily on an actual foreground playback request.
-  if (app.arguments().contains("--check-startup")) {
+  if (startupCheck) {
     phantomStartupTrace("main: startup check completed; destroying application objects");
     return 0;
   }
   return app.exec();
+  }();
+  // Do not mark clean at aboutToQuit: QML and native backend teardown can
+  // still fail. An unresolved checkpoint is never marked clean or replaced.
+  if (!startupCheck && result==0 && !recoveryDir.isEmpty()) recovery.markClean();
+  return result;
 }

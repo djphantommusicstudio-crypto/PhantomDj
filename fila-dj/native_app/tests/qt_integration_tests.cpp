@@ -468,6 +468,126 @@ private slots:
     }
   }
 
+  void testRecoveryCheckpointAndLocalReport() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto privatePath=dir.filePath("private-song.wav");
+    const QVariantList decks{QVariantMap{{"id",0},{"path",privatePath},{"count",96000},
+      {"frame",32000},{"rate",1.37},{"keyLock",true}}};
+    const QVariantMap diag{{"controlQueueRejected",17},{"outputError","private device / account"},
+      {"lastTempoDeck",0},{"lastTempoRate",1.37}};
+    auto read=[](const QString& path) { QFile f(path); return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{}; };
+    const auto checkpoint=dir.filePath("session-v1.json");
+    djfila::SessionRecovery first(dir.path());
+    QVERIFY(first.begin());
+    QVERIFY(first.checkpoint(decks,diag));
+    const auto initial=read(checkpoint);
+    QVERIFY(!initial.isEmpty());
+    djfila::SessionRecovery restarted(dir.path());
+    QVERIFY(restarted.begin());
+    QVERIFY(restarted.pending());
+    QVERIFY(restarted.readable());
+    QCOMPARE(restarted.pendingDecks().first().toMap().value("path").toString(),privatePath);
+    QVERIFY(!restarted.checkpoint({},{}));
+    QVERIFY(!restarted.markClean());
+    QCOMPARE(read(checkpoint),initial);
+    restarted.setExitReason("native crash");
+    QVERIFY(restarted.report().contains("native crash"));
+    QVERIFY(restarted.report().contains("controlQueueRejected: 17"));
+    QVERIFY(!restarted.report().contains(privatePath));
+    QVERIFY(!restarted.report().contains("private-song"));
+    QVERIFY(!restarted.report().contains("private device"));
+    // A second unclean/restarted run does not lose the original.
+    djfila::SessionRecovery secondRestart(dir.path());
+    QVERIFY(secondRestart.begin());
+    QVERIFY(secondRestart.pending());
+    QCOMPARE(read(checkpoint),initial);
+    QVERIFY(secondRestart.resolve({},{}));
+    QVERIFY(secondRestart.markClean());
+    djfila::SessionRecovery cleanRestart(dir.path());
+    QVERIFY(cleanRestart.begin());
+    QVERIFY(!cleanRestart.pending());
+    QVERIFY(!cleanRestart.report().isEmpty());
+    // Corruption/unsupported schema must never cause automatic replacement.
+    QFile malformed(checkpoint);
+    QVERIFY(malformed.open(QIODevice::WriteOnly|QIODevice::Truncate));
+    QCOMPARE(malformed.write("{not json"),qint64(9));
+    malformed.close();
+    djfila::SessionRecovery corrupt(dir.path());
+    QVERIFY(corrupt.begin());
+    QVERIFY(corrupt.pending());
+    QVERIFY(!corrupt.readable());
+    QVERIFY(corrupt.pendingDecks().isEmpty());
+    QVERIFY(!corrupt.checkpoint(decks,diag));
+    QVERIFY(!corrupt.markClean());
+    QCOMPARE(read(checkpoint),QByteArray("{not json"));
+    QVERIFY(corrupt.resolve({},{}));
+    QVERIFY(!corrupt.pending());
+  }
+
+  void testRestoreTracksPausedAndNeutral() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto a=dir.filePath("restore-a.wav"),b=dir.filePath("restore-b.wav");
+    QCOMPARE(QProcess::execute("ffmpeg",{"-nostdin","-v","error","-f","lavfi","-i",
+      "sine=frequency=431:duration=3:sample_rate=48000",a}),0);
+    QVERIFY(QFile::copy(a,b));
+    const auto recoveryDir=dir.filePath("recovery");
+    djfila::SessionRecovery previous(recoveryDir);
+    QVERIFY(previous.begin());
+    const QVariantList saved{QVariantMap{{"id",0},{"path",a},{"count",144000},{"frame",36000},{"rate",1.5},{"keyLock",true}},
+      QVariantMap{{"id",1},{"path",b},{"count",144000},{"frame",54000},{"rate",0.8},{"keyLock",true}}};
+    QVERIFY(previous.checkpoint(saved,{{"lastTempoRate",1.5}}));
+    djfila::SessionRecovery restart(recoveryDir);
+    auto studio=std::make_unique<djfila::StudioBackend>();
+    studio->attachRecovery(&restart);
+    QVERIFY(studio->recoveryInfo().value("pending").toBool());
+    QCOMPARE(studio->state(0).value("count").toLongLong(),0LL);
+    QSignalSpy loaded(studio.get(),&djfila::StudioBackend::loaded);
+    QVERIFY(studio->restoreRecovery());
+    studio->cancelRecoveryRestore();
+    studio->pool_.waitForDone();
+    QCoreApplication::processEvents();
+    QVERIFY(restart.pending());
+    QCOMPARE(loaded.count(),0);
+    QCOMPARE(studio->state(0).value("count").toLongLong(),0LL);
+    QVERIFY(studio->restoreRecovery());
+    QTRY_VERIFY_WITH_TIMEOUT(!restart.pending(),15000);
+    QCOMPARE(loaded.count(),2);
+    for (int id=0;id<2;++id) {
+      const auto state=studio->state(id);
+      QVERIFY(!state.value("playing").toBool());
+      QVERIFY(!state.value("keyLock").toBool());
+      QVERIFY(!state.value("pfl").toBool());
+      QCOMPARE(state.value("speed").toDouble(),1.0);
+      QCOMPARE(state.value("frame").toLongLong(),id==0?36000LL:54000LL);
+    }
+    QVERIFY(!studio->audioIo().isOpen());
+    QVERIFY(!studio->automix());
+    QVERIFY(!studio->recording());
+    QVERIFY(!studio->micConnected());
+    QVERIFY(!studio->recoveryInfo().value("report").toString().contains(a));
+  }
+
+  void testRecoveryMissingTrackRetainsCheckpoint() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    djfila::SessionRecovery seed(dir.path());
+    QVERIFY(seed.begin());
+    QVERIFY(seed.checkpoint({QVariantMap{{"id",1},{"path",dir.filePath("missing.wav")},
+      {"count",100},{"frame",12},{"rate",1.0},{"keyLock",false}}},{}));
+    djfila::SessionRecovery next(dir.path());
+    auto studio=std::make_unique<djfila::StudioBackend>();
+    studio->attachRecovery(&next);
+    QVERIFY(next.pending());
+    QVERIFY(!studio->restoreRecovery());
+    QVERIFY(next.pending());
+    QVERIFY(studio->recoveryInfo().value("status").toString().contains("unavailable"));
+    QVERIFY(!studio->state(1).value("playing").toBool());
+    QVERIFY(studio->discardRecovery());
+    QVERIFY(!next.pending());
+  }
+
   void testLocalMediaAndCatalog() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

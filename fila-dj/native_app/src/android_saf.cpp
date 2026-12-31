@@ -215,6 +215,20 @@ QVariantMap PlatformAudioSession::windowInsets() {
   return result;
 }
 
+QString PlatformAudioSession::previousExitReason(qint64 pid,qint64 started) {
+#ifdef Q_OS_ANDROID
+  if (pid<=0 || pid>2147483647 || started<=0) return {};
+  const auto reason=QJniObject::callStaticObjectMethod(
+      "org/filadj/studio/PhantomBridge","previousExitReason","(IJ)Ljava/lang/String;",
+      static_cast<jint>(pid),static_cast<jlong>(started));
+  return reason.isValid() ? reason.toString() : QString();
+#else
+  Q_UNUSED(pid);
+  Q_UNUSED(started);
+  return {};
+#endif
+}
+
 bool PlatformAudioSession::isAndroidPlatform() noexcept {
 #ifdef Q_OS_ANDROID
   return true;

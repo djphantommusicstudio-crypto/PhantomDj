@@ -21,6 +21,7 @@ public:
   static void setKeepScreenOn(bool on);
   static int takeInterruptionEvents();
   static QVariantMap windowInsets();
+  static QString previousExitReason(qint64 pid,qint64 started);
   static bool isAndroidPlatform() noexcept;
 };
 

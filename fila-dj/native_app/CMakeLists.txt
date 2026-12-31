@@ -79,6 +79,9 @@ endforeach()
 
 add_library(djfila_backend STATIC
   src/studio_backend.hpp
+  src/session_recovery.hpp
+  src/session_recovery.cpp
+  src/crash_recovery.cpp
   src/threaded_audio_sink.hpp
   src/threaded_audio_sink.cpp
   src/android_saf.hpp
@@ -194,6 +197,7 @@ if(WIN32)
 endif()
 if(ANDROID)
   set(PHANTOM_ANDROID_VERSION_CODE 109 CACHE STRING "Android package version code")
+  target_compile_definitions(djfila_backend PRIVATE PHANTOM_RECOVERY_BUILD_CODE=${PHANTOM_ANDROID_VERSION_CODE})
   set_target_properties(djfila_studio PROPERTIES
     QT_ANDROID_PACKAGE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/android"
     QT_ANDROID_MIN_SDK_VERSION 28
