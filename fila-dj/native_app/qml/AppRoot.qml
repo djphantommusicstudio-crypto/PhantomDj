@@ -42,6 +42,11 @@ ApplicationWindow {
     property int activeWorkspace: 0
     property var linkInfo: studio.linkState()
     property bool splashVisible: true
+    property var recoveryState: studio.recoveryInfo()
+    Connections {
+        target: studio
+        function onRecoveryChanged() { appWindow.recoveryState = studio.recoveryInfo() }
+    }
     objectName: "phantomAppRoot"
     readonly property bool phone: Qt.platform.os === "android"
     property var platformInsets: ({top:0, bottom:0, left:0, right:0})
@@ -77,7 +82,10 @@ ApplicationWindow {
         studio.concertMode = index === 1 || index === 2
         studio.stageView = index === 2
     }
-    Component.onCompleted: refreshInsets()
+    Component.onCompleted: {
+        refreshInsets()
+        if (recoveryState.pending) Qt.callLater(function() { recoveryDialog.open() })
+    }
     onWidthChanged: refreshInsets()
     onHeightChanged: refreshInsets()
     Timer { interval: 250; running: appWindow.phone && appWindow.visible; repeat: true; onTriggered: appWindow.refreshInsets() }
@@ -99,6 +107,66 @@ ApplicationWindow {
         onTriggered: appWindow.splashVisible = false
     }
 
+    Dialog {
+        id: recoveryDialog
+        objectName: "phantomRecoveryDialog"
+        title: "Previous session recovery"
+        parent: Overlay.overlay
+        modal: true
+        closePolicy: Popup.NoAutoClose
+        width: Math.min(520, Math.max(1, appWindow.safeWidth - 16))
+        height: Math.min(480, Math.max(1, appWindow.safeHeight - 16))
+        x: appWindow.mobileLeftInset + (appWindow.safeWidth-width)/2
+        y: appWindow.mobileTopInset + (appWindow.safeHeight-height)/2
+        contentItem: ColumnLayout {
+            spacing: 8
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: appWindow.recoveryState.status || "Last local recovery report. Nothing is sent automatically."
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                TextArea {
+                    readOnly: true
+                    wrapMode: TextEdit.Wrap
+                    text: appWindow.recoveryState.report || "No report available."
+                }
+            }
+            GridLayout {
+                Layout.fillWidth: true
+                columns: 2
+                Button {
+                    Layout.fillWidth: true
+                    text: "Restore paused"
+                    enabled: appWindow.recoveryState.canRestore && !appWindow.recoveryState.busy
+                    onClicked: studio.restoreRecovery()
+                }
+                Button {
+                    Layout.fillWidth: true
+                    text: "Discard checkpoint"
+                    enabled: appWindow.recoveryState.pending && !appWindow.recoveryState.busy
+                    onClicked: studio.discardRecovery()
+                }
+                Button {
+                    Layout.fillWidth: true
+                    text: "Copy local report"
+                    enabled: !!appWindow.recoveryState.report
+                    onClicked: studio.copyRecoveryReport()
+                }
+                Button {
+                    Layout.fillWidth: true
+                    text: appWindow.recoveryState.busy ? "Cancel restore" : (appWindow.recoveryState.pending ? "Keep for later" : "Done")
+                    onClicked: {
+                        if (appWindow.recoveryState.busy) studio.cancelRecoveryRestore()
+                        else recoveryDialog.close()
+                    }
+                }
+            }
+        }
+    }
     Library {
         id: library
         objectName: "phantomLibraryDrawer"
@@ -158,6 +226,7 @@ ApplicationWindow {
         MenuSeparator {}
         StudioMenuItem { text: studio.emergencyMicMute ? "MIC MUTED" : "MIC MUTE"; enabled: !appWindow.remoteController; onTriggered: studio.emergencyMicMute = !studio.emergencyMicMute }
         StudioMenuItem { text: studio.safeMode ? "SAFE: ON" : "SAFE MODE"; enabled: !appWindow.remoteController; onTriggered: studio.safeMode = !studio.safeMode }
+        StudioMenuItem { text: "Session recovery"; enabled: appWindow.recoveryState.pending || !!appWindow.recoveryState.report; onTriggered: recoveryDialog.open() }
         StudioMenuItem { text: "About"; onTriggered: aboutDialog.open() }
     }
 

@@ -1,5 +1,7 @@
 #pragma once
 #include "media.hpp"
+#include "session_recovery.hpp"
+#include <QElapsedTimer>
 #include "audio_output_adapter.hpp"
 #include "phantom_link.hpp"
 #include "vocal_advisor.hpp"
@@ -303,6 +305,13 @@ public:
   Q_INVOKABLE void preparePrivateRecordingExport(const QString& path);
   Q_INVOKABLE void savePreparedRecording(const QString& path,const QUrl& destination);
   Q_INVOKABLE QVariantMap diagnosticsMap() const;
+  // Explicit, offline recovery. The main entry point owns the private store.
+  void attachRecovery(SessionRecovery* recovery);
+  Q_INVOKABLE QVariantMap recoveryInfo() const;
+  Q_INVOKABLE bool restoreRecovery();
+  Q_INVOKABLE void cancelRecoveryRestore();
+  Q_INVOKABLE bool discardRecovery();
+  Q_INVOKABLE bool copyRecoveryReport();
   Q_INVOKABLE QVariantMap hardwareCapsMap() const;
 
   // ---- Native MIDI Controller & MIDI Learn API ----
@@ -327,6 +336,7 @@ public:
 
 signals:
   void problem(const QString& message);
+  void recoveryChanged();
   void changed();
   void loaded(int deck);
   void catalogChanged();
@@ -414,6 +424,21 @@ private:
   std::array<std::atomic_uint,4> generation_{};
   friend class ::DjFilaQtIntegrationTests;
   std::array<std::shared_ptr<Media>,4> sources_;
+
+  SessionRecovery* recovery_{nullptr};
+  bool recoveryRestoring_{}, recoveryOpening_{}, recoveryFailed_{};
+  QString recoveryStatus_;
+  QElapsedTimer recoveryClock_, recoveryCheckpointClock_;
+  std::array<unsigned,4> recoveryGeneration_{};
+  std::array<bool,4> recoveryWaiting_{}, recoveryApplied_{};
+  std::array<double,4> recoveryTargets_{};
+  int recoveryLastTempoDeck_{-1};
+  double recoveryLastTempoRate_{1.0};
+  QVariantList recoveryDecks() const;
+  QVariantMap recoveryDiagnostics() const;
+  void checkpointRecovery();
+  void pollRecovery();
+  void recoveryLoaded(int id,unsigned generation,bool ok);
 
   QStringList mixQueue_;
   QString mixStatus_;

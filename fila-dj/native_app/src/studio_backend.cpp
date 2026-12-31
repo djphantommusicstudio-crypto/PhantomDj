@@ -482,6 +482,7 @@ StudioBackend::StudioBackend(QObject* parent)
 
 StudioBackend::~StudioBackend() {
   phantomStartupTrace("backend: destructor begin");
+  checkpointRecovery();
   for (auto& generation : generation_) ++generation; // Cancel queued imports before joining the workers.
   stopTransitionPreview();
   stopMultitrackRecording();
@@ -896,6 +897,7 @@ void StudioBackend::saveCues(int id,const RealtimeDeckSnapshot* stateOverride) {
 
 bool StudioBackend::openTrack(int id, const QString& file) {
   if (id<0 || id>=4 || linkClientRequested_ || link_.status().value("role") == QLatin1String("client")) return false;
+  if (recoveryRestoring_ && !recoveryOpening_) cancelRecoveryRestore();
   const bool safImport = PlatformAudioSession::isAndroidPlatform() && file.startsWith(QLatin1String("content://"));
   QString displayName, resolveError;
   // Desktop paths retain their synchronous existence check. Android document
@@ -927,6 +929,7 @@ bool StudioBackend::openTrack(int id, const QString& file) {
       QMetaObject::invokeMethod(this,[this,id,gen,importError] {
         if (gen!=generation_[id]) return;
         if (mixLoading_==id) endAutomix("Queued track unavailable");
+        recoveryLoaded(id,gen,false);
         emit problem(importError.isEmpty() ? QStringLiteral("Cannot import the selected audio document.") : importError);
       },Qt::QueuedConnection);
       return;
@@ -944,7 +947,7 @@ bool StudioBackend::openTrack(int id, const QString& file) {
     QMetaObject::invokeMethod(this,[this,id,src,gen,ok,analysis,path,displayName,safImport,file] {
       if (gen!=generation_[id] || linkClientRequested_ || link_.status().value("role") == QLatin1String("client")) return;
       if (!ok && mixLoading_==id) endAutomix("Queued track unavailable");
-      if (!ok) { emit problem("Decode failed. Check file and local FFmpeg tools: "+path); return; }
+      if (!ok) { recoveryLoaded(id,gen,false); emit problem("Decode failed. Check file and local FFmpeg tools: "+path); return; }
       auto& meta=deckMeta_[id];
       meta.path=path;
       meta.name=src->tags.value("title").toString().trimmed();
@@ -1028,6 +1031,7 @@ bool StudioBackend::openTrack(int id, const QString& file) {
       });
       emit catalogChanged();
       if (mixLoading_==id) mixLoading_=-1;
+      recoveryLoaded(id,gen,true);
       emit loaded(id);
       emit changed();
     },Qt::QueuedConnection);
@@ -1384,6 +1388,7 @@ bool StudioBackend::submitControl(const AudioControlCommand& cmd) {
 }
 
 void StudioBackend::action(int deckIdx, int op) {
+  if (recoveryRestoring_) cancelRecoveryRestore();
   if (deckIdx < 0 || deckIdx >= 4) return;
   const auto linkStatus = link_.status();
   if (linkClientRequested_ || linkStatus.value("role") == QLatin1String("client")) {
@@ -1491,6 +1496,7 @@ QVariantMap StudioBackend::state(int deckIdx) const {
 
 void StudioBackend::perform(const QVariantMap& cmd) {
   if (controlsLocked_) return;
+  if (recoveryRestoring_) cancelRecoveryRestore();
   const int id = cmd.value(QStringLiteral("id")).toInt();
   const QString op = cmd.value(QStringLiteral("op")).toString();
   const int k = cmd.value(QStringLiteral("k")).toInt();
@@ -1563,7 +1569,11 @@ void StudioBackend::perform(const QVariantMap& cmd) {
     if(submitControl({AudioControlOp::Play,id,0,0,0,0,wantPlay}) && wantPlay && !d.playing && d.stream)
       updateTrack(deckMeta_[id].path,"play",true);
   } else if(op=="seek")submitControl({AudioControlOp::SeekFraction,id,v});
-  else if(op=="tempo")submitControl({AudioControlOp::Rate,id,v});
+  else if(op=="tempo") {
+    recoveryLastTempoDeck_=id;
+    recoveryLastTempoRate_=std::clamp(v,0.5,2.0);
+    submitControl({AudioControlOp::Rate,id,v});
+  }
   else if(op=="trim")submitControl({AudioControlOp::Trim,id,v});
   else if(op=="filter")submitControl({AudioControlOp::Filter,id,v});
   else if(op=="keyLock")submitControl({AudioControlOp::KeyLock,id,0,0,0,0,v>=0.5});

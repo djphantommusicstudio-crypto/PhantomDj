@@ -1,6 +1,8 @@
 package org.filadj.studio;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -44,6 +46,37 @@ public final class PhantomBridge {
     private static final int BECOMING_NOISY = 2;
 
     private PhantomBridge() {}
+
+    // Optional OS metadata for our own previous process. No broad log access,
+    // private descriptions, raw tombstones, permission requests or network.
+    public static String previousExitReason(int pid, long started) {
+        if (Build.VERSION.SDK_INT < 30 || pid <= 0 || started <= 0) return "";
+        final Activity act = PhantomActivity.activity();
+        if (act == null) return "";
+        try {
+            ActivityManager manager = (ActivityManager) act.getSystemService(Context.ACTIVITY_SERVICE);
+            if (manager == null) return "";
+            for (ApplicationExitInfo info : manager.getHistoricalProcessExitReasons(
+                    act.getPackageName(), pid, 5)) {
+                if (info.getPid() != pid || info.getTimestamp() < started) continue;
+                String reason;
+                switch (info.getReason()) {
+                    case ApplicationExitInfo.REASON_CRASH_NATIVE: reason = "native crash"; break;
+                    case ApplicationExitInfo.REASON_CRASH: reason = "managed crash"; break;
+                    case ApplicationExitInfo.REASON_ANR: reason = "application not responding"; break;
+                    case ApplicationExitInfo.REASON_LOW_MEMORY: reason = "low-memory kill"; break;
+                    case ApplicationExitInfo.REASON_USER_REQUESTED: reason = "user-requested stop"; break;
+                    case ApplicationExitInfo.REASON_EXIT_SELF: reason = "process exited"; break;
+                    case ApplicationExitInfo.REASON_SIGNALED: reason = "process signaled"; break;
+                    default: reason = "other OS exit reason " + info.getReason(); break;
+                }
+                return reason + " (status " + info.getStatus() + ")";
+            }
+        } catch (RuntimeException ignored) {
+            // History is best effort and may have been evicted by the OS.
+        }
+        return "";
+    }
 
     public static String queryDisplayName(String uriString) {
         Activity act = PhantomActivity.activity();
