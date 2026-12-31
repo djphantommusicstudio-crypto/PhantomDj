@@ -100,9 +100,10 @@ ApplicationWindow {
     ToolTip { id: notice; timeout: 5000; width: Math.min(420, appWindow.width); x: 8; y: 48 }
 
     header: ToolBar {
+        visible: appWindow.activeWorkspace !== 0
         y: appWindow.mobileTopInset
         width: parent ? parent.width : appWindow.width
-        implicitHeight: 54
+        implicitHeight: visible ? 54 : 0
         background: Rectangle { color: "#111422"; border.color: "#252B42" }
         RowLayout {
             anchors.fill: parent
@@ -212,11 +213,14 @@ ApplicationWindow {
                     // Distinct Deck A cyan & Deck B amber identities, Deck C violet, Deck D emerald
                     property var colors: ["#20D8FF", "#FF982E", "#9B6DFF", "#32E2A0"]
                 }
-                PhantomPerformance {
+                // Use the original Phantom Live interface shown in the approved reference screenshots.
+                // It owns the mirrored A/B layout, portrait behavior, waveform arena, platters,
+                // transport controls, hot-cue pads, and bottom mixer tray.
+                Live {
                     anchors.fill: parent
                     prefs: djPrefs
-                    onOpenLibrary: library.open()
-                    onOpenLink: appWindow.activeWorkspace = 7
+                    onDesk: appWindow.activeWorkspace = 0
+                    onLink: appWindow.activeWorkspace = 7
                 }
             }
 
