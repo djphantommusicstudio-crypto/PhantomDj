@@ -375,7 +375,14 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(!studioMenu->property("opened").toBool(), 1500);
     // Original platter holds at zero velocity after a move when the pointer
     // stops, then releases exactly once. Keepalive samples never release it.
-    auto* wheel = window->findChild<QQuickItem*>(QStringLiteral("phantomPlatter0"));
+    // Repeater delegates are visual children but need not be QObject children.
+    auto findVisual = [](auto&& self, QQuickItem* item, const QString& name) -> QQuickItem* {
+      if (!item) return nullptr;
+      if (item->objectName()==name) return item;
+      for (auto* child : item->childItems()) if (auto* found=self(self,child,name)) return found;
+      return nullptr;
+    };
+    auto* wheel = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomPlatter0"));
     QVERIFY(wheel);
     QSignalSpy gestures(wheel, SIGNAL(gesture(double,double,bool)));
     QVERIFY(gestures.isValid());

@@ -70,7 +70,7 @@ Drawer {
         x: 12
         y: 12
         width: Math.max(0,midiScroll.availableWidth - 24)
-        height: Math.max(implicitHeight,midiScroll.availableHeight - 24)
+        height: implicitHeight
         spacing: 10
 
         RowLayout {
@@ -237,7 +237,7 @@ Drawer {
 
         ListView {
             Layout.fillWidth: true
-            Layout.fillHeight: true
+            Layout.preferredHeight: 160
             Layout.minimumHeight: 120
             clip: true
             spacing: 4
