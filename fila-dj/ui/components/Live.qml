@@ -23,18 +23,23 @@ Rectangle {
     readonly property var emptyTrack: ({name:"", key:"", wave:"", smallWave:"", cover:"", count:0,
         frame:0, rate:48000, speed:1, bpm:0, beatFrame:0, playing:false, cues:[],
         cueMask:0, keyLock:false, pfl:false, loop:false, peak:0, syncState:0, syncLabel:"Off"})
+    // Publish both decks together. Repeater.itemAt() is not a QML notify
+    // property, so a binding evaluated before delegate creation can stay
+    // attached to an empty object indefinitely.
+    property var deckSnapshots: [emptyTrack, emptyTrack]
     // Match the native engine's deck ownership, not the obsolete assignment=19 constant.
     function deckAllowed(i){ return ready && (!remote || !!(Number(session.deckMask) & (1 << i))) }
     function refreshState(){
         if(!strips || !cross || !library) return
         liveView.session = studio.linkState()
         liveView.remoteState = liveView.remote && liveView.session.state === 4 ? studio.linkRemoteState() : ({})
+        const next = []
         for(let i=0; i<2; ++i){
-            const item = strips.itemAt(i)
-            if(item) item.track = liveView.remote ?
+            next.push(liveView.remote ?
                 (liveView.ready && liveView.remoteState.decks[i] ? liveView.remoteState.decks[i] : liveView.emptyTrack)
-                : studio.state(i)
+                : studio.state(i))
         }
+        liveView.deckSnapshots = next
         if(!cross.pressed && liveView.ready) cross.value = liveView.value(0)
         if(library.opened && liveView.remote && !liveView.libraryAllowed && library.rows.length) library.rows = []
     }
@@ -76,7 +81,7 @@ Rectangle {
     function sendWheel(i,frame,bend,drag){
         if(deckAllowed(i)) studio.perform({op:"wheel",id:i,value:frame,bend:bend,drag:drag})
     }
-    function deckTrack(i){ return strips.itemAt(i) ? strips.itemAt(i).track : emptyTrack }
+    function deckTrack(i){ return deckSnapshots[i] || emptyTrack }
     function isSynced(i){ return Number(deckTrack(i).syncState || 0) >= 2 }
     function syncLabel(i){ const st=Number(deckTrack(i).syncState||0); return st===3 ? "PHRASE" : st===2 ? "BEAT" : st===1 ? "BPM" : "SYNC" }
     function camelotCode(key){
@@ -264,7 +269,7 @@ Rectangle {
             objectName: "phantomWaveA"
             x: 0; y: 0; width: parent.width; height: (parent.height - 8) / 2
             deckId: 0
-            dataNow: strips.count > 0 ? strips.itemAt(0).track : ({})
+            dataNow: liveView.deckSnapshots[0]
             MouseArea {
                 anchors.fill: parent
                 enabled: liveView.deckAllowed(0)
@@ -292,7 +297,7 @@ Rectangle {
                 // XOR cancels when synced decks advance by the same amount.
                 // Independent frame/grid keys keep the seam live in that case.
                 readonly property string paintKey: {
-                    const a = liveView.deckTrack(0), b = liveView.deckTrack(1)
+                    const a = liveView.deckSnapshots[0], b = liveView.deckSnapshots[1]
                     return [Math.floor((a.frame || 0)/256), a.count, a.rate, a.speed, a.bpm, a.beatFrame,
                             Math.floor((b.frame || 0)/256), b.count, b.rate, b.speed, b.bpm, b.beatFrame,
                             liveView.zoom].join("|")
@@ -305,9 +310,7 @@ Rectangle {
                     let c = getContext("2d")
                     c.clearRect(0, 0, width, height)
                     for(let dIdx = 0; dIdx < 2; dIdx++){
-                        let item = strips.itemAt(dIdx)
-                        if(!item) continue
-                        let t = item.track
+                        let t = liveView.deckSnapshots[dIdx]
                         if(!t || !t.count || !t.bpm) continue
                         let span = 10 * t.rate * t.speed / liveView.zoom
                         let start = t.frame - span / 2
@@ -329,7 +332,7 @@ Rectangle {
             id: waveB
             x: 0; y: (parent.height + 8) / 2; width: parent.width; height: (parent.height - 8) / 2
             deckId: 1
-            dataNow: strips.count > 1 ? strips.itemAt(1).track : ({})
+            dataNow: liveView.deckSnapshots[1]
             MouseArea {
                 anchors.fill: parent
                 enabled: liveView.deckAllowed(1)
@@ -370,7 +373,7 @@ Rectangle {
         Item {
             id: d
             required property int index
-            property var track: liveView.remote ? liveView.emptyTrack : studio.state(index)
+            property var track: liveView.deckSnapshots[index]
             property color ink: liveView.prefs.colors[index]
             property int mode: 0 // 0=Hot Cues, 1=Loops, 2=Jump, 3=Pad FX, 4=Sampler
             property var labels: studio.screenValue("liveLabels"+index, ["Intro","Build","Drop","Break","Outro","Cue 6","Cue 7","Cue 8"])
