@@ -191,12 +191,13 @@ if(WIN32)
   )
 endif()
 if(ANDROID)
+  set(PHANTOM_ANDROID_VERSION_CODE 109 CACHE STRING "Android package version code")
   set_target_properties(djfila_studio PROPERTIES
     QT_ANDROID_PACKAGE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/android"
     QT_ANDROID_MIN_SDK_VERSION 28
     QT_ANDROID_TARGET_SDK_VERSION 35
     QT_ANDROID_ABIS "arm64-v8a"
-    QT_ANDROID_VERSION_CODE 109
+    QT_ANDROID_VERSION_CODE "${PHANTOM_ANDROID_VERSION_CODE}"
     QT_ANDROID_VERSION_NAME "${PROJECT_VERSION}"
   )
   # Bundle cross-compiled Android arm64-v8a shared libraries (never host Linux libs)

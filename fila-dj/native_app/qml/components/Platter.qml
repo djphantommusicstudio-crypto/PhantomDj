@@ -159,18 +159,89 @@ Item {
             }
         }
 
-        MouseArea {
+        MultiPointTouchArea {
+            id: touchWheel
             anchors.fill: parent
+            enabled: Qt.platform.os === "android"
+            mouseEnabled: false
+            minimumTouchPoints: 1
+            maximumTouchPoints: 1
+            touchPoints: [TouchPoint { id: platterFinger }]
             property real lastX: 0
-            onPressed: m => { lastX = m.x; root.gesture(0, 0, true) }
+            property bool dragging: false
+            property bool movedSinceTick: false
+            function releaseGesture() {
+                if (!dragging) return
+                dragging = false
+                root.gesture(0, 0.0, false)
+            }
+            onPressed: {
+                lastX = platterFinger.x
+                movedSinceTick = false
+                dragging = true
+                root.gesture(0, 0, true)
+            }
+            onUpdated: {
+                if (!dragging || !platterFinger.pressed) return
+                movedSinceTick = true
+                const vel = Math.max(-3.0, Math.min(3.0, (platterFinger.x - lastX) * 0.08))
+                lastX = platterFinger.x
+                root.gesture(0, vel, true)
+            }
+            onReleased: releaseGesture()
+            onCanceled: releaseGesture()
+            onEnabledChanged: if (!enabled) releaseGesture()
+            onVisibleChanged: if (!visible) releaseGesture()
+            // Keep a stationary touch at zero velocity, without releasing the
+            // deck or allowing the remote scratch watchdog to mistake it for
+            // a dead controller. Moving samples still come from touch events.
+            Timer {
+                interval: 30
+                repeat: true
+                running: touchWheel.dragging
+                onTriggered: {
+                    if (!touchWheel.dragging) return
+                    if (!touchWheel.movedSinceTick) root.gesture(0, 0.0, true)
+                    touchWheel.movedSinceTick = false
+                }
+            }
+        }
+
+        MouseArea {
+            id: mouseWheel
+            anchors.fill: parent
+            enabled: Qt.platform.os !== "android"
+            property real lastX: 0
+            property bool dragging: false
+            property bool movedSinceTick: false
+            function releaseGesture() {
+                if (!dragging) return
+                dragging = false
+                root.gesture(0, 0.0, false)
+            }
+            onPressed: m => { lastX = m.x; movedSinceTick = false; dragging = true; root.gesture(0, 0, true) }
             onPositionChanged: m => {
-                if (pressed) {
+                if (pressed && dragging) {
+                    movedSinceTick = true
                     const vel = Math.max(-3.0, Math.min(3.0, (m.x - lastX) * 0.08))
                     lastX = m.x
                     root.gesture(0, vel, true)
                 }
             }
-            onReleased: root.gesture(0, 1.0, false)
+            onReleased: releaseGesture()
+            onCanceled: releaseGesture()
+            onEnabledChanged: if(!enabled) releaseGesture()
+            onVisibleChanged: if(!visible) releaseGesture()
+            Timer {
+                interval: 30
+                repeat: true
+                running: mouseWheel.dragging
+                onTriggered: {
+                    if (!mouseWheel.dragging) return
+                    if (!mouseWheel.movedSinceTick) root.gesture(0, 0.0, true)
+                    mouseWheel.movedSinceTick = false
+                }
+            }
         }
     }
 }

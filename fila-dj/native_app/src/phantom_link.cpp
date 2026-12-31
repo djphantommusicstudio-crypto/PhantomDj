@@ -1227,11 +1227,16 @@ private:
           sendPeerEncrypted(peer, LinkMsgType::Error, {{"code", "ERR_MIXER_DENIED"}, {"message", "Mixer access disabled for this controller"}});
           return true;
         }
-        // Per-deck channel strip inside "level" (id 0..3) also checks deck ownership
-        const int id = obj.value("id").toInt(-1);
-        if (op == QLatin1String("level") && id >= 0 && id < 4 && (peer.deckMask & (1 << id)) == 0) {
-          sendPeerEncrypted(peer, LinkMsgType::Error, {{"code", "ERR_DECK_OWNED"}, {"deck", id}, {"message", "Deck mixer strip owned by another controller"}});
-          return true;
+        // Derive the controlled deck from the actual mixer channel, not its
+        // client-supplied id. Older controls may use id 4 for channel strips.
+        if (op == QLatin1String("level")) {
+          const int k = obj.value("k").toInt(-1);
+          if (k < 0 || k >= 18) return true;
+          const int deck = k >= 2 ? (k - 2) / 4 : -1;
+          if (deck >= 0 && (peer.deckMask & (1 << deck)) == 0) {
+            sendPeerEncrypted(peer, LinkMsgType::Error, {{"code", "ERR_DECK_OWNED"}, {"deck", deck}, {"message", "Deck mixer strip owned by another controller"}});
+            return true;
+          }
         }
       } else if (op != QLatin1String("sampler")) {
         const int deck = obj.value("id").toInt(-1);
@@ -1880,10 +1885,44 @@ PhantomLinkService::PhantomLinkService(const QString& sqlitePath, const QString&
 
   connect(worker_, &PhantomLinkWorker::snapshotReady, this, &PhantomLinkService::syncCachedSnapshot, Qt::QueuedConnection);
   connect(worker_, &PhantomLinkWorker::remoteStateReceived, this, [this](const QVariantMap& st) {
-    remoteStateCache_ = st;
-    emit remoteStateReceived(st);
+    if (statusCache_.value("role") != QLatin1String("client") ||
+        statusCache_.value("state").toInt() != static_cast<int>(LinkConnectionState::Connected)) return;
+    if (st.value("kind") == QLatin1String("delta")) {
+      // Deltas intentionally omit expensive waveforms and track metadata.
+      // Never replace the complete snapshot with a delta.
+      auto decks = remoteStateCache_.value("decks").toList();
+      if (remoteStateCache_.value("kind") != QLatin1String("snapshot") || decks.isEmpty()) return;
+      for (const auto& incoming : st.value("decks").toList()) {
+        const auto patch = incoming.toMap();
+        const int id = patch.value("id", -1).toInt();
+        if (id < 0 || id >= decks.size()) continue;
+        auto deck = decks[id].toMap();
+        for (auto it = patch.begin(); it != patch.end(); ++it) deck[it.key()] = it.value();
+        decks[id] = deck;
+      }
+      remoteStateCache_["decks"] = decks;
+      for (auto it = st.begin(); it != st.end(); ++it) {
+        if (it.key() != QLatin1String("kind") && it.key() != QLatin1String("decks"))
+          remoteStateCache_[it.key()] = it.value();
+      }
+      // Also accept legacy host deltas containing only master and crossfade.
+      if (!st.contains("mixer")) {
+        auto mixer = remoteStateCache_.value("mixer").toList();
+        if (mixer.size() >= 2) {
+          if (st.contains("crossfade")) mixer[0] = st.value("crossfade");
+          if (st.contains("master")) mixer[1] = st.value("master");
+          remoteStateCache_["mixer"] = mixer;
+        }
+      }
+    } else {
+      remoteStateCache_ = st;
+    }
+    emit remoteStateReceived(remoteStateCache_);
   }, Qt::QueuedConnection);
   connect(worker_, &PhantomLinkWorker::remoteLibraryReceived, this, [this](const QVariantList& items, int total) {
+    if (statusCache_.value("role") != QLatin1String("client") ||
+        statusCache_.value("state").toInt() != static_cast<int>(LinkConnectionState::Connected) ||
+        !statusCache_.value("allowLibrary").toBool()) return;
     remoteLibraryCache_ = items;
     emit remoteLibraryReceived(items, total);
   }, Qt::QueuedConnection);
@@ -1923,6 +1962,14 @@ void PhantomLinkService::syncCachedSnapshot(const QVariantMap& status,
                                             const QVariantList& trusted,
                                             const QVariantList& pending,
                                             const QVariantMap& latency) {
+  // Clear stale session data before a new pairing or while disconnected.
+  if (status.value("role") != QLatin1String("client") ||
+      status.value("state").toInt() != static_cast<int>(LinkConnectionState::Connected)) {
+    remoteStateCache_.clear();
+    remoteLibraryCache_.clear();
+  } else if (!status.value("allowLibrary").toBool()) {
+    remoteLibraryCache_.clear();
+  }
   statusCache_ = status;
   pairingCache_ = pairing;
   discoveredCache_ = discovered;

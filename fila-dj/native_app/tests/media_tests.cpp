@@ -1,7 +1,14 @@
 #include "media.hpp"
+#ifdef DJFILA_HAS_LIBAV
+#include "local_decoder.hpp"
+#endif
+#include <algorithm>
+#include <array>
+#include <vector>
 #include <QCoreApplication>
 #include <QTemporaryDir>
 #include <QProcess>
+#include <QStandardPaths>
 #include <QFile>
 #include <QDataStream>
 #include <cmath>
@@ -11,12 +18,51 @@ int main(int argc,char** argv) {
   QCoreApplication app(argc,argv);
   QTemporaryDir dir;
   if (!dir.isValid()) return 1;
+  const auto ffmpeg=QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+  if (ffmpeg.isEmpty()) { std::cerr<<"ffmpeg fixture generator is missing from PATH\n"; return 2; }
   for (QString ext:QStringList{"wav","mp3","flac","aac","m4a","ogg","opus","aiff"}) {
-    QString file=dir.filePath("音."+ext);
+    QString file=dir.filePath(QStringLiteral("\u97f3.")+ext);
     QStringList args={"-nostdin","-v","error","-f","lavfi","-i",
       "sine=frequency=437:duration=19:sample_rate=44100","-metadata","title=Fixture"};
     if (ext=="mp3") args << "-q:a" << "3";
-    if (QProcess::execute("ffmpeg",args<<file)) return 2;
+    QProcess generator;
+    generator.start(ffmpeg,args<<file);
+    if (!generator.waitForStarted() || !generator.waitForFinished(30000) ||
+        generator.exitStatus()!=QProcess::NormalExit || generator.exitCode()!=0) {
+      std::cerr<<"ffmpeg fixture failed ("<<ext.toStdString()<<"): "<<generator.errorString().toStdString()
+               <<" exit="<<generator.exitCode()<<" "<<generator.readAllStandardError().toStdString()<<"\n";
+      return 2;
+    }
+#ifdef DJFILA_HAS_LIBAV
+    if (ext=="flac") {
+      // Compare non-integer-grid random seeks to the same file decoded
+      // continuously from frame 0. No comparison to a separately generated
+      // waveform (whose starting filter transient can differ).
+      LocalDecoder sequential, random;
+      if (!sequential.open(file) || !random.open(file)) return 18;
+      constexpr int total=18*48000;
+      std::vector<float> reference(size_t(total)*2);
+      for (int pos=0;pos<total;) {
+        const int count=std::min(4096,total-pos);
+        if (sequential.read(pos,reference.data()+2*size_t(pos),count)!=count) return 19;
+        pos+=count;
+      }
+      std::array<float,2048> window{};
+      for (const int target:{17*48000+123,7*48000+229,14*48000+17,48000+13}) {
+        constexpr int count=1024;
+        if (random.read(target,window.data(),count)!=count) {
+          std::cerr<<"FLAC random seek could not read at "<<target<<"\n"; return 20;
+        }
+        for (int i=0;i<count*2;++i) {
+          const float expected=reference[2*size_t(target)+i];
+          if (!std::isfinite(window[i]) || std::abs(window[i]-expected)>0.001f) {
+            std::cerr<<"FLAC continuous/seek mismatch at "<<target<<" sample "<<i
+                     <<" got "<<window[i]<<" expected "<<expected<<"\n"; return 21;
+          }
+        }
+      }
+    }
+#endif
     Media media(file);
     std::cout<<ext.toStdString()<<std::endl;
     if (!media.prepare() || media.frames()<18*48000 || media.frames()>21*48000) return 3;

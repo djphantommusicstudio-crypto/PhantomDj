@@ -59,9 +59,18 @@ Drawer {
         border.width: 1
     }
 
-    ColumnLayout {
+    ScrollView {
+        id: midiScroll
         anchors.fill: parent
-        anchors.margins: 12
+        contentWidth: availableWidth
+        contentHeight: panelColumn.height + 24
+        clip: true
+        ColumnLayout {
+        id: panelColumn
+        x: 12
+        y: 12
+        width: Math.max(0,midiScroll.availableWidth - 24)
+        height: implicitHeight
         spacing: 10
 
         RowLayout {
@@ -94,7 +103,7 @@ Drawer {
         // Device selection
         GridLayout {
             Layout.fillWidth: true
-            columns: 2
+            columns: 3
             columnSpacing: 8
             rowSpacing: 6
 
@@ -105,11 +114,11 @@ Drawer {
                 model: midiDrawer.statusData.inputs || []
                 textRole: "name"
                 enabled: count > 0
-                onActivated: {
-                    if (currentIndex >= 0 && model[currentIndex]) {
-                        studio.connectMidiInput(model[currentIndex].id)
-                    }
-                }
+            }
+            Button {
+                text: midiDrawer.statusData.inputOpening ? "Opening…" : "Connect"
+                enabled: inBox.count > 0 && !midiDrawer.statusData.inputOpening
+                onClicked: if (inBox.currentIndex >= 0 && inBox.model[inBox.currentIndex]) studio.connectMidiInput(inBox.model[inBox.currentIndex].id)
             }
 
             Label { text: "MIDI Out (LED)"; color: "#B8C0D6"; font.pixelSize: 12 }
@@ -119,12 +128,36 @@ Drawer {
                 model: midiDrawer.statusData.outputs || []
                 textRole: "name"
                 enabled: count > 0
-                onActivated: {
-                    if (currentIndex >= 0 && model[currentIndex]) {
-                        studio.connectMidiOutput(model[currentIndex].id)
-                    }
-                }
             }
+            Button {
+                text: midiDrawer.statusData.outputOpening ? "Opening…" : "Connect"
+                enabled: outBox.count > 0 && !midiDrawer.statusData.outputOpening
+                onClicked: if (outBox.currentIndex >= 0 && outBox.model[outBox.currentIndex]) studio.connectMidiOutput(outBox.model[outBox.currentIndex].id)
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: "#B8C0D6"
+                text: "Input: " + (midiDrawer.statusData.inputOpening ? "opening" : midiDrawer.statusData.inputConnected ? (midiDrawer.statusData.inputName || "connected") : "disconnected")
+                    + "\nLED out: " + (midiDrawer.statusData.outputOpening ? "opening" : midiDrawer.statusData.outputConnected ? (midiDrawer.statusData.outputName || "connected") : "disconnected")
+            }
+            Button {
+                text: "Disconnect"
+                enabled: !!(midiDrawer.statusData.inputOpening || midiDrawer.statusData.outputOpening || midiDrawer.statusData.inputConnected || midiDrawer.statusData.outputConnected)
+                onClicked: studio.disconnectMidi()
+            }
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: !!(midiDrawer.statusData.inputError || midiDrawer.statusData.outputError || midiDrawer.statusData.droppedPackets)
+            wrapMode: Text.Wrap
+            color: "#FBBF24"
+            text: [midiDrawer.statusData.inputError || "",midiDrawer.statusData.outputError || "",
+                midiDrawer.statusData.droppedPackets ? ("Dropped MIDI packets: " + midiDrawer.statusData.droppedPackets) : ""].filter(s => s.length > 0).join("\n")
         }
 
         Label {
@@ -204,7 +237,7 @@ Drawer {
 
         ListView {
             Layout.fillWidth: true
-            Layout.fillHeight: true
+            Layout.preferredHeight: 160
             Layout.minimumHeight: 120
             clip: true
             spacing: 4
@@ -272,6 +305,7 @@ Drawer {
                 font.pixelSize: 11
                 elide: Text.ElideRight
             }
+        }
         }
     }
 }

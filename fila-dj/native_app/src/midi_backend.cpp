@@ -5,6 +5,12 @@
 #include <QMetaObject>
 #include <QStandardPaths>
 #include <QUrl>
+#include <QTimer>
+#ifdef Q_OS_ANDROID
+#include <QJniEnvironment>
+#include <QJniObject>
+#include <QJsonDocument>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -12,6 +18,20 @@
 namespace djfila {
 
 namespace {
+#ifdef Q_OS_ANDROID
+constexpr auto kAndroidMidiBridge="org/filadj/studio/PhantomMidiBridge";
+
+QVariantMap androidMidiState() {
+  const auto json=QJniObject::callStaticObjectMethod(
+      kAndroidMidiBridge,"snapshot","()Ljava/lang/String;");
+  if (json.isValid()) {
+    const auto parsed=QJsonDocument::fromJson(json.toString().toUtf8());
+    if (parsed.isObject()) return parsed.toVariant().toMap();
+  }
+  return QVariantMap{{"available",false},{"inputs",QVariantList{}},{"outputs",QVariantList{}},
+                     {"inputError",QStringLiteral("Android MIDI service unavailable.")}};
+}
+#endif
 
 int parseDeckPrefix(const QString& target, QString& restOut) {
   if (target.startsWith(QLatin1String("deckA."))) { restOut = target.mid(6); return 0; }
@@ -36,7 +56,8 @@ void StudioBackend::initMidi() {
   }
 
   midi_.setControlCallback([this](const MidiControlEvent& ev) {
-    // Dispatch onto Qt object thread so winmm/OS MIDI callbacks never touch QObject state unsafely
+    // Dispatch onto Qt object thread; hardware packets have already left
+    // the WinMM callback by the time they reach this callback.
     QMetaObject::invokeMethod(this, [this, ev]() {
       handleMidiControl(ev);
     }, Qt::AutoConnection);
@@ -54,6 +75,73 @@ void StudioBackend::initMidi() {
       emit midiUpdated();
     }, Qt::AutoConnection);
   });
+#ifdef Q_OS_WIN
+  // Native WinMM callbacks only queue packets; drain on the owning Qt thread.
+  auto* inputPoll=new QTimer(this);
+  inputPoll->setTimerType(Qt::PreciseTimer);
+  connect(inputPoll,&QTimer::timeout,this,[this] { midi_.pollHardwareInput(); });
+  inputPoll->start(4);
+
+  auto* devicePoll=new QTimer(this);
+  connect(devicePoll,&QTimer::timeout,this,[this] {
+    const auto before=midiStatus();
+    midi_.refreshDevices();
+    if (before!=midiStatus()) {
+      if (before.value("inputConnected").toBool() && !midi_.hasOpenInput())
+        disconnectMidi();
+      else emit midiUpdated();
+    }
+  });
+  devicePoll->start(1000);
+#elif defined(Q_OS_ANDROID)
+  QJniObject::callStaticMethod<jboolean>(kAndroidMidiBridge,"initialize","()Z");
+  midiAndroidState_=androidMidiState();
+  midi_.setPlatformSendCallback([](uint8_t status,uint8_t data1,uint8_t data2) {
+    return QJniObject::callStaticMethod<jboolean>(kAndroidMidiBridge,"sendShort","(III)Z",
+        static_cast<jint>(status),static_cast<jint>(data1),static_cast<jint>(data2))==JNI_TRUE;
+  });
+
+  auto* inputPoll=new QTimer(this);
+  inputPoll->setTimerType(Qt::PreciseTimer);
+  connect(inputPoll,&QTimer::timeout,this,[this] {
+    if (!midiAndroidState_.value("inputConnected").toBool() &&
+        !midiAndroidState_.value("inputOpening").toBool()) return;
+    const auto packets=QJniObject::callStaticObjectMethod(kAndroidMidiBridge,"drainInput","()[I");
+    if (!packets.isValid()) return;
+    QJniEnvironment env;
+    const auto array=packets.object<jintArray>();
+    if (!array) return;
+    const auto n=std::min<jsize>(env->GetArrayLength(array),256);
+    if (n<=0) return;
+    std::array<jint,256> bytes{};
+    env->GetIntArrayRegion(array,0,n,bytes.data());
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
+    const auto name=midiAndroidState_.value("inputName",QStringLiteral("Android MIDI")).toString().toStdString();
+    for (jsize i=0;i<n;++i) {
+      const auto packed=static_cast<std::uint32_t>(bytes[i]);
+      midi_.processIncomingMessage(static_cast<uint8_t>(packed&0xffu),
+          static_cast<uint8_t>((packed>>8)&0x7fu),static_cast<uint8_t>((packed>>16)&0x7fu),name);
+    }
+  });
+  inputPoll->start(4);
+
+  auto* devicePoll=new QTimer(this);
+  connect(devicePoll,&QTimer::timeout,this,[this] {
+    const auto next=androidMidiState();
+    if (next==midiAndroidState_) return;
+    const bool lostInput=midiAndroidState_.value("inputConnected").toBool() &&
+                         !next.value("inputConnected").toBool();
+    midiAndroidState_=next;
+    if (lostInput) releaseMidiJogs();
+    emit midiUpdated();
+  });
+  devicePoll->start(250);
+
+  // Java never holds a native pointer; queued opens are invalidated at shutdown.
+  connect(this,&QObject::destroyed,[] {
+    QJniObject::callStaticMethod<void>(kAndroidMidiBridge,"shutdown","()V");
+  });
+#endif
 }
 
 void StudioBackend::handleMidiControl(const MidiControlEvent& ev) {
@@ -61,11 +149,11 @@ void StudioBackend::handleMidiControl(const MidiControlEvent& ev) {
   const double v = std::clamp(static_cast<double>(ev.normalizedValue), 0.0, 1.0);
 
   if (target == QLatin1String("mixer.crossfader")) {
-    perform({{QStringLiteral("op"), QStringLiteral("level")}, {QStringLiteral("k"), 0}, {QStringLiteral("value"), v}});
+    perform({{QStringLiteral("id"), 4}, {QStringLiteral("op"), QStringLiteral("level")}, {QStringLiteral("k"), 0}, {QStringLiteral("value"), v}});
     return;
   }
   if (target == QLatin1String("mixer.master")) {
-    perform({{QStringLiteral("op"), QStringLiteral("level")}, {QStringLiteral("k"), 1}, {QStringLiteral("value"), v}});
+    perform({{QStringLiteral("id"), 4}, {QStringLiteral("op"), QStringLiteral("level")}, {QStringLiteral("k"), 1}, {QStringLiteral("value"), v}});
     return;
   }
   if (target == QLatin1String("talkover.toggle")) {
@@ -100,19 +188,20 @@ void StudioBackend::handleMidiControl(const MidiControlEvent& ev) {
     if (ev.pressed) {
       const bool nowPlaying = !state(deck).value(QStringLiteral("playing")).toBool();
       perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("play")}, {QStringLiteral("value"), nowPlaying ? 1 : 0}});
-      midi_.sendLedFeedback(ev.target, nowPlaying);
+      midi_.sendLedFeedback(ev.target, state(deck).value(QStringLiteral("playing")).toBool());
     }
     return;
   }
   if (action == QLatin1String("cue")) {
-    perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("cue")}, {QStringLiteral("value"), ev.pressed ? 1 : 0}});
+    // Match the original Live UI's CUE behavior (hot-cue slot 1).
+    if (ev.pressed) perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("pad")}, {QStringLiteral("k"), 0}});
     midi_.sendLedFeedback(ev.target, ev.pressed);
     return;
   }
   if (action == QLatin1String("sync")) {
     if (ev.pressed) {
-      perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("sync")}, {QStringLiteral("value"), 1}});
-      midi_.sendLedFeedback(ev.target, true);
+      perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("match")}, {QStringLiteral("value"), 1}});
+      midi_.sendLedFeedback(ev.target, state(deck).value(QStringLiteral("syncState")).toInt()>=2);
     }
     return;
   }
@@ -121,25 +210,33 @@ void StudioBackend::handleMidiControl(const MidiControlEvent& ev) {
     if (std::abs(vel) > 1e-4) {
       perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("wheel")},
                {QStringLiteral("drag"), true}, {QStringLiteral("bend"), vel}});
-      perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("wheel")},
-               {QStringLiteral("drag"), false}, {QStringLiteral("bend"), 0.0}});
+      // An immediate release in the same call used to cancel the jog before
+      // the audio thread observed it. Hold for a bounded interval between ticks.
+      const auto generation=++midiJogGeneration_[deck];
+      midiJogActive_[deck]=true;
+      QTimer::singleShot(45,this,[this,deck,generation] {
+        if (midiJogGeneration_[deck]!=generation) return;
+        midiJogActive_[deck]=false;
+        perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("wheel")},
+                 {QStringLiteral("drag"), false}, {QStringLiteral("bend"), 0.0}});
+      });
     }
     return;
   }
   if (action == QLatin1String("volume")) {
-    perform({{QStringLiteral("op"), QStringLiteral("level")}, {QStringLiteral("k"), 2 + deck * 4}, {QStringLiteral("value"), v}});
+    perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("level")}, {QStringLiteral("k"), 2 + deck * 4}, {QStringLiteral("value"), v}});
     return;
   }
   if (action == QLatin1String("eqLow")) {
-    perform({{QStringLiteral("op"), QStringLiteral("level")}, {QStringLiteral("k"), 2 + deck * 4 + 1}, {QStringLiteral("value"), v * 2.0}});
+    perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("level")}, {QStringLiteral("k"), 2 + deck * 4 + 1}, {QStringLiteral("value"), v * 2.0}});
     return;
   }
   if (action == QLatin1String("eqMid")) {
-    perform({{QStringLiteral("op"), QStringLiteral("level")}, {QStringLiteral("k"), 2 + deck * 4 + 2}, {QStringLiteral("value"), v * 2.0}});
+    perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("level")}, {QStringLiteral("k"), 2 + deck * 4 + 2}, {QStringLiteral("value"), v * 2.0}});
     return;
   }
   if (action == QLatin1String("eqHigh")) {
-    perform({{QStringLiteral("op"), QStringLiteral("level")}, {QStringLiteral("k"), 2 + deck * 4 + 3}, {QStringLiteral("value"), v * 2.0}});
+    perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("level")}, {QStringLiteral("k"), 2 + deck * 4 + 3}, {QStringLiteral("value"), v * 2.0}});
     return;
   }
   if (action == QLatin1String("filter")) {
@@ -148,7 +245,7 @@ void StudioBackend::handleMidiControl(const MidiControlEvent& ev) {
   }
   if (action == QLatin1String("tempo")) {
     // Map 0..1 fader to -8%..+8% pitch/tempo range (0.92..1.08)
-    perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("rate")}, {QStringLiteral("value"), 0.92 + v * 0.16}});
+    perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("tempo")}, {QStringLiteral("value"), 0.92 + v * 0.16}});
     return;
   }
   if (action.startsWith(QLatin1String("pad")) && ev.pressed) {
@@ -162,6 +259,12 @@ void StudioBackend::handleMidiControl(const MidiControlEvent& ev) {
 }
 
 QVariantMap StudioBackend::midiStatus() const {
+  QVariantMap status;
+#ifdef Q_OS_ANDROID
+  status=midiAndroidState_;
+  status["backend"]=midiAndroidState_.value("available").toBool()
+      ? QStringLiteral("Android MidiManager (USB MIDI 1.0)") : QStringLiteral("Android MIDI unavailable");
+#else
   QVariantList ins, outs;
   for (const auto& d : midi_.inputDevices()) {
     ins.append(QVariantMap{
@@ -177,39 +280,81 @@ QVariantMap StudioBackend::midiStatus() const {
       {QStringLiteral("connected"), d.connected}
     });
   }
-  const auto prof = midi_.activeProfile();
-  return QVariantMap{
-    {QStringLiteral("backend"), QString::fromStdString(midi_.backendName())},
-    {QStringLiteral("inputs"), ins},
-    {QStringLiteral("outputs"), outs},
-    {QStringLiteral("inputConnected"), midi_.hasOpenInput()},
-    {QStringLiteral("outputConnected"), midi_.hasOpenOutput()},
-    {QStringLiteral("learning"), midi_.isLearning()},
-    {QStringLiteral("learnTarget"), QString::fromStdString(midi_.learnTarget())},
-    {QStringLiteral("mappingCount"), static_cast<int>(prof.mappings.size())},
-    {QStringLiteral("profileName"), QString::fromStdString(prof.name)}
-  };
+  status["backend"]=QString::fromStdString(midi_.backendName());
+  status["inputs"]=ins;
+  status["outputs"]=outs;
+  status["inputConnected"]=midi_.hasOpenInput();
+  status["outputConnected"]=midi_.hasOpenOutput();
+#endif
+  const auto prof=midi_.activeProfile();
+  status["learning"]=midi_.isLearning();
+  status["learnTarget"]=QString::fromStdString(midi_.learnTarget());
+  status["mappingCount"]=static_cast<int>(prof.mappings.size());
+  status["profileName"]=QString::fromStdString(prof.name);
+  return status;
 }
 
 void StudioBackend::refreshMidiDevices() {
+#ifdef Q_OS_ANDROID
+  const auto next=androidMidiState();
+  if (midiAndroidState_.value("inputConnected").toBool() && !next.value("inputConnected").toBool())
+    releaseMidiJogs();
+  midiAndroidState_=next;
+#else
   midi_.refreshDevices();
+#endif
   emit midiUpdated();
 }
 
 bool StudioBackend::connectMidiInput(int deviceId) {
+#ifdef Q_OS_ANDROID
+  releaseMidiJogs();
+  const bool ok=QJniObject::callStaticMethod<jboolean>(kAndroidMidiBridge,"openInput","(I)Z",static_cast<jint>(deviceId));
+  refreshMidiDevices();
+  if (!ok) emit problem(midiAndroidState_.value("inputError",QStringLiteral("MIDI input unavailable.")).toString());
+#else
   const bool ok = midi_.openInputDevice(deviceId);
   emit midiUpdated();
+#endif
+  // Android true means the request was accepted; status changes to connected
+  // only after Java confirms the device and port opened successfully.
   return ok;
 }
 
 bool StudioBackend::connectMidiOutput(int deviceId) {
+#ifdef Q_OS_ANDROID
+  const bool ok=QJniObject::callStaticMethod<jboolean>(kAndroidMidiBridge,"openOutput","(I)Z",static_cast<jint>(deviceId));
+  refreshMidiDevices();
+  if (!ok) emit problem(midiAndroidState_.value("outputError",QStringLiteral("MIDI output unavailable.")).toString());
+#else
   const bool ok = midi_.openOutputDevice(deviceId);
   emit midiUpdated();
+#endif
   return ok;
 }
 
+void StudioBackend::releaseMidiJogs() {
+  for (int d=0;d<4;++d) {
+    ++midiJogGeneration_[d];
+    if (!midiJogActive_[d]) continue;
+    midiJogActive_[d]=false;
+    // Do not release another device's or a mouse/touch gesture.
+    if (link_.status().value("role") == QLatin1String("client")) {
+      perform({{"id",d},{"op","wheel"},{"drag",false},{"bend",0.0}});
+    } else if (engine_.deck(d).scratching) {
+      engine_.setDeckScratch(d,false,0.f);
+    }
+  }
+}
+
 void StudioBackend::disconnectMidi() {
+#ifdef Q_OS_ANDROID
+  QJniObject::callStaticMethod<void>(kAndroidMidiBridge,"closePorts","()V");
+  midiAndroidState_=androidMidiState();
+#else
   midi_.closeAllDevices();
+#endif
+  releaseMidiJogs();
   emit midiUpdated();
 }
 

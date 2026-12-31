@@ -1,14 +1,23 @@
 #include <QTimer>
 #include <chrono>
 #include "android_saf.hpp"
+#include "audio_device_policy.hpp"
+#include "mic_input_adapter.hpp"
 #include "track_profile.hpp"
 #include "overview.hpp"
 #include <QDirIterator>
 #include <QJsonDocument>
 #include "studio_backend.hpp"
+#include "startup_trace.hpp"
+#include "recording_export.hpp"
 
 #include <QAudioFormat>
+#include <QPointer>
 #include <QCoreApplication>
+#include <QGuiApplication>
+#ifdef Q_OS_ANDROID
+#include <QPermissions>
+#endif
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -49,13 +58,15 @@ EngineAudioIoDevice::EngineAudioIoDevice(
   }
 }
 
-void EngineAudioIoDevice::startStream(int frames,int channels) {
+void EngineAudioIoDevice::startStream(int frames,int channels,int sampleRate,DevicePcm sampleFormat) {
   channels_=std::clamp(channels/2,1,4)*2;
+  const int physicalChannels = channels == 1 ? 1 : channels_;
+  blockFrames_=std::clamp(frames,1,512);
+  if (!outputAdapter_.configure(sampleRate,channels_,physicalChannels,sampleFormat,blockFrames_)) return;
   for (int i = 0; i < 4; ++i) {
     routeBus_[i].store(i == 0 ? 1 : 0, std::memory_order_relaxed);
     routeLevel_[i].store(i == 0 ? 1.0f : 0.0f, std::memory_order_relaxed);
   }
-  blockFrames_=std::clamp(frames,1,512);
   if (!isOpen()) open(QIODevice::ReadOnly|QIODevice::Unbuffered);
 }
 
@@ -66,6 +77,29 @@ bool EngineAudioIoDevice::setPair(int pair,int bus,float level) {
   routeLevel_[pair].store(level, std::memory_order_relaxed);
   routeBus_[pair].store(bus, std::memory_order_release);
   return true;
+}
+
+int EngineAudioIoDevice::routeBus(int pair) const {
+  return pair>=0 && pair<channels_/2 ? routeBus_[pair].load(std::memory_order_acquire) : 0;
+}
+
+float EngineAudioIoDevice::routeLevel(int pair) const {
+  return pair>=0 && pair<channels_/2 ? routeLevel_[pair].load(std::memory_order_relaxed) : 0.f;
+}
+
+bool EngineAudioIoDevice::hasRoute(int bus) const {
+  if (!isOpen()) return false;
+  for (int pair=0;pair<channels_/2;++pair)
+    if (routeBus(pair)==bus && routeLevel(pair)>0.f) return true;
+  return false;
+}
+
+bool EngineAudioIoDevice::hasIndependentCueRoute() const {
+  return outputAdapter_.channels()>=4 && hasRoute(1) && hasRoute(2);
+}
+
+bool EngineAudioIoDevice::hasSplitCueRoute() const {
+  return outputAdapter_.channels()==2 && hasRoute(1) && splitCueOutput_.load(std::memory_order_relaxed);
 }
 
 void EngineAudioIoDevice::stopStream() {
@@ -80,18 +114,26 @@ void EngineAudioIoDevice::pushLiveMicBlock(const float* samples, std::size_t n) 
 }
 
 qint64 EngineAudioIoDevice::readData(char* data, qint64 maxlen) {
-  if (!engine_ || maxlen < channels_*4) return 0;
-  const std::size_t maxFrames = static_cast<std::size_t>(maxlen) / (channels_ * sizeof(float));
+  if (!engine_ || maxlen < outputAdapter_.frameBytes()) return 0;
+  const std::size_t maxFrames = static_cast<std::size_t>(maxlen) / outputAdapter_.frameBytes();
   const std::size_t n = std::min<std::size_t>(maxFrames, blockFrames_);
-  if (n == 0) return 0;
-
+  const auto bytes = static_cast<qint64>(n*outputAdapter_.frameBytes());
   const auto started=std::chrono::steady_clock::now();
   if (processing_.test_and_set()) {
     ++editConflicts;
-    std::memset(data,0,n*channels_*4);
-    return n*channels_*4;
+    outputAdapter_.silence(data,n);
+    return bytes;
   }
   struct Release { std::atomic_flag& flag; ~Release() { flag.clear(); } } release{processing_};
+  outputAdapter_.render(data,n,[this](float* dst,std::size_t frames) { renderFloatFrames(dst,frames); });
+  const auto elapsed=std::chrono::steady_clock::now()-started;
+  const auto budget=std::chrono::nanoseconds(n*1000000000ULL/outputAdapter_.rate());
+  if (elapsed>budget) ++callbackMisses;
+  if (elapsed>budget*4/5) ++slowCallbacks;
+  return bytes;
+}
+
+void EngineAudioIoDevice::renderFloatFrames(float* data,std::size_t n) noexcept {
   // Pop live mic input if available (never blocks)
   const std::size_t gotMic = micInRing_.pop(micScratch_.data(), n);
   if (inputActive && gotMic<n) inputStarved+=n-gotMic;
@@ -138,20 +180,20 @@ qint64 EngineAudioIoDevice::readData(char* data, qint64 maxlen) {
   const float* buses[][2]={{nullptr,nullptr},{outL_.data(),outR_.data()},
     {hpL_.data(),hpR_.data()},{boothL_.data(),boothR_.data()},{stageL_.data(),stageR_.data()}};
   for (int pair=0;pair<channels_/2;++pair) {
-    const int bus = routeBus_[pair].load(std::memory_order_acquire);
+    int bus = routeBus_[pair].load(std::memory_order_acquire);
+    // The engine produces the master-L / cue-R split on its headphone bus.
+    // Explicit stereo split-cue mode must actually send that bus to the sink.
+    if (channels_==2 && outputAdapter_.channels()==2 && bus==1 &&
+        splitCueOutput_.load(std::memory_order_relaxed)) bus=2;
     const float level = routeLevel_[pair].load(std::memory_order_relaxed);
     for (size_t i=0;i<n;++i) {
       float sample[2]{};
       if (bus) for (int side=0;side<2;++side)
         sample[side]=std::clamp(buses[bus][side][i]*level,-1.f,1.f);
-      std::memcpy(data+(i*channels_+pair*2)*4,sample,sizeof(sample));
+      data[i*channels_+pair*2]=sample[0];
+      data[i*channels_+pair*2+1]=sample[1];
     }
   }
-  const auto elapsed=std::chrono::steady_clock::now()-started;
-  const auto budget=std::chrono::nanoseconds(n*1000000000ULL/48000);
-  if (elapsed>budget) ++callbackMisses;
-  if (elapsed>budget*4/5) ++slowCallbacks;
-  return static_cast<qint64>(n*channels_*sizeof(float));
 }
 
 qint64 EngineAudioIoDevice::writeData(const char*, qint64) { return 0; }
@@ -170,6 +212,7 @@ StudioBackend::StudioBackend(QObject* parent)
       audioIo_(&engine_, &soundcheck_, &recorder_, &soundboard_, this),
       link_(QString::fromStdString(databaseFile()), QString(), this),
       settings_(QStringLiteral("DjFila"), QStringLiteral("Studio")) {
+  phantomStartupTrace("backend: members constructed");
   pool_.setMaxThreadCount(2);
   indexer_.setMaxThreadCount(1);
   QDir dir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
@@ -211,15 +254,38 @@ StudioBackend::StudioBackend(QObject* parent)
   mixerValues_[1] = 0.8;
   for (int d = 0; d < 4; ++d) mixerValues_[2 + d * 4] = 0.85;
 
-  engine_.prepare(48000.0, 256);
+  phantomStartupTrace("backend: preparing native audio engine");
+  engine_.prepare(48000.0, AudioOutputAdapter::kMaxBlock);
+  phantomStartupTrace("backend: native audio engine prepared");
   soundcheck_.prepare(48000.0);
   soundboard_.prepare(48000.0);
   engine_.setMasterGain(0.8f);
   engine_.setCrossfader(0.5f, CrossfaderCurve::Smooth);
 
+  phantomStartupTrace("backend: enumerating audio devices");
   refreshAudioDevices();
+  phantomStartupTrace("backend: audio devices enumerated");
   connect(&mediaDevices_, &QMediaDevices::audioOutputsChanged, this, &StudioBackend::refreshAudioDevices);
   connect(&mediaDevices_, &QMediaDevices::audioInputsChanged, this, &StudioBackend::refreshAudioDevices);
+
+#ifdef Q_OS_ANDROID
+  auto* platformAudioEvents = new QTimer(this);
+  connect(platformAudioEvents, &QTimer::timeout, this, [this] {
+    const int events=PlatformAudioSession::takeInterruptionEvents();
+    if (events & 2) interruptPlatformAudio(QStringLiteral("Headphones disconnected. Playback stopped to protect the master output."));
+    else if (events & 1) interruptPlatformAudio(QStringLiteral("Android audio focus lost. Resume playback when ready."));
+  });
+  platformAudioEvents->start(25);
+  connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+    // No background playback service in this release. A visible performance is
+    // unaffected by simple inactive state (dialogs). Going to background stops
+    // local audio, never the remote host decks.
+    if ((state==Qt::ApplicationSuspended || state==Qt::ApplicationHidden) &&
+        !platformPickerActive_)
+      interruptPlatformAudio(QStringLiteral("PHANTOM moved to background. Press Play to resume."));
+  });
+  PlatformAudioSession::setKeepScreenOn(screenValue(QStringLiteral("awake"), false).toBool());
+#endif
 
   // Embedded local Phantom Link networking callbacks (never blocks real-time audio thread)
   connect(&link_, &PhantomLinkService::stateChanged, this, [this]() {
@@ -236,9 +302,14 @@ StudioBackend::StudioBackend(QObject* parent)
     }
   });
   connect(&link_, &PhantomLinkService::remoteStateReceived, this, [this](const QVariantMap&) { emit linkUpdated(); });
-  connect(&link_, &PhantomLinkService::remoteLibraryReceived, this, [this](const QVariantList&, int) { emit linkUpdated(); });
+  connect(&link_, &PhantomLinkService::remoteLibraryReceived, this, [this](const QVariantList&, int) {
+    emit linkRemoteLibraryUpdated();
+    emit linkUpdated();
+  });
   connect(&link_, &PhantomLinkService::transferCompleted, this, &StudioBackend::linkTransferDone);
+  phantomStartupTrace("backend: initializing MIDI");
   initMidi();
+  phantomStartupTrace("backend: MIDI initialized");
   connect(&link_, &PhantomLinkService::linkNotice, this, &StudioBackend::problem);
   connect(&link_, &PhantomLinkService::hostRemoteCommand, this, [this](const QString&, const QVariantMap& cmd) {
     perform(cmd);
@@ -318,6 +389,16 @@ StudioBackend::StudioBackend(QObject* parent)
     link_.sendTransferReply(deviceId, canonicalPath, true, QString());
   });
 
+  // Send updated track metadata, waveform and cover only when they actually change.
+  // Small playhead/mixer deltas continue at the normal rate.
+  auto publishTrackMetadata = [this](int) {
+    if (link_.status().value("role") == QLatin1String("host")) {
+      link_.publishHostStateSnapshot(buildLinkSnapshot());
+    }
+  };
+  connect(this, &StudioBackend::loaded, this, publishTrackMetadata);
+  connect(this, &StudioBackend::analysisReady, this, publishTrackMetadata);
+
   auto* linkDeltaTimer = new QTimer(this);
   connect(linkDeltaTimer, &QTimer::timeout, this, [this]() {
     if (link_.status().value("role") == QLatin1String("host") && !link_.connectedControllers().isEmpty()) {
@@ -328,6 +409,7 @@ StudioBackend::StudioBackend(QObject* parent)
 }
 
 StudioBackend::~StudioBackend() {
+  phantomStartupTrace("backend: destructor begin");
   stopTransitionPreview();
   stopMultitrackRecording();
   enableMicrophone(false);
@@ -337,6 +419,49 @@ StudioBackend::~StudioBackend() {
   pauseIndex_=true; indexer_.clear(); indexer_.waitForDone();
   pool_.clear(); pool_.waitForDone();
   sqlite3_close(catalog_);
+  phantomStartupTrace("backend: destructor body finished");
+}
+
+bool StudioBackend::outputActive() const {
+  return audioSink_ && (audioSink_->state()==QtAudio::ActiveState || audioSink_->state()==QtAudio::IdleState);
+}
+
+void StudioBackend::stopOutput(const QString& reason) {
+  // Stop the physical sink first, so no stale audio is emitted while releasing
+  // scratch / microphone / preview state. A different endpoint is never opened
+  // automatically: a disconnected cue/headset must not spill into laptop speakers.
+  if (audioSink_) {
+    QObject::disconnect(audioSink_.get(),nullptr,this,nullptr);
+    audioSink_->stop();
+    audioSink_.reset();
+  }
+  audioIo_.stopStream();
+  if (audioSource_) {
+    setEmergencyMicMute(true);
+    enableMicrophone(false);
+  }
+  stopTransitionPreview();
+  if (automix_) endAutomix(reason);
+  stopAllSamples();
+  for (int i=0;i<4;++i) {
+    auto& d=engine_.deck(i);
+    d.playing=false;
+    engine_.setDeckScratch(i,false,0.f);
+  }
+  if (recorder_.active()) stopMultitrackRecording();
+  PlatformAudioSession::abandonAudioFocus();
+  outputError_=reason;
+  refreshAudioDevices();
+  if (!reason.isEmpty()) emit problem(reason);
+}
+
+int StudioBackend::defaultOutputIndex() const {
+  std::vector<AudioOutputCandidate> options;
+  options.reserve(static_cast<std::size_t>(outputList_.size()));
+  for (const auto& d:outputList_)
+    options.push_back({d.id().toStdString(),d.description().toStdString()});
+  return defaultMediaOutputIndex(options,QMediaDevices::defaultAudioOutput().id().toStdString(),
+      PlatformAudioSession::preferredMediaOutputId().toStdString(),PlatformAudioSession::isAndroidPlatform());
 }
 
 void StudioBackend::refreshAudioDevices() {
@@ -346,28 +471,34 @@ void StudioBackend::refreshAudioDevices() {
   HardwareCapabilities caps;
   caps.backend = AudioBackendType::OfflineTest;
   if (audioSource_ && std::none_of(inputList_.begin(),inputList_.end(),[this](auto& d){return d.id()==inputId_;})) {
+    setEmergencyMicMute(true);
     enableMicrophone(false);
     emit problem("Input disconnected. Confirm the microphone route before reconnecting.");
   }
   if (audioSink_) {
     const auto it=std::find_if(outputList_.begin(),outputList_.end(),[this](auto& d){return d.id()==outputId_;});
     if (it==outputList_.end()) {
-      enableMicrophone(false);
-      audioSink_->stop();
-      audioSink_.reset();
-      audioIo_.stopStream();
-      if (recorder_.active()) stopMultitrackRecording();
-      emit problem("Output disconnected. Select an output in Diagnostics to resume.");
+      const auto reason=QStringLiteral("Output disconnected. Select an output in Diagnostics to resume.");
+      if (PlatformAudioSession::isAndroidPlatform()) interruptPlatformAudio(reason);
+      else stopOutput(reason);
+      return;
     } else activeOutputIdx_=int(it-outputList_.begin());
+  } else if (!outputList_.isEmpty()) {
+    const auto it=std::find_if(outputList_.begin(),outputList_.end(),[this](auto& d){return d.id()==outputId_;});
+    if (it!=outputList_.end()) activeOutputIdx_=int(it-outputList_.begin());
+    else {
+      activeOutputIdx_=defaultOutputIndex();
+    }
   }
-  if (!outputList_.isEmpty()) {
-    const int idx = std::clamp(activeOutputIdx_, 0, static_cast<int>(outputList_.size()) - 1);
-    const auto& dev = outputList_[idx];
+  if (audioSink_ && !outputList_.isEmpty()) {
+    const auto& dev = outputList_[activeOutputIdx_];
     caps.outputDeviceName = dev.description().toStdString();
-    caps.physicalOutputChannels = audioSink_ ? audioIo_.channels() : 0;
+    caps.physicalOutputChannels = audioIo_.channels();
+    caps.supportedSampleRates = {static_cast<double>(audioSink_->format().sampleRate())};
   } else {
-    caps.outputDeviceName = "Offscreen / No Hardware Audio Sink";
+    caps.outputDeviceName = "No active audio output";
     caps.physicalOutputChannels = 0;
+    caps.supportedSampleRates.clear();
   }
   if (!inputList_.isEmpty()) {
     auto selected=std::find_if(inputList_.begin(),inputList_.end(),[this](auto& d){return d.id()==inputId_;});
@@ -377,7 +508,9 @@ void StudioBackend::refreshAudioDevices() {
     caps.inputDeviceName = "No Microphone Detected";
     caps.physicalInputChannels = 0;
   }
+  audioIo_.beginDeckChange();
   engine_.setHardwareCapabilities(caps);
+  audioIo_.endDeckChange();
   emit changed();
 }
 
@@ -428,8 +561,14 @@ void StudioBackend::setAutomix(bool on) {
 }
 
 void StudioBackend::setSplitCue(bool on) {
+  if (on && audioSink_ && audioIo_.channels()!=2) {
+    emit problem(QStringLiteral("Split Cue requires a stereo output. Use a separate headphone pair on multichannel hardware."));
+    return;
+  }
+  if (!on && previewDeck_>=0) stopTransitionPreview();
   splitCue_ = on;
   engine_.setSplitCue(splitCue_, static_cast<float>(cueMix_));
+  audioIo_.setSplitCueOutput(splitCue_);
   emit changed();
 }
 
@@ -660,10 +799,13 @@ void StudioBackend::saveCues(int id) {
 }
 
 bool StudioBackend::openTrack(int id, const QString& file) {
-  if (id<0 || id>=4) return false;
-  QString safDisplayName, safErr;
-  const QString resolved = resolveMediaSourcePath(file, safDisplayName, safErr);
-  if (resolved.isEmpty()) {
+  if (id<0 || id>=4 || linkClientRequested_ || link_.status().value("role") == QLatin1String("client")) return false;
+  const bool safImport = PlatformAudioSession::isAndroidPlatform() && file.startsWith(QLatin1String("content://"));
+  QString displayName, resolveError;
+  // Desktop paths retain their synchronous existence check. Android document
+  // provider I/O and copying may take seconds and must run off the UI thread.
+  const QString resolved = safImport ? QString() : resolveMediaSourcePath(file, displayName, resolveError);
+  if (!safImport && resolved.isEmpty()) {
     for (auto& row:library_) {
       auto entry=row.toMap();
       if (entry["path"]!=file) continue;
@@ -672,29 +814,40 @@ bool StudioBackend::openTrack(int id, const QString& file) {
       emit catalogChanged();
       break;
     }
-    emit problem(safErr.isEmpty() ? ("Local file unavailable: "+file) : safErr);
+    emit problem(resolveError.isEmpty() ? ("Local file unavailable: "+file) : resolveError);
     return false;
   }
   if (previewDeck_ == id) stopTransitionPreview();
   if (automix_ && !mixInternalLoad_ && id<2) endAutomix("Manual track load");
-  auto path = resolved;
   auto gen=++generation_[id];
-  pool_.start([this,id,path,gen] {
+  pool_.start([this,id,file,resolved,displayName,safImport,gen]() mutable {
+    QString importError;
+    const QString path = safImport ? resolveMediaSourcePath(file, displayName, importError) : resolved;
+    if (path.isEmpty()) {
+      QMetaObject::invokeMethod(this,[this,id,gen,importError] {
+        if (gen!=generation_[id]) return;
+        if (mixLoading_==id) endAutomix("Queued track unavailable");
+        emit problem(importError.isEmpty() ? QStringLiteral("Cannot import the selected audio document.") : importError);
+      },Qt::QueuedConnection);
+      return;
+    }
     auto src=std::make_shared<Media>(path);
     bool ok=src->prepare();
     SmartAnalysisResult analysis;
     if (ok) {
       QFileInfo fi(path);
       auto sig=QString("preview8-%1-%2").arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch());
-      analysis=smart_.analyzeSync(src->left,src->right,48000,path.toStdString(),fi.fileName().toStdString(),sig.toStdString());
+      analysis=smart_.analyzeSync(src->left,src->right,48000,path.toStdString(),displayName.toStdString(),sig.toStdString());
     }
-    QMetaObject::invokeMethod(this,[this,id,src,gen,ok,analysis,path] {
-      if (gen!=generation_[id]) return;
+    QMetaObject::invokeMethod(this,[this,id,src,gen,ok,analysis,path,displayName,safImport,file] {
+      if (gen!=generation_[id] || linkClientRequested_ || link_.status().value("role") == QLatin1String("client")) return;
       if (!ok && mixLoading_==id) endAutomix("Queued track unavailable");
       if (!ok) { emit problem("Decode failed. Check file and local FFmpeg tools: "+path); return; }
       auto& meta=deckMeta_[id];
       meta.path=path;
-      meta.name=src->tags.value("title",QFileInfo(path).fileName()).toString();
+      meta.name=src->tags.value("title").toString().trimmed();
+      if (meta.name.isEmpty()) meta.name=displayName;
+      if (meta.name.isEmpty()) meta.name=QFileInfo(path).fileName();
       meta.smart=analysis;
       meta.key=QString::fromStdString(analysis.key);
       meta.cues.fill(-1);
@@ -708,6 +861,10 @@ bool StudioBackend::openTrack(int id, const QString& file) {
       auto entry=src->tags;
       entry["name"]=meta.name;
       entry["path"]=path;
+      if (safImport) {
+        entry["sourceUri"]=file;
+        entry["sourceDisplayName"]=displayName;
+      }
       entry["bpm"]=analysis.bpm;
       entry["energy"]=analysis.energy;
       entry["key"]=meta.key;
@@ -719,7 +876,12 @@ bool StudioBackend::openTrack(int id, const QString& file) {
         auto prior=library_[i].toMap();
         if (prior["path"]!=path) continue;
         entry["favorite"]=prior["favorite"];
-        for (auto field:{"indexSignature","cues","loopStart","loopEnd","loopEnabled","rating","lastPlayed","plays","playlist"})
+        if (src->tags.value("title").toString().trimmed().isEmpty() &&
+            !prior.value("sourceDisplayName").toString().isEmpty()) {
+          meta.name=prior.value("sourceDisplayName").toString();
+          entry["name"]=meta.name;
+        }
+        for (auto field:{"indexSignature","cues","loopStart","loopEnd","loopEnabled","rating","lastPlayed","plays","playlist","sourceUri","sourceDisplayName"})
           if (prior.contains(field)) entry[field]=prior[field];
         double start=entry.value("loopStart").toDouble(), end=entry.value("loopEnd").toDouble();
         if (entry.value("loopEnabled").toBool() && start>=0 && end>start && end<=src->frames())
@@ -770,7 +932,7 @@ bool StudioBackend::openTrack(int id, const QString& file) {
 }
 
 bool StudioBackend::load(int deckIdx, const QUrl& url) {
-  return openTrack(deckIdx, url.isLocalFile() ? url.toLocalFile() : url.toString());
+  return openTrack(deckIdx, url.isLocalFile() ? url.toLocalFile() : url.toString(QUrl::FullyEncoded));
 }
 
 bool StudioBackend::loadDemoTracks() {
@@ -824,22 +986,64 @@ QStringList StudioBackend::inputDevices() const {
   return out;
 }
 
+namespace {
+QAudioFormat chooseDeviceFormat(const QAudioDevice& device, int channels) {
+  if (channels != 1 && channels != 2 && channels != 4 && channels != 6 && channels != 8) return {};
+  const auto preferred=device.preferredFormat();
+  QAudioFormat format;
+  format.setChannelCount(channels);
+  format.setSampleRate(AudioOutputAdapter::kEngineRate);
+  format.setSampleFormat(QAudioFormat::Float);
+  if (device.isFormatSupported(format)) return format;
+
+  // Prefer the OS/device's reported native format if it matches the requested
+  // layout. Otherwise negotiate supported alternatives without changing DSP rate.
+  if (preferred.channelCount()==channels && device.isFormatSupported(preferred)) return preferred;
+  const int rates[]={preferred.sampleRate(),48000,44100,96000,88200,32000,24000,16000,22050,192000,8000};
+  const QAudioFormat::SampleFormat samples[]={preferred.sampleFormat(),QAudioFormat::Float,
+      QAudioFormat::Int16,QAudioFormat::Int32,QAudioFormat::UInt8};
+  for (int rate:rates) {
+    if (rate<8000 || rate>384000) continue;
+    format.setSampleRate(rate);
+    for (auto sample:samples) {
+      if (sample==QAudioFormat::Unknown) continue;
+      format.setSampleFormat(sample);
+      if (device.isFormatSupported(format)) return format;
+    }
+  }
+  return {};
+}
+DevicePcm devicePcm(QAudioFormat::SampleFormat sample) {
+  switch (sample) {
+    case QAudioFormat::UInt8: return DevicePcm::UInt8;
+    case QAudioFormat::Int16: return DevicePcm::Int16;
+    case QAudioFormat::Int32: return DevicePcm::Int32;
+    default: return DevicePcm::Float32;
+  }
+}
+}
+
 QVariantList StudioBackend::channelOptions(int index) const {
   QVariantList result;
   if (index<0 || index>=outputList_.size()) return result;
-  QAudioFormat fmt;
-  fmt.setSampleRate(48000);
-  fmt.setSampleFormat(QAudioFormat::Float);
-  for (int count:{2,4,6,8}) {
-    fmt.setChannelCount(count);
-    if (outputList_[index].maximumChannelCount()>=count && outputList_[index].isFormatSupported(fmt))
-      result.append(count);
+  for (int count:{2,4,6,8,1}) {
+    if (chooseDeviceFormat(outputList_[index],count).isValid()) result.append(count);
   }
   return result;
 }
 
 void StudioBackend::configure(int deviceIndex,int bufferSize) {
-  configureOutputs(deviceIndex,bufferSize,2);
+  if (deviceIndex<0) deviceIndex=defaultOutputIndex();
+  const auto options=channelOptions(deviceIndex);
+  if (!options.isEmpty()) {
+    const int channels=audioSink_ && deviceIndex==activeOutputIdx_ && options.contains(audioIo_.channels())
+        ? audioIo_.channels() : options.first().toInt();
+    configureOutputs(deviceIndex,bufferSize,channels);
+  } else {
+    if (!audioSink_) outputError_=QStringLiteral("No compatible audio output device.");
+    emit changed();
+    emit problem(QStringLiteral("No compatible audio output. Check the device in Diagnostics."));
+  }
 }
 
 bool StudioBackend::configureOutputs(int index,int frames,int channels) {
@@ -847,41 +1051,94 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
     emit problem("Disconnect the microphone and stop recording before changing output.");
     return false;
   }
-  if (!channelOptions(index).contains(channels)) {
-    emit problem("No compatible 48 kHz float output. Check the device in Diagnostics.");
+  if (index<0 || index>=outputList_.size()) {
+    emit problem("Select an available audio output.");
     return false;
   }
-  activeOutputIdx_=index;
-  outputId_=outputList_[index].id();
-  activeBufferSize_=std::clamp(frames,128,2048);
-  if (audioSink_) { audioSink_->stop(); audioSink_.reset(); }
-  audioIo_.stopStream();
-  engine_.prepare(48000,activeBufferSize_);
-  soundcheck_.prepare(48000);
-  soundboard_.prepare(48000);
-  QAudioFormat fmt;
-  fmt.setSampleRate(48000);
-  fmt.setChannelCount(channels);
-  fmt.setSampleFormat(QAudioFormat::Float);
-  audioSink_=std::make_unique<QAudioSink>(outputList_[index],fmt);
-  audioSink_->setBufferSize(activeBufferSize_*channels*4);
-  audioIo_.startStream(activeBufferSize_,channels);
-  PlatformAudioSession::requestAudioFocus();
-  refreshAudioDevices();
-  audioSink_->start(&audioIo_);
-  if (audioSink_->error()!=QtAudio::NoError) {
+  const QAudioDevice device=outputList_[index];
+  const QAudioFormat fmt=chooseDeviceFormat(device,channels);
+  if (!fmt.isValid()) {
+    emit problem("No supported format for the selected channel layout.");
+    return false;
+  }
+  // On Android request focus before destroying the existing output. Failure
+  // must not make the UI claim playback is ready or silently switch endpoint.
+  if (!PlatformAudioSession::requestAudioFocus()) {
+    const auto detail=PlatformAudioSession::lastAudioFocusError();
+    const auto reason=detail.isEmpty() ? QStringLiteral("Android audio focus denied.") : detail;
+    if (!audioSink_) outputError_=reason;
+    emit changed();
+    emit problem(reason + QStringLiteral(" Return to PHANTOM and press Play to retry."));
+    return false;
+  }
+  std::array<int,4> buses{};
+  std::array<float,4> levels{};
+  const bool sameRoute=audioSink_ && outputId_==device.id() && audioIo_.channels()==channels;
+  if (sameRoute) for (int i=0;i<4;++i) {
+    buses[i]=audioIo_.routeBus(i);
+    levels[i]=audioIo_.routeLevel(i);
+  }
+
+  // A new endpoint gets a master-only route. Never carry a cue/booth route or
+  // a private preview to an output with a different physical channel layout.
+  if (!sameRoute) {
+    stopTransitionPreview();
+    stopAllSamples();
+    if (splitCue_) setSplitCue(false);
+  }
+  if (audioSink_) {
+    QObject::disconnect(audioSink_.get(),nullptr,this,nullptr);
+    audioSink_->stop();
     audioSink_.reset();
-    audioIo_.stopStream();
-    refreshAudioDevices();
-    emit problem("Could not start the selected output.");
+  }
+  audioIo_.stopStream();
+  activeOutputIdx_=index;
+  outputId_=device.id();
+  activeBufferSize_=std::clamp(frames,128,2048);
+  outputError_.clear();
+  // DSP is prepared once at 48 kHz with bounded block capacity. Reopening a
+  // sink must not reset EQ, effects, samples, deck phase or pending controls.
+  phantomStartupTrace("backend: constructing audio sink");
+  audioSink_=std::make_unique<QAudioSink>(device,fmt);
+  phantomStartupTrace("backend: audio sink constructed");
+  const auto deviceFrames=static_cast<int>((static_cast<qint64>(activeBufferSize_)*fmt.sampleRate()+47999)/48000);
+  audioSink_->setBufferSize(deviceFrames*fmt.bytesPerFrame());
+  audioIo_.startStream(activeBufferSize_,channels,fmt.sampleRate(),devicePcm(fmt.sampleFormat()));
+  audioIo_.setSplitCueOutput(splitCue_);
+  if (sameRoute) for (int i=0;i<(channels+1)/2;++i) audioIo_.setPair(i,buses[i],levels[i]);
+
+  const QPointer<QAudioSink> sink(audioSink_.get());
+  connect(audioSink_.get(), &QAudioSink::stateChanged, this, [this,sink](QtAudio::State state) {
+    if (!sink || sink.data()!=audioSink_.get()) return;
+    if (state==QtAudio::StoppedState) {
+      const auto error=sink->error();
+      stopOutput(QStringLiteral("Audio output stopped (error %1). Select an output to resume.").arg(int(error)));
+    } else {
+      // Idle/active/suspended status is read from the actual sink, not deck play flags.
+      emit changed();
+    }
+  },Qt::QueuedConnection);
+  refreshAudioDevices();
+  if (!audioSink_) return false;
+  phantomStartupTrace("backend: starting audio sink");
+  audioSink_->start(&audioIo_);
+  phantomStartupTrace("backend: audio sink start returned");
+  if (audioSink_->error()!=QtAudio::NoError || audioSink_->state()==QtAudio::StoppedState) {
+    const auto error=audioSink_->error();
+    stopOutput(QStringLiteral("Could not start the selected output (error %1).").arg(int(error)));
     return false;
   }
+  platformAudioInterrupted_=false;
+  emit changed();
   return true;
 }
 
 bool StudioBackend::mapOutput(int pair,int bus,double level,bool confirmed) {
   if (!audioSink_ || (micSourceIo_ && bus && level>0 && !confirmed)) return false;
-  return audioIo_.setPair(pair,bus,float(level));
+  if (previewDeck_>=0) stopTransitionPreview();
+  const bool ok=audioIo_.setPair(pair,bus,float(level));
+  if (ok) emit changed();
+  return ok;
 }
 
 QString StudioBackend::info() const {
@@ -911,10 +1168,86 @@ void StudioBackend::setKeepAwake(bool on) {
   PlatformAudioSession::setKeepScreenOn(on);
 }
 
+void StudioBackend::setPlatformPickerActive(bool active) {
+  if (PlatformAudioSession::isAndroidPlatform()) platformPickerActive_=active;
+}
+
+QVariantMap StudioBackend::androidInsets() const {
+  return PlatformAudioSession::windowInsets();
+}
+
+void StudioBackend::interruptPlatformAudio(const QString& reason) {
+  if (!PlatformAudioSession::isAndroidPlatform() || !audioSink_) return;
+  platformAudioInterrupted_=true;
+  interruptedChannels_=audioIo_.channels()>0 ? audioIo_.channels() : 2;
+  interruptedOutputId_=outputId_;
+  // Shared stopOutput() drops the stale sink buffer, pauses local decks,
+  // closes live input/recording and abandons audio focus. Never auto-resume.
+  stopOutput(reason);
+}
+
+bool StudioBackend::ensurePlatformAudioForPlayback() {
+  if (!PlatformAudioSession::isAndroidPlatform()) {
+    // The offscreen regression entry point examines DSP without an OS endpoint.
+    // A visible workstation must never enter PLAY while no sink is available.
+    if (QGuiApplication::platformName() == QLatin1String("offscreen") || outputActive()) return true;
+    emit problem(QStringLiteral("No active audio output. Select a device in Diagnostics."));
+    return false;
+  }
+  if (outputActive()) {
+    // An explicit output setup may have happened after the interruption.
+    platformAudioInterrupted_=false;
+    return true;
+  }
+  // A cold Android launch intentionally has no sink/focus. Every explicit
+  // foreground Play can negotiate it, including a retry after focus denial.
+  refreshAudioDevices();
+  if (outputList_.isEmpty()) {
+    outputError_=QStringLiteral("No Android media audio output available.");
+    emit changed();
+    emit problem(outputError_);
+    return false;
+  }
+  int index=defaultOutputIndex();
+  int channels=2;
+  if (platformAudioInterrupted_) {
+    const auto it=std::find_if(outputList_.begin(), outputList_.end(),
+        [this](const auto& device){return device.id()==interruptedOutputId_;});
+    if (it==outputList_.end()) {
+      // Keep the previous explicit route after a headphone/USB disconnect.
+      // Never move a private cue/master to a loudspeaker automatically.
+      emit problem(QStringLiteral("Previous output disconnected. Select an audio output in Diagnostics."));
+      return false;
+    }
+    index=static_cast<int>(it-outputList_.begin());
+    channels=interruptedChannels_;
+  }
+  const auto options=channelOptions(index);
+  if (options.isEmpty()) {
+    outputError_=QStringLiteral("No suitable Android media output. Select a device in Diagnostics.");
+    emit changed();
+    emit problem(outputError_);
+    return false;
+  }
+  if (!options.contains(channels)) {
+    if (platformAudioInterrupted_) {
+      emit problem(QStringLiteral("Previous channel layout unavailable. Select an audio output in Diagnostics."));
+      return false;
+    }
+    channels=options.first().toInt();
+  }
+  if (!configureOutputs(index, activeBufferSize_, channels)) return false;
+  platformAudioInterrupted_=false;
+  return true;
+}
+
 void StudioBackend::action(int deckIdx, int op) {
   if (deckIdx < 0 || deckIdx >= 4) return;
-  if (link_.status().value("role") == QLatin1String("client") &&
-      link_.status().value("state").toInt() == static_cast<int>(LinkConnectionState::Connected)) {
+  const auto linkStatus = link_.status();
+  if (linkClientRequested_ || linkStatus.value("role") == QLatin1String("client")) {
+    if (linkStatus.value("role") != QLatin1String("client") ||
+        linkStatus.value("state").toInt() != static_cast<int>(LinkConnectionState::Connected) ||
+        !(linkStatus.value("deckMask").toInt() & (1 << deckIdx))) return;
     if (op == -2) link_.sendCommand({{"id", deckIdx}, {"op", "play"}, {"value", 0}});
     else if (op == 1) {
       const auto decks = link_.remoteSessionState().value("decks").toList();
@@ -937,6 +1270,7 @@ void StudioBackend::action(int deckIdx, int op) {
       emit changed();
       return;
     }
+    if (!d.playing && !ensurePlatformAudioForPlayback()) return;
     if (previewDeck_ == deckIdx) stopTransitionPreview();
     d.playing = !d.playing;
     if (d.playing && d.stream) updateTrack(deckMeta_[deckIdx].path,"play",true);
@@ -1021,11 +1355,21 @@ void StudioBackend::perform(const QVariantMap& cmd) {
   const int k = cmd.value(QStringLiteral("k")).toInt();
   const double v = cmd.value(QStringLiteral("value")).toDouble();
 
-  // When running as a connected Phantom Link mobile controller, forward commands over encrypted link.
-  if (link_.status().value("role") == QLatin1String("client") &&
-      link_.status().value("state").toInt() == static_cast<int>(LinkConnectionState::Connected)) {
+  // A controller never falls through to local playback during pairing, reconnect
+  // or a lost connection. The host remains the sole owner of remote playback.
+  const auto linkStatus = link_.status();
+  if (linkClientRequested_ || linkStatus.value("role") == QLatin1String("client")) {
+    if (linkStatus.value("role") != QLatin1String("client") ||
+        linkStatus.value("state").toInt() != static_cast<int>(LinkConnectionState::Connected)) return;
+    const int deckMask = linkStatus.value("deckMask").toInt();
+    const bool mixerOp = op == QLatin1String("level") || op == QLatin1String("curve") ||
+        op == QLatin1String("splitCue") || op == QLatin1String("cueMix") || op == QLatin1String("automix");
+    if (mixerOp && !linkStatus.value("allowMixer").toBool()) return;
+    const int deck = op == QLatin1String("level") && k >= 2 ? (k - 2) / 4 : id;
+    if (deck >= 0 && deck < 4 && !(deckMask & (1 << deck))) return;
     if (op == QLatin1String("wheel")) {
-      link_.sendJogEvent(id, cmd.value("drag").toBool(), cmd.value("bend").toDouble(), cmd.value("bend").toDouble());
+      // Release is not a seek/bend; the signed gesture speed is only for scratching.
+      link_.sendJogEvent(id, cmd.value("drag").toBool(), cmd.value("bend").toDouble(), 0.0);
     } else if (op == QLatin1String("level") || op == QLatin1String("filter") || op == QLatin1String("tempo")) {
       link_.sendContinuousControl(cmd);
     } else {
@@ -1074,6 +1418,7 @@ void StudioBackend::perform(const QVariantMap& cmd) {
       emit changed();
       return;
     }
+    if (wantPlay && !ensurePlatformAudioForPlayback()) return;
     if (wantPlay && previewDeck_ == id) stopTransitionPreview();
     if (wantPlay && !d.playing && d.stream) updateTrack(deckMeta_[id].path,"play",true);
     d.playing = wantPlay;
@@ -1092,12 +1437,10 @@ void StudioBackend::perform(const QVariantMap& cmd) {
     // Align beat phase cleanly when partner is playing and both BPMs are valid.
     const auto& p = engine_.deck(partner);
     if (p.frames() > 0 && d.frames() > 0 && p.bpm > 20.0f && d.bpm > 20.0f) {
-      const double effBpmP = p.bpm * p.rate;
-      const double beatSecP = 60.0 / effBpmP;
+      const double beatSecP = 60.0 / p.bpm;
       const double pSec = p.playhead / 48000.0 - deckMeta_[partner].smart.beatOffsetSec;
       const double phaseP = std::fmod(std::fmod(pSec, beatSecP) + beatSecP, beatSecP) / beatSecP;
-      const double effBpmD = d.bpm * d.rate;
-      const double beatSecD = 60.0 / effBpmD;
+      const double beatSecD = 60.0 / d.bpm;
       const double dSec = d.playhead / 48000.0 - deckMeta_[id].smart.beatOffsetSec;
       const double phaseD = std::fmod(std::fmod(dSec, beatSecD) + beatSecD, beatSecD) / beatSecD;
       double diff = phaseP - phaseD;
@@ -1123,6 +1466,7 @@ void StudioBackend::perform(const QVariantMap& cmd) {
   } else if (op == QStringLiteral("clearCue") && k >= 0 && k < 8) {
     deckMeta_[id].cues[static_cast<std::size_t>(k)] = -1.0; saveCues(id);
   } else if (op == QStringLiteral("sampler")) {
+    if (!ensurePlatformAudioForPlayback()) return;
     soundboard_.triggerPad(k);
   } else if (op == QStringLiteral("wheel")) {
     const bool drag = cmd.value(QStringLiteral("drag")).toBool();
@@ -1143,7 +1487,8 @@ QVariantMap StudioBackend::buildLinkSnapshot() const {
     {"mixer", mix},
     {"libraryCount", library_.size()},
     {"safeMode", safeMode()},
-    {"concertMode", concertMode_}
+    {"concertMode", concertMode_},
+    {"curve", curveIdx_}
   };
 }
 
@@ -1151,29 +1496,54 @@ QVariantMap StudioBackend::buildLinkDelta() const {
   QVariantList decks;
   for (int i = 0; i < 4; ++i) {
     const auto& d = engine_.deck(static_cast<std::size_t>(i));
+    const auto& meta = deckMeta_[i];
+    const auto sync = deckSyncState(i);
+    QVariantList cues;
+    int mask = 0;
+    for (int j = 0; j < 8; ++j) {
+      if (meta.cues[j] >= 0) mask |= 1 << j;
+      cues.append(meta.cues[j]);
+    }
     decks.append(QVariantMap{
       {"id", i},
       {"frame", static_cast<qint64>(d.playhead)},
       {"count", static_cast<qint64>(d.frames())},
       {"speed", static_cast<double>(d.rate)},
       {"bpm", static_cast<double>(d.bpm)},
-      {"playing", d.playing},
-      {"reverse", d.reverse},
-      {"slipMode", d.slipMode},
-      {"scratching", d.scratching},
-      {"peak", static_cast<double>(d.peakMeter)}
+      {"beatFrame", static_cast<qint64>(meta.smart.beatOffsetSec * 48000.0)},
+      {"ready", d.frames() > 0},
+      {"playing", d.frames() > 0 && d.playing},
+      {"reverse", d.reverse}, {"slipMode", d.slipMode}, {"scratching", d.scratching},
+      {"peak", static_cast<double>(d.peakMeter)},
+      {"syncState", sync.value("state")}, {"syncLabel", sync.value("label")},
+      {"loop", d.loopEnabled}, {"start", d.loopStart}, {"end", d.loopEnd},
+      {"keyLock", d.keyLock}, {"pfl", d.pfl}, {"trim", d.trim.target()},
+      {"filter", d.filterPos}, {"echo", d.fxSend},
+      {"splitCue", splitCue_}, {"cueMix", cueMix_}, {"automix", automix_},
+      {"cueMask", mask}, {"cues", cues}
     });
   }
+  QVariantList mix;
+  for (double mv : mixerValues_) mix.append(mv);
   return QVariantMap{
-    {"kind", "delta"},
-    {"decks", decks},
-    {"crossfade", mixerValues_[0]},
-    {"master", mixerValues_[1]}
+    {"kind", "delta"}, {"decks", decks}, {"mixer", mix},
+    {"crossfade", mixerValues_[0]}, {"master", mixerValues_[1]},
+    {"curve", curveIdx_}, {"safeMode", safeMode()}, {"concertMode", concertMode_}
   };
 }
 
 QVariantMap StudioBackend::linkState() const {
   QVariantMap m = link_.status();
+  if (linkClientRequested_ && m.value("role") != QLatin1String("client")) {
+    // The worker's connection transition is asynchronous; never expose a local
+    // deck during that brief interval.
+    m["role"] = QStringLiteral("client");
+    m["state"] = static_cast<int>(LinkConnectionState::Pairing);
+    m["stateLabel"] = QStringLiteral("Pairing");
+    m["deckMask"] = 0;
+    m["allowMixer"] = false;
+    m["allowLibrary"] = false;
+  }
   m[QStringLiteral("assignment")] = m.value("mode", 0);
   return m;
 }
@@ -1188,10 +1558,11 @@ QVariantMap StudioBackend::linkRemoteState() const { return link_.remoteSessionS
 QVariantList StudioBackend::linkRemoteLibrary() const { return link_.remoteLibraryItems(); }
 
 void StudioBackend::linkStartHost(int mode, const QString& sessionName, int port, bool requireApproval) {
+  linkClientRequested_ = false;
   link_.startHost(mode, sessionName, static_cast<quint16>(std::clamp(port, 0, 65535)), requireApproval);
   link_.publishHostStateSnapshot(buildLinkSnapshot());
 }
-void StudioBackend::linkStopSession() { link_.stopSession(); }
+void StudioBackend::linkStopSession() { linkClientRequested_ = false; link_.stopSession(); }
 void StudioBackend::linkRefreshPin() { link_.refreshPairingPin(); }
 void StudioBackend::linkSetRequireApproval(bool require) { link_.setRequireApproval(require); }
 void StudioBackend::linkApprovePending(const QString& deviceId, int deckMask, bool allowMixer, bool allowLibrary, bool allowTransfer) {
@@ -1205,10 +1576,41 @@ void StudioBackend::linkDisconnectController(const QString& deviceId) { link_.di
 void StudioBackend::linkRevokeDevice(const QString& deviceId) { link_.revokeDevice(deviceId); }
 void StudioBackend::linkStartDiscovery() { link_.startDiscovery(); }
 void StudioBackend::linkStopDiscovery() { link_.stopDiscovery(); }
-void StudioBackend::linkConnectManual(const QString& ip, int port, const QString& pin, const QString& expectedFp, int mode) {
-  link_.connectManual(ip, static_cast<quint16>(std::clamp(port, 1, 65535)), pin, expectedFp, mode);
+void StudioBackend::prepareForRemoteControl() {
+  if (linkClientRequested_) return;
+  // Entering controller mode explicitly ends any local performance. A phone
+  // must never output a second master mix while it is controlling the PC.
+  for (auto& gen : generation_) ++gen;
+  if (PlatformAudioSession::isAndroidPlatform() && audioSink_) {
+    interruptPlatformAudio(QStringLiteral("Local playback paused for Phantom Link."));
+    return;
+  }
+  stopTransitionPreview();
+  if (automix_) endAutomix(QStringLiteral("Remote controller mode"));
+  stopAllSamples();
+  if (audioSource_) { setEmergencyMicMute(true); enableMicrophone(false); }
+  if (recorder_.active()) stopMultitrackRecording();
+  for (int i=0;i<4;++i) {
+    engine_.deck(i).playing=false;
+    engine_.setDeckScratch(i,false,0.f);
+  }
 }
-void StudioBackend::linkConnectQr(const QString& qrUri, int mode) { link_.connectFromQrUri(qrUri, mode); }
+void StudioBackend::linkConnectManual(const QString& ip, int port, const QString& pin, const QString& expectedFp, int mode) {
+  prepareForRemoteControl();
+  linkClientRequested_ = true;
+  link_.connectManual(ip, static_cast<quint16>(std::clamp(port, 1, 65535)), pin, expectedFp, mode);
+  emit linkUpdated();
+}
+void StudioBackend::linkConnectQr(const QString& qrUri, int mode) {
+  const auto info = PhantomLinkService::parseQrUri(qrUri);
+  if (!info.value("ip").toString().isEmpty() && info.value("port").toInt() > 0 &&
+      info.value("port").toInt() <= 65535) {
+    prepareForRemoteControl();
+    linkClientRequested_ = true;
+  }
+  link_.connectFromQrUri(qrUri, mode);
+  emit linkUpdated();
+}
 void StudioBackend::linkSendJog(int deckIdx, bool touching, double velocity, double bend) {
   link_.sendJogEvent(deckIdx, touching, velocity, bend);
 }
@@ -1234,37 +1636,85 @@ bool StudioBackend::enableMicrophone(bool on, int inputDeviceIndex, bool confirm
     emit concertUpdated();
     return true;
   }
+#ifdef Q_OS_ANDROID
+  const QMicrophonePermission micPermission;
+  const Qt::PermissionStatus status=qApp->checkPermission(micPermission);
+  if (status!=Qt::PermissionStatus::Granted) {
+    if (status==Qt::PermissionStatus::Undetermined && !micPermissionPending_) {
+      micPermissionPending_=true;
+      qApp->requestPermission(micPermission,this,[this](const QPermission& result) {
+        micPermissionPending_=false;
+        emit problem(result.status()==Qt::PermissionStatus::Granted
+          ? QStringLiteral("Microphone permission granted. Confirm the input route again to enable it.")
+          : QStringLiteral("Microphone permission denied. You may grant it in Android Settings."));
+        emit concertUpdated();
+      });
+    } else if (status==Qt::PermissionStatus::Denied) {
+      emit problem(QStringLiteral("Microphone permission denied. Grant it in Android Settings."));
+    }
+    return false;
+  }
+#endif
+  if (!ensurePlatformAudioForPlayback()) return false;
   if (!audioSink_) { emit problem("Start an output before opening the microphone."); return false; }
   if (inputList_.isEmpty()) {
     emit problem(QStringLiteral("No physical microphone input device detected."));
     return false;
   }
   const int idx = inputDeviceIndex >= 0 ? std::clamp(inputDeviceIndex, 0, static_cast<int>(inputList_.size()) - 1) : 0;
+  if (audioSource_) { emit problem(QStringLiteral("Disconnect the current microphone before changing input.")); return false; }
+  const auto& inputDevice=inputList_[idx];
+  const auto preferred=inputDevice.preferredFormat();
   QAudioFormat fmt;
-  fmt.setSampleRate(48000);
-  fmt.setChannelCount(1);
-  fmt.setSampleFormat(QAudioFormat::Float);
-  if (!inputList_[idx].isFormatSupported(fmt)) {
-    emit problem(QStringLiteral("Selected microphone does not support 48 kHz mono float input."));
+  // Favor mono 48 kHz, then the device's native rate/sample type. Channel 1
+  // is the sole live microphone path; the adapter handles native PCM and rate.
+  const auto choose=[&](int sampleRate, int channels, QAudioFormat::SampleFormat sampleFormat) {
+    QAudioFormat candidate;
+    candidate.setSampleRate(sampleRate);
+    candidate.setChannelCount(channels);
+    candidate.setSampleFormat(sampleFormat);
+    if (!fmt.isValid() && sampleRate>=8000 && sampleRate<=192000 && channels>=1 &&
+        inputDevice.isFormatSupported(candidate)) fmt=candidate;
+  };
+  for (int rate:{48000,preferred.sampleRate(),44100}) {
+    for (int channels:{1,2,preferred.channelCount()}) {
+      for (auto sampleFormat:{QAudioFormat::Float,QAudioFormat::Int16,QAudioFormat::Int32,QAudioFormat::UInt8})
+        choose(rate,channels,sampleFormat);
+    }
+  }
+  if (!fmt.isValid()) {
+    emit problem(QStringLiteral("No supported PCM input format for this microphone."));
     return false;
   }
-  inputId_=inputList_[idx].id();
-  audioSource_ = std::make_unique<QAudioSource>(inputList_[idx], fmt);
+  inputId_=inputDevice.id();
+  audioSource_ = std::make_unique<QAudioSource>(inputDevice, fmt);
   micSourceIo_ = audioSource_->start();
-  if (micSourceIo_) {
+  if (micSourceIo_ && audioSource_->error()==QtAudio::NoError) {
     audioIo_.inputActive=true;
-    connect(micSourceIo_, &QIODevice::readyRead, this, [this]() {
+    auto converter=std::make_shared<MicInputAdapter>(fmt);
+    connect(micSourceIo_, &QIODevice::readyRead, this, [this,converter]() {
       if (!micSourceIo_) return;
-      const QByteArray bytes = micSourceIo_->readAll();
-      if (bytes.size() >= 4) {
-        const auto* samples=reinterpret_cast<const float*>(bytes.constData());
-        auto count=size_t(bytes.size())/sizeof(float);
-        audioIo_.pushLiveMicBlock(samples,count);
-        vocal_.push(samples,count);
+      const auto samples=converter->consume(micSourceIo_->readAll());
+      if (!samples.empty()) {
+        audioIo_.pushLiveMicBlock(samples.data(),samples.size());
+        vocal_.push(samples.data(),samples.size());
       }
     });
+    QAudioSource* source=audioSource_.get();
+    connect(source,&QAudioSource::stateChanged,this,[this,source](QtAudio::State state) {
+      // Queued to avoid destroying sender during an audio-system callback.
+      if (audioSource_.get()==source && state==QtAudio::StoppedState &&
+          source->error()!=QtAudio::NoError) {
+        enableMicrophone(false);
+        setEmergencyMicMute(true);
+        emit problem(QStringLiteral("Microphone input stopped unexpectedly. Check its route."));
+      }
+    },Qt::QueuedConnection);
+  } else {
+    micSourceIo_=nullptr;
+    audioSource_.reset();
+    emit problem(QStringLiteral("Could not open microphone."));
   }
-  if (!micSourceIo_) { audioSource_.reset(); emit problem("Could not open microphone."); }
   emit concertUpdated();
   return micSourceIo_ != nullptr;
 }
@@ -1523,6 +1973,7 @@ bool StudioBackend::deleteConcertScene(const QString& name) {
 
 // ---- Soundcheck, Smart Engine, Multitrack Recorder & Diagnostics ----
 void StudioBackend::soundcheckActivateTone(int target, double freqHz, double levelDb) {
+  if (!ensurePlatformAudioForPlayback()) return;
   soundcheck_.activateTestTone(static_cast<TestToneTarget>(std::clamp(target, 0, 6)),
                                static_cast<float>(freqHz),
                                static_cast<float>(levelDb));
@@ -1758,8 +2209,8 @@ QVariantMap StudioBackend::deckSyncState(int deckIdx) const {
 
   // Tempo is matched; now verify actual beat & 8-bar phrase phase from authoritative audio playheads.
   const double beatSec = 60.0 / effP;
-  const double dSec = d.playhead / 48000.0 - deckMeta_[deckIdx].smart.beatOffsetSec;
-  const double pSec = p.playhead / 48000.0 - deckMeta_[partner].smart.beatOffsetSec;
+  const double dSec = (d.playhead / 48000.0 - deckMeta_[deckIdx].smart.beatOffsetSec) * d.bpm / effP;
+  const double pSec = (p.playhead / 48000.0 - deckMeta_[partner].smart.beatOffsetSec) * p.bpm / effP;
   auto wrapErrMs = [](double a, double b, double period) {
     const double pa = std::fmod(std::fmod(a, period) + period, period);
     const double pb = std::fmod(std::fmod(b, period) + period, period);
@@ -1790,8 +2241,8 @@ bool StudioBackend::startTransitionPreview(int fromDeck, int toDeck) {
   if (toDeck < 0 || toDeck >= 4) return false;
   if (previewDeck_ == toDeck) return true;
   if (previewDeck_ >= 0) stopTransitionPreview();
-  if (!engine_.hardwareCapabilities().supportsIndependentHeadphoneBus() && !splitCue_) {
-    emit problem(QStringLiteral("Private transition preview requires a 4-channel headphone bus or Split Cue."));
+  if (!audioIo_.hasIndependentCueRoute() && !audioIo_.hasSplitCueRoute()) {
+    emit problem(QStringLiteral("Route an independent headphone pair, or explicitly configure stereo Split Cue, before private preview."));
     return false;
   }
   auto& d = engine_.deck(static_cast<std::size_t>(toDeck));
@@ -1895,10 +2346,10 @@ QVariantMap StudioBackend::smartTransitionPlan(int fromDeck, int toDeck) {
 }
 
 bool StudioBackend::startMultitrackRecording(const QString& dirPath, bool float32) {
-  if (recorder_.active()) return false;
-  const QString baseDir = dirPath.isEmpty()
-    ? QDir(QStandardPaths::writableLocation(QStandardPaths::MusicLocation)).filePath("DjFila/Recordings") : dirPath;
-  if (!QDir().mkpath(baseDir)) { emit problem("Recording folder unavailable"); return false; }
+  if (recorder_.active() || !ensurePlatformAudioForPlayback()) return false;
+  const QString baseDir=dirPath.isEmpty() || PlatformAudioSession::isAndroidPlatform()
+      ? recordingStorageDirectory() : dirPath;
+  if (baseDir.isEmpty() || !QDir().mkpath(baseDir)) { emit problem("Recording folder unavailable"); return false; }
   sessionFolder_=baseDir;
   const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_hhmmss_zzz"));
   const std::vector<RecorderStemSpec> stems = {
@@ -1959,7 +2410,12 @@ QVariantMap StudioBackend::diagnosticsMap() const {
   m[QStringLiteral("headroomDb")] = d.headroomDb;
   m[QStringLiteral("safeMode")] = d.safeMode;
   m[QStringLiteral("emergencyMicMute")] = d.emergencyMicMute;
-  m[QStringLiteral("deviceConnected")] = d.deviceConnected;
+  m[QStringLiteral("deviceConnected")] = outputActive() && d.deviceConnected;
+  m[QStringLiteral("outputError")] = outputError_;
+  m[QStringLiteral("outputState")] = audioSink_ ? int(audioSink_->state()) : int(QtAudio::StoppedState);
+  m[QStringLiteral("outputSampleRate")] = audioSink_ ? audioSink_->format().sampleRate() : 0;
+  m[QStringLiteral("outputSampleFormat")] = audioSink_ ? int(audioSink_->format().sampleFormat()) : 0;
+  m[QStringLiteral("outputBufferBytes")] = audioSink_ ? audioSink_->bufferSize() : 0;
   return m;
 }
 
@@ -1970,9 +2426,24 @@ QVariantMap StudioBackend::hardwareCapsMap() const {
   m[QStringLiteral("inputDevice")] = QString::fromStdString(c.inputDeviceName);
   m[QStringLiteral("outputChannels")] = c.physicalOutputChannels;
   m[QStringLiteral("inputChannels")] = c.physicalInputChannels;
-  m[QStringLiteral("hasHeadphoneBus")] = c.supportsIndependentHeadphoneBus();
-  m[QStringLiteral("hasBoothBus")] = c.supportsIndependentBoothBus();
-  m[QStringLiteral("hasStageBus")] = c.supportsStageMonitorBus();
+  m[QStringLiteral("outputActive")] = outputActive();
+  m[QStringLiteral("outputError")] = outputError_;
+  m[QStringLiteral("outputIndex")] = activeOutputIdx_;
+  m[QStringLiteral("outputSampleRate")] = audioSink_ ? audioSink_->format().sampleRate() : 0;
+  m[QStringLiteral("outputSampleFormat")] = audioSink_ ? int(audioSink_->format().sampleFormat()) : 0;
+  m[QStringLiteral("outputBufferBytes")] = audioSink_ ? audioSink_->bufferSize() : 0;
+  m[QStringLiteral("hasHeadphoneBus")] = outputActive() && audioIo_.hasIndependentCueRoute();
+  m[QStringLiteral("headphoneRouteAvailable")] = c.supportsIndependentHeadphoneBus();
+  m[QStringLiteral("splitCueRouted")] = outputActive() && audioIo_.hasSplitCueRoute();
+  m[QStringLiteral("hasBoothBus")] = outputActive() && audioIo_.hasRoute(3);
+  m[QStringLiteral("hasStageBus")] = outputActive() && audioIo_.hasRoute(4);
+  QVariantList buses,levels;
+  for (int i=0;i<4;++i) {
+    buses.append(audioSink_ ? audioIo_.routeBus(i) : 0);
+    levels.append(audioSink_ ? audioIo_.routeLevel(i) : 0.f);
+  }
+  m[QStringLiteral("routeBuses")] = buses;
+  m[QStringLiteral("routeLevels")] = levels;
   return m;
 }
 

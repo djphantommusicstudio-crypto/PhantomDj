@@ -34,7 +34,11 @@ SMOKE_DIR="$ROOT/build/android_smoke_arm64"
 DIST_DIR="$ROOT/dist/android"
 KEYSTORE_DIR="${PHANTOM_KEYSTORE_DIR:-$HOME/.phantom-signing}"
 KEYSTORE_PATH="$KEYSTORE_DIR/phantom-local-dev.jks"
-KEY_ALIAS="phantom-dev"
+KEY_ALIAS="${PHANTOM_KEY_ALIAS:-phantom-dev}"
+export PHANTOM_ANDROID_VERSION_CODE="${PHANTOM_ANDROID_VERSION_CODE:-109}"
+[[ "$PHANTOM_ANDROID_VERSION_CODE" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid Android version code" >&2; exit 2; }
+VERSION_NAME="$(sed -nE 's/^project\(djfila_studio VERSION ([0-9.]+).*/\1/p' "$ROOT/native_app/CMakeLists.txt")"
+test -n "$VERSION_NAME"
 BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
 
 echo "=== 1. Toolchain Verification ==="
@@ -76,7 +80,8 @@ echo "=== 3. Configure & Build Native PHANTOM ARM64 APK (org.filadj.studio) ==="
   -DCMAKE_FIND_ROOT_PATH="$DEPS_DIR" \
   -DOPENSSL_ROOT_DIR="$DEPS_DIR" \
   -DPHANTOM_ANDROID_DEPS_DIR="$DEPS_DIR" \
-  -DDJFILA_LIBAV=ON
+  -DDJFILA_LIBAV=ON \
+  -DPHANTOM_ANDROID_VERSION_CODE="$PHANTOM_ANDROID_VERSION_CODE"
 
 cmake --build "$BUILD_DIR" --target apk
 
@@ -84,6 +89,7 @@ RAW_APK="$(find "$BUILD_DIR/android-build/build/outputs/apk" -name '*.apk' | hea
 test -f "$RAW_APK"
 
 echo "=== 4. Sign with Dedicated Local PHANTOM Keystore ==="
+umask 077
 mkdir -p "$KEYSTORE_DIR" "$DIST_DIR"
 if [ ! -f "$KEYSTORE_PATH" ]; then
   echo "Creating dedicated local PHANTOM development keystore at $KEYSTORE_PATH..."
@@ -96,8 +102,8 @@ if [ ! -f "$KEYSTORE_PATH" ]; then
     -dname "CN=PHANTOM Local Dev, OU=Audio, O=PHANTOM, L=Local, C=US"
 fi
 
-ALIGNED_APK="$BUILD_DIR/PHANTOM-0.7.0-109-arm64-aligned.apk"
-SIGNED_APK="$DIST_DIR/PHANTOM-0.7.0-109-arm64-v8a.apk"
+ALIGNED_APK="$BUILD_DIR/PHANTOM-$VERSION_NAME-$PHANTOM_ANDROID_VERSION_CODE-arm64-aligned.apk"
+SIGNED_APK="$DIST_DIR/PHANTOM-$VERSION_NAME-$PHANTOM_ANDROID_VERSION_CODE-arm64-v8a.apk"
 "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
 "$BUILD_TOOLS/apksigner" sign \
   --ks "$KEYSTORE_PATH" \
@@ -108,8 +114,13 @@ SIGNED_APK="$DIST_DIR/PHANTOM-0.7.0-109-arm64-v8a.apk"
   "$ALIGNED_APK"
 
 echo "=== 5. Verify APK Integrity, ABI, Badging & Certs ==="
-"$BUILD_TOOLS/aapt2" dump badging "$SIGNED_APK" | grep -E 'package:|sdkVersion:|targetSdkVersion:|native-code:'
-"$BUILD_TOOLS/apksigner" verify --print-certs "$SIGNED_APK"
+BADGING="$DIST_DIR/$(basename "$SIGNED_APK").badging.txt"
+"$BUILD_TOOLS/aapt2" dump badging "$SIGNED_APK" > "$BADGING"
+grep -E "package: name='org\.filadj\.studio' versionCode='$PHANTOM_ANDROID_VERSION_CODE'" "$BADGING"
+grep -E 'sdkVersion:|targetSdkVersion:|native-code:' "$BADGING"
+grep -F "application-label:'PHANTOM'" "$BADGING"
+python3 "$ROOT/scripts/verify-android-package.py" "$SIGNED_APK"
+"$BUILD_TOOLS/apksigner" verify --print-certs "$SIGNED_APK" | tee "$SIGNED_APK.signer.txt"
 unzip -l "$SIGNED_APK" | grep 'lib/arm64-v8a/'
 sha256sum "$SIGNED_APK" | tee "$SIGNED_APK.sha256"
 

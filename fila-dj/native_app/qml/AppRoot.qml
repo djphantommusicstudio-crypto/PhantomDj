@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Dialogs
 import "components"
 
 ApplicationWindow {
@@ -11,27 +12,76 @@ ApplicationWindow {
     title: "PHANTOM 0.7.0 — Command the Sound"
     color: "#090B13"
 
-    // Keep disabled controls readable on dark hardware screens; no white-on-white Qt fallback.
+    // Set all roles used by Basic controls, including popups whose text uses
+    // windowText rather than text/buttonText. No platform light-palette fallback.
+    palette.window: "#090B13"
+    palette.windowText: "#F1F3F7"
+    palette.base: "#10151E"
+    palette.alternateBase: "#151B29"
     palette.button: "#1A2030"
     palette.buttonText: "#E8F0FA"
+    palette.text: "#F1F3F7"
+    palette.brightText: "#FFFFFF"
+    palette.placeholderText: "#909FB6"
     palette.highlight: "#20D8FF"
     palette.highlightedText: "#090B13"
-    palette.base: "#10151E"
-    palette.text: "#F1F3F7"
-    palette.window: "#090B13"
+    palette.toolTipBase: "#182233"
+    palette.toolTipText: "#F1F3F7"
+    palette.light: "#A0B4CA"
+    palette.midlight: "#7C93AB"
+    palette.mid: "#293348"
+    palette.dark: "#A5B4C9"
+    palette.shadow: "#05080D"
+    palette.link: "#20D8FF"
+    palette.linkVisited: "#9B6DFF"
+    palette.disabled.windowText: "#8793A8"
+    palette.disabled.buttonText: "#8793A8"
+    palette.disabled.text: "#8793A8"
 
     // Mode: 0 = DJ Mode, 1 = Concert, 2 = Stage, 3 = Soundcheck, 4 = Smart, 5 = Diagnostics, 6 = Four decks, 7 = Phantom Link
     property int activeWorkspace: 0
     property var linkInfo: studio.linkState()
     property bool splashVisible: true
-    // Android 15 draws app content edge-to-edge; reserve the status-bar band.
-    readonly property int mobileTopInset: Qt.platform.os === "android" ? 28 : 0
+    objectName: "phantomAppRoot"
+    readonly property bool phone: Qt.platform.os === "android"
+    property var platformInsets: ({top:0, bottom:0, left:0, right:0})
+    readonly property int mobileTopInset: Math.max(0, Number(platformInsets.top || 0))
+    readonly property int mobileBottomInset: Math.max(0, Number(platformInsets.bottom || 0))
+    readonly property int mobileLeftInset: Math.max(0, Number(platformInsets.left || 0))
+    readonly property int mobileRightInset: Math.max(0, Number(platformInsets.right || 0))
+    readonly property real safeWidth: Math.max(1, width - mobileLeftInset - mobileRightInset)
+    readonly property real safeHeight: Math.max(1, height - mobileTopInset - mobileBottomInset)
+    readonly property bool remoteController: appWindow.linkInfo.role === "client"
+    property bool desktopLibraryOpen: false
+
+    function refreshInsets() {
+        if(phone) {
+            const next = studio.androidInsets()
+            if (next && (next.top !== platformInsets.top || next.bottom !== platformInsets.bottom ||
+                         next.left !== platformInsets.left || next.right !== platformInsets.right))
+                appWindow.platformInsets = next
+        }
+    }
+    function selectWorkspace(index) {
+        if(remoteController && index !== 0 && index !== 7) return
+        activeWorkspace = index
+        studio.concertMode = index === 1 || index === 2
+        studio.stageView = index === 2
+    }
+    Component.onCompleted: refreshInsets()
+    onWidthChanged: refreshInsets()
+    onHeightChanged: refreshInsets()
+    Timer { interval: 250; running: appWindow.phone && appWindow.visible; repeat: true; onTriggered: appWindow.refreshInsets() }
+    onActiveWorkspaceChanged: {
+        studio.concertMode = activeWorkspace === 1 || activeWorkspace === 2
+        studio.stageView = activeWorkspace === 2
+    }
 
     Shortcut { sequence: "F11"; onActivated: appWindow.visibility === Window.FullScreen ? appWindow.showNormal() : appWindow.showFullScreen() }
-    Shortcut { sequence: "Ctrl+4"; onActivated: appWindow.activeWorkspace = 6 }
-    Shortcut { sequence: "Ctrl+K"; onActivated: appWindow.activeWorkspace = 7 }
-    Shortcut { sequence: "Ctrl+L"; onActivated: library.open() }
-    Shortcut { sequence: "Ctrl+M"; onActivated: midiPanel.visible ? midiPanel.close() : midiPanel.open() }
+    Shortcut { sequence: "Ctrl+4"; enabled: !appWindow.remoteController; onActivated: appWindow.selectWorkspace(6) }
+    Shortcut { sequence: "Ctrl+K"; onActivated: appWindow.selectWorkspace(7) }
+    Shortcut { sequence: "Ctrl+L"; enabled: !appWindow.remoteController; onActivated: { appWindow.selectWorkspace(0); if(appWindow.phone || appWindow.width < 760) library.open(); else appWindow.desktopLibraryOpen = !appWindow.desktopLibraryOpen } }
+    Shortcut { sequence: "Ctrl+M"; enabled: !appWindow.remoteController; onActivated: midiPanel.visible ? midiPanel.close() : midiPanel.open() }
 
     Timer {
         interval: 750
@@ -40,8 +90,158 @@ ApplicationWindow {
         onTriggered: appWindow.splashVisible = false
     }
 
-    Library { id: library; width: Math.min(appWindow.width, 580); height: appWindow.height }
-    MidiPanel { id: midiPanel; height: appWindow.height }
+    Library {
+        id: library
+        y: appWindow.mobileTopInset
+        width: Math.min(appWindow.width, 580 + appWindow.mobileLeftInset)
+        height: appWindow.safeHeight
+        leftPadding: 6 + appWindow.mobileLeftInset
+        rightPadding: 6 + appWindow.mobileRightInset
+    }
+    MidiPanel {
+        id: midiPanel
+        y: appWindow.mobileTopInset
+        height: appWindow.safeHeight
+        leftPadding: 6 + appWindow.mobileLeftInset
+        rightPadding: 6 + appWindow.mobileRightInset
+    }
+    component StudioMenuItem: MenuItem {
+        id: entry
+        implicitHeight: Math.max(40, contentItem.implicitHeight + topPadding + bottomPadding)
+        contentItem: Text {
+            text: entry.text
+            font: entry.font
+            color: !entry.enabled ? "#8793A8" : entry.highlighted ? "#20D8FF" : "#F1F3F7"
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
+        }
+        background: Rectangle {
+            color: entry.highlighted ? "#24364A" : "transparent"
+            radius: 4
+        }
+    }
+    // The original Live layout stays intact; its existing Studio button now
+    // opens the actual workspaces and tools instead of selecting Live again.
+    Menu {
+        id: studioMenu
+        objectName: "phantomStudioMenu"
+        parent: Overlay.overlay
+        width: Math.min(Math.max(implicitWidth, 230), Math.max(1, appWindow.safeWidth - 16))
+        height: Math.min(implicitHeight, Math.max(1, appWindow.safeHeight - 16))
+        x: appWindow.width - appWindow.mobileRightInset - width - 8
+        y: appWindow.height - appWindow.mobileBottomInset - height - 8
+        background: Rectangle { color: "#111422"; border.color: "#35425A"; radius: 6 }
+        StudioMenuItem {
+            objectName: "phantomStudioLibraryEntry"
+            text: "Music library"
+            enabled: !appWindow.remoteController
+            onTriggered: {
+                appWindow.selectWorkspace(0)
+                if(appWindow.phone || appWindow.width < 760) library.open()
+                else appWindow.desktopLibraryOpen = !appWindow.desktopLibraryOpen
+            }
+        }
+        StudioMenuItem { text: "Prepare"; enabled: !appWindow.remoteController; onTriggered: appWindow.selectWorkspace(8) }
+        StudioMenuItem { text: "Concert"; enabled: !appWindow.remoteController; onTriggered: appWindow.selectWorkspace(1) }
+        StudioMenuItem { text: "Stage"; enabled: !appWindow.remoteController; onTriggered: appWindow.selectWorkspace(2) }
+        StudioMenuItem { text: "Soundcheck"; enabled: !appWindow.remoteController; onTriggered: appWindow.selectWorkspace(3) }
+        StudioMenuItem { text: "Smart"; enabled: !appWindow.remoteController; onTriggered: appWindow.selectWorkspace(4) }
+        StudioMenuItem { text: "Audio settings / Diagnostics"; enabled: !appWindow.remoteController; onTriggered: appWindow.selectWorkspace(5) }
+        StudioMenuItem { text: "Four decks"; enabled: !appWindow.remoteController; onTriggered: appWindow.selectWorkspace(6) }
+        StudioMenuItem { text: "MIDI"; enabled: !appWindow.remoteController; onTriggered: midiPanel.open() }
+        MenuSeparator {}
+        StudioMenuItem { text: studio.emergencyMicMute ? "MIC MUTED" : "MIC MUTE"; enabled: !appWindow.remoteController; onTriggered: studio.emergencyMicMute = !studio.emergencyMicMute }
+        StudioMenuItem { text: studio.safeMode ? "SAFE: ON" : "SAFE MODE"; enabled: !appWindow.remoteController; onTriggered: studio.safeMode = !studio.safeMode }
+        StudioMenuItem { text: "About"; onTriggered: aboutDialog.open() }
+    }
+
+    // Same local catalog and native playback entry point as the original drawer.
+    // Reusable for the optional desktop dock and the full-window Prepare view.
+    component PrepareLibrary: Rectangle {
+        id: panel
+        property bool docked: false
+        property var rows: []
+        signal closeRequested()
+        color: "#101620"
+        border.color: "#2b3648"
+        radius: 6
+        function refresh() { rows = studio.libraryEntries() }
+        Component.onCompleted: refresh()
+        onVisibleChanged: if(visible) refresh()
+        Connections { target: studio; function onCatalogChanged() { if(panel.visible) panel.refresh() } }
+        FileDialog {
+            id: importFile
+            nameFilters: ["Audio files (*.wav *.WAV *.mp3 *.MP3 *.flac *.aac *.m4a *.ogg *.opus *.aiff *.aif)"]
+            onAccepted: {
+                if(!appWindow.remoteController) studio.load(deckSelect.currentIndex, selectedFile)
+                studio.setPlatformPickerActive(false)
+            }
+            onRejected: studio.setPlatformPickerActive(false)
+        }
+        FolderDialog {
+            id: importFolder
+            onAccepted: studio.scanFolder(selectedFolder)
+        }
+        ColumnLayout {
+            anchors.fill: parent; anchors.margins: 6; spacing: 4
+            RowLayout {
+                Layout.fillWidth: true
+                Label { text: panel.docked ? "LIBRARY" : "PREPARE"; color: "#20D8FF"; font.bold: true }
+                Item { Layout.fillWidth: true }
+                ComboBox { id: deckSelect; model:["Deck A","Deck B"]; Layout.preferredWidth: 88 }
+                Button { text:"Import"; onClicked:{ studio.setPlatformPickerActive(true); importFile.open() } }
+                Button { text:"Scan folder"; visible: !appWindow.phone && panel.width >= 760; enabled: !studio.concertMode; onClicked:importFolder.open() }
+                Button { text:"Close"; onClicked:panel.closeRequested() }
+            }
+            TextField {
+                id: filter
+                Layout.fillWidth: true
+                placeholderText: "Search tracks, artists, folders, playlists, BPM, key"
+                Accessible.name: "Search music library"
+            }
+            RowLayout {
+                visible: !panel.docked || panel.height > 150
+                Layout.fillWidth: true
+                CheckBox { id: favorite; text:"★"; }
+                ComboBox { id: sortBy; model:["Title","Artist","BPM","Key","Playlist"]; Layout.preferredWidth: 115 }
+                Label { text: tracks.count + " tracks"; color:"#99acc4"; Layout.fillWidth:true }
+                Button { text:"Filters / playlists"; onClicked:library.open() }
+            }
+            ListView {
+                id: tracks
+                objectName: "phantomPrepareTracks"
+                Layout.fillWidth:true; Layout.fillHeight:true; clip:true
+                model: panel.rows.filter(t => (!favorite.checked || t.favorite) &&
+                    [t.name,t.artist,t.album,t.genre,t.key,t.playlist,t.path,t.bpm].join(" ").toLowerCase().includes(filter.text.toLowerCase()))
+                    .sort((a,b) => sortBy.currentIndex === 2 ? Number(a.bpm||0)-Number(b.bpm||0) :
+                        String(a[["name","artist","bpm","key","playlist"][sortBy.currentIndex]]||"").localeCompare(String(b[["name","artist","bpm","key","playlist"][sortBy.currentIndex]]||"")))
+                keyNavigationEnabled: true
+                focus: true
+                currentIndex: count>0 ? 0 : -1
+                delegate: ItemDelegate {
+                    id: trackRow
+                    required property var modelData
+                    required property int index
+                    width: tracks.width
+                    height: appWindow.phone ? 48 : 34
+                    highlighted: ListView.isCurrentItem
+                    onClicked: tracks.currentIndex = index
+                    onDoubleClicked: if(modelData.exists !== false) studio.openTrack(deckSelect.currentIndex,modelData.path)
+                    RowLayout {
+                        anchors.fill:parent; anchors.leftMargin: 6; anchors.rightMargin: 6
+                        Label { text:modelData.name||""; color:"#F1F3F7"; elide:Text.ElideRight; Layout.fillWidth:true }
+                        Label { text:modelData.artist||""; color:"#99acc4"; elide:Text.ElideRight; visible: panel.width >= 580; Layout.preferredWidth:panel.width*0.17 }
+                        Label { text:modelData.bpm ? Number(modelData.bpm).toFixed(1)+" BPM" : "—"; color:"#99acc4"; visible:panel.width>=580; Layout.preferredWidth:70 }
+                        Label { text:modelData.key||"—"; color:"#99acc4"; visible:panel.width>=700; Layout.preferredWidth:42 }
+                        Label { text:modelData.playlist||""; color:"#99acc4"; visible:panel.width>=900; elide:Text.ElideRight; Layout.preferredWidth:110 }
+                        Button { text: "A"; enabled:modelData.exists!==false; onClicked:studio.openTrack(0,modelData.path); Accessible.name:"Load Deck A" }
+                        Button { text: "B"; enabled:modelData.exists!==false; onClicked:studio.openTrack(1,modelData.path); Accessible.name:"Load Deck B" }
+                    }
+                }
+                Keys.onReturnPressed: if(currentItem && currentItem.modelData.exists!==false) studio.openTrack(deckSelect.currentIndex,currentItem.modelData.path)
+            }
+        }
+    }
 
     Dialog {
         id: aboutDialog
@@ -95,32 +295,59 @@ ApplicationWindow {
     Connections {
         target: studio
         function onProblem(message) { notice.text = message; notice.open() }
-        function onLinkUpdated() { appWindow.linkInfo = studio.linkState() }
+        function onLinkUpdated() {
+            appWindow.linkInfo = studio.linkState()
+            if(appWindow.remoteController) {
+                if(appWindow.activeWorkspace !== 0 && appWindow.activeWorkspace !== 7)
+                    appWindow.selectWorkspace(0)
+                if(library.visible) library.close()
+                if(midiPanel.visible) midiPanel.close()
+            }
+        }
     }
-    ToolTip { id: notice; timeout: 5000; width: Math.min(420, appWindow.width); x: 8; y: 48 }
+    ToolTip {
+        id: notice
+        objectName: "phantomStatusNotice"
+        parent: Overlay.overlay
+        timeout: 5000
+        width: Math.min(420, Math.max(1, appWindow.safeWidth - 16))
+        x: appWindow.mobileLeftInset + 8
+        y: Math.max(appWindow.mobileTopInset + 8,
+                    Math.min(appWindow.mobileTopInset + 48, appWindow.height - appWindow.mobileBottomInset - height - 8))
+        contentItem: Text {
+            text: notice.text; font: notice.font; color: "#F1F3F7"
+            wrapMode: Text.Wrap
+        }
+        background: Rectangle { color: "#182233"; border.color: "#52627C"; radius: 6 }
+    }
 
     header: ToolBar {
+        objectName: "phantomWorkspaceHeader"
         visible: appWindow.activeWorkspace !== 0
-        y: appWindow.mobileTopInset
         width: parent ? parent.width : appWindow.width
-        implicitHeight: visible ? 54 : 0
+        implicitHeight: visible ? 54 + appWindow.mobileTopInset : 0
         background: Rectangle { color: "#111422"; border.color: "#252B42" }
         RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: 8
-            anchors.rightMargin: 8
+            anchors.topMargin: appWindow.mobileTopInset
+            anchors.leftMargin: 8 + appWindow.mobileLeftInset
+            anchors.rightMargin: 8 + appWindow.mobileRightInset
             spacing: 6
 
-            Button { text: "Library"; onClicked: library.open() }
+            Button { text: appWindow.remoteController ? "DJ" : "Library"; onClicked: appWindow.remoteController ? appWindow.selectWorkspace(0) : library.open() }
             ComboBox {
-                visible: appWindow.width < 1140
+                objectName: "phantomWorkspaceChooser"
+                popup.topMargin: appWindow.mobileTopInset + 6
+                popup.bottomMargin: appWindow.mobileBottomInset + 6
+                popup.leftMargin: appWindow.mobileLeftInset + 6
+                popup.rightMargin: appWindow.mobileRightInset + 6
+                visible: appWindow.width < 1140 && !appWindow.remoteController
                 Layout.fillWidth: true
-                model: ["DJ","Concert","Stage","Soundcheck","Smart","Diagnostics","Four decks","Phantom Link"]
+                model: ["DJ","Concert","Stage","Soundcheck","Smart","Diagnostics","Four decks","Phantom Link","Prepare"]
                 currentIndex: appWindow.activeWorkspace
                 onActivated: {
-                    appWindow.activeWorkspace = currentIndex
-                    studio.concertMode = currentIndex === 1 || currentIndex === 2
-                    studio.stageView = currentIndex === 2
+                    appWindow.selectWorkspace(currentIndex)
+                    currentIndex = appWindow.activeWorkspace
                 }
             }
             ToolButton {
@@ -149,13 +376,13 @@ ApplicationWindow {
                     font.letterSpacing: 1.8
                 }
             }
-            Button { visible: appWindow.width >= 1140; text: "DJ"; highlighted: appWindow.activeWorkspace === 0; onClicked: { appWindow.activeWorkspace = 0; studio.concertMode = false; studio.stageView = false } }
-            Button { visible: appWindow.width >= 1140; text: "Concert"; highlighted: appWindow.activeWorkspace === 1; onClicked: { appWindow.activeWorkspace = 1; studio.concertMode = true; studio.stageView = false } }
-            Button { visible: appWindow.width >= 1140; text: "Stage"; highlighted: appWindow.activeWorkspace === 2; onClicked: { appWindow.activeWorkspace = 2; studio.concertMode = true; studio.stageView = true } }
-            Button { visible: appWindow.width >= 1140; text: "Soundcheck"; highlighted: appWindow.activeWorkspace === 3; onClicked: appWindow.activeWorkspace = 3 }
-            Button { visible: appWindow.width >= 1140; text: "Smart"; highlighted: appWindow.activeWorkspace === 4; onClicked: appWindow.activeWorkspace = 4 }
-            Button { visible: appWindow.width >= 1140; text: "Diag"; highlighted: appWindow.activeWorkspace === 5; onClicked: appWindow.activeWorkspace = 5 }
-            Button { visible: appWindow.width >= 1140; text: "4 Decks"; highlighted: appWindow.activeWorkspace === 6; onClicked: appWindow.activeWorkspace = 6 }
+            Button { visible: appWindow.width >= 1140 && !appWindow.remoteController; text: "DJ"; highlighted: appWindow.activeWorkspace === 0; onClicked: { appWindow.activeWorkspace = 0; studio.concertMode = false; studio.stageView = false } }
+            Button { visible: appWindow.width >= 1140 && !appWindow.remoteController; text: "Concert"; highlighted: appWindow.activeWorkspace === 1; onClicked: { appWindow.activeWorkspace = 1; studio.concertMode = true; studio.stageView = false } }
+            Button { visible: appWindow.width >= 1140 && !appWindow.remoteController; text: "Stage"; highlighted: appWindow.activeWorkspace === 2; onClicked: { appWindow.activeWorkspace = 2; studio.concertMode = true; studio.stageView = true } }
+            Button { visible: appWindow.width >= 1140 && !appWindow.remoteController; text: "Soundcheck"; highlighted: appWindow.activeWorkspace === 3; onClicked: appWindow.activeWorkspace = 3 }
+            Button { visible: appWindow.width >= 1140 && !appWindow.remoteController; text: "Smart"; highlighted: appWindow.activeWorkspace === 4; onClicked: appWindow.activeWorkspace = 4 }
+            Button { visible: appWindow.width >= 1140 && !appWindow.remoteController; text: "Diag"; highlighted: appWindow.activeWorkspace === 5; onClicked: appWindow.activeWorkspace = 5 }
+            Button { visible: appWindow.width >= 1140 && !appWindow.remoteController; text: "4 Decks"; highlighted: appWindow.activeWorkspace === 6; onClicked: appWindow.activeWorkspace = 6 }
             Button {
                 visible: appWindow.width >= 1140
                 text: appWindow.linkInfo.state === 4 ? "Link ●" : "Phantom Link"
@@ -165,7 +392,7 @@ ApplicationWindow {
             Item { Layout.fillWidth: true }
 
             Button {
-                visible: appWindow.width >= 680
+                visible: appWindow.width >= 680 && !appWindow.remoteController
                 text: "MIDI"
                 highlighted: midiPanel.visible
                 onClicked: midiPanel.visible ? midiPanel.close() : midiPanel.open()
@@ -176,12 +403,13 @@ ApplicationWindow {
                 onClicked: aboutDialog.open()
             }
             Button {
+                visible: !appWindow.remoteController
                 text: studio.emergencyMicMute ? "MIC MUTED" : "MIC MUTE"
                 highlighted: studio.emergencyMicMute
                 onClicked: studio.emergencyMicMute = !studio.emergencyMicMute
             }
             Button {
-                visible: appWindow.width >= 550
+                visible: appWindow.width >= 550 && !appWindow.remoteController
                 text: studio.safeMode ? "SAFE: ON" : "SAFE MODE"
                 highlighted: studio.safeMode
                 onClicked: studio.safeMode = !studio.safeMode
@@ -190,14 +418,18 @@ ApplicationWindow {
     }
 
     Item {
+        objectName: "phantomSafeContent"
         anchors.fill: parent
-        anchors.topMargin: appWindow.mobileTopInset
+        anchors.topMargin: appWindow.activeWorkspace === 0 ? appWindow.mobileTopInset : 0
+        anchors.bottomMargin: appWindow.mobileBottomInset
+        anchors.leftMargin: appWindow.mobileLeftInset
+        anchors.rightMargin: appWindow.mobileRightInset
 
         StackLayout {
             anchors.fill: parent
             currentIndex: appWindow.activeWorkspace
 
-            // 0: Authoritative Native Responsive DJ Mode (Portrait + Landscape + Phantom Sense)
+            // 0: Original Native Responsive DJ Mode (Portrait + Landscape + Phantom Sense)
             Item {
                 id: djHost
                 QtObject {
@@ -216,11 +448,24 @@ ApplicationWindow {
                 // Use the original Phantom Live interface shown in the approved reference screenshots.
                 // It owns the mirrored A/B layout, portrait behavior, waveform arena, platters,
                 // transport controls, hot-cue pads, and bottom mixer tray.
-                Live {
+                SplitView {
                     anchors.fill: parent
-                    prefs: djPrefs
-                    onDesk: appWindow.activeWorkspace = 0
-                    onLink: appWindow.activeWorkspace = 7
+                    orientation: Qt.Vertical
+                    Live {
+                        SplitView.fillHeight: true
+                        SplitView.minimumHeight: Math.min(djHost.height, 340)
+                        prefs: djPrefs
+                        onDesk: studioMenu.open()
+                        onLink: appWindow.selectWorkspace(7)
+                    }
+                    PrepareLibrary {
+                        visible: appWindow.desktopLibraryOpen && !appWindow.phone && !appWindow.remoteController && djHost.width >= 760 && djHost.height >= 485
+                        docked: true
+                        SplitView.preferredHeight: Math.max(145, djHost.height * 0.30)
+                        SplitView.minimumHeight: 145
+                        SplitView.maximumHeight: Math.max(145, djHost.height - 340)
+                        onCloseRequested: appWindow.desktopLibraryOpen = false
+                    }
                 }
             }
 
@@ -244,6 +489,8 @@ ApplicationWindow {
 
             // 7: Native Offline Phantom Link
             PhantomLink {}
+            // 8: Full-window local library / track preparation without changing playback
+            PrepareLibrary { onCloseRequested: appWindow.selectWorkspace(0) }
         }
 
         // Minimal non-blocking startup splash (below header toolbar so emergency controls stay accessible)

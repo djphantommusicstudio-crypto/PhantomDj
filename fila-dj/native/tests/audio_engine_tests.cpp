@@ -300,7 +300,7 @@ void testAll26PluginsRealSignals() {
 
 // 5. Native Smart Engine (SQLite3 versioned cache, async worker, manual override & assistant)
 void testNativeSmartEngine() {
-  const std::string dbPath = "/tmp/djfila_smart_test.sqlite";
+  const std::string dbPath = (std::filesystem::temp_directory_path()/"djfila_smart_test.sqlite").string();
   std::error_code ec;
   std::filesystem::remove(dbPath, ec);
 
@@ -369,7 +369,7 @@ void testSoundcheckAndMultitrackRecorder() {
   vp.name = "Main Club Hall";
   vp.mic0Gain = 0.52f;
   vp.mic0Preset = "Concert Vocals";
-  const std::string vpPath = "/tmp/djfila_venue_test.cfg";
+  const std::string vpPath = (std::filesystem::temp_directory_path()/"djfila_venue_test.cfg").string();
   assert(sc.saveVenueProfile(vpPath, vp));
   VenueProfile loaded;
   assert(sc.loadVenueProfile(vpPath, loaded) && loaded.name == "Main Club Hall");
@@ -377,8 +377,8 @@ void testSoundcheckAndMultitrackRecorder() {
   std::filesystem::remove(vpPath, ec);
 
   // Background multitrack WAV recorder (32-bit Float simultaneous Master + Mic stems)
-  const std::string fMst = "/tmp/djfila_rec_master.wav";
-  const std::string fMic = "/tmp/djfila_rec_mic.wav";
+  const std::string fMst = (std::filesystem::temp_directory_path()/"djfila_rec_master.wav").string();
+  const std::string fMic = (std::filesystem::temp_directory_path()/"djfila_rec_mic.wav").string();
   MultitrackWavRecorder rec;
   assert(rec.start(48000.0, WavFormat::Float32, {{"master", fMst}, {"mic", fMic}}));
   auto tone = makeSine(48000.0, 440.0f, 256, 0.4f);
@@ -654,6 +654,9 @@ void testMidiControllerAndLearn() {
   assert(std::abs(events.back().relativeDelta - 4.5f) < 1e-4f);
   midi.processIncomingMessage(0x90, 0x24, 127, "test-deck");
   assert(events.back().target == "deckA.play" && events.back().pressed);
+  midi.processIncomingMessage(0x80,0x24,64,"test-deck"); // hardware Note Off can use nonzero release velocity
+  assert(events.back().target=="deckA.play" && !events.back().pressed);
+
 
   // LED feedback writes outgoing message to monitor log (and winmm on Windows when connected)
   midi.sendLedFeedback("deckA.play", true);
@@ -663,7 +666,7 @@ void testMidiControllerAndLearn() {
   // 4. Profile JSON export/import round-trip & file persistence
   midi.setProfileMetadata("PHANTOM Test Controller", "PHANTOM", "DualDeck-1");
   const std::string json = midi.exportProfileJson();
-  const std::string tmpPath = "/tmp/phantom_midi_profile_test.json";
+  const std::string tmpPath = (std::filesystem::temp_directory_path()/"phantom_midi_profile_test.json").string();
   assert(midi.saveProfileToFile(tmpPath));
 
   MidiControllerManager restored;
@@ -672,6 +675,19 @@ void testMidiControllerAndLearn() {
   assert(restored.activeProfile().name == "PHANTOM Test Controller");
   assert(restored.mappings().size() == 3);
   std::remove(tmpPath.c_str());
+
+  // Clock/active-sensing and release packets must not steal MIDI Learn.
+  restored.startLearn("deckB.tempo",MidiControlType::Fader);
+  restored.processIncomingMessage(0xF8,0,0,"test-deck");
+  restored.processIncomingMessage(0x80,0x24,64,"test-deck");
+  assert(restored.isLearning());
+  restored.processIncomingMessage(0xE1,12,40,"test-deck");
+  assert(!restored.isLearning());
+  restored.setControlCallback([&](const MidiControlEvent& ev){events.push_back(ev);});
+  restored.processIncomingMessage(0xE1,127,127,"test-deck");
+  assert(events.back().target=="deckB.tempo" && std::abs(events.back().normalizedValue-1.f)<1e-6f);
+  restored.processIncomingMessage(0xE1,0,0,"test-deck");
+  assert(events.back().target=="deckB.tempo" && events.back().normalizedValue==0.f);
 
   std::cout << "[MIDI-CONTROLLER] Learn, Fader, JogWheel, Pad/Button, LED Feedback & JSON Profile I/O OK ("
             << midi.backendName() << ")\n";

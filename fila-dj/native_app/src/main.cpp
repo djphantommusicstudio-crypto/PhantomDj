@@ -1,4 +1,5 @@
 #include "recording_export.hpp"
+#include "startup_trace.hpp"
 #include <QDebug>
 #include <string_view>
 #include "studio_backend.hpp"
@@ -20,15 +21,41 @@ int main(int argc, char* argv[]) {
     qInfo().noquote()<<destination;
     return 0;
   }
+  // Qt can emit plugin-unload messages from DLL static destructors after
+  // main returns. Restore the prior handler before the executable's CRT
+  // teardown; the trace handler uses std::ofstream/locale and is no longer
+  // safe once that teardown begins (Windows CDB verified this crash path).
+  struct ScopedStartupMessageHandler {
+    const bool enabled = std::getenv("PHANTOM_STARTUP_TRACE") != nullptr;
+    QtMessageHandler previous = nullptr;
+    ScopedStartupMessageHandler() {
+      if (enabled) previous = qInstallMessageHandler(
+          [](QtMsgType, const QMessageLogContext&, const QString& text) {
+            const auto bytes = text.toUtf8();
+            phantomStartupTrace(bytes.constData());
+          });
+    }
+    ~ScopedStartupMessageHandler() {
+      if (enabled) qInstallMessageHandler(previous);
+    }
+  } traceHandler; // Declared before app: restored after all local teardown.
+  phantomStartupTrace("main: before QGuiApplication");
+  PhantomStartupTraceEnd appEnd{"main: QGuiApplication destroyed"};
   QGuiApplication app(argc, argv);
+  phantomStartupTrace("main: QGuiApplication initialized");
   // Preserve applicationName("DjFila") so existing SQLite catalog & QSettings migrate seamlessly.
   QGuiApplication::setApplicationName(QStringLiteral("DjFila"));
   QGuiApplication::setApplicationDisplayName(QStringLiteral("PHANTOM"));
   QGuiApplication::setApplicationVersion(QStringLiteral("0.7.0"));
   QQuickStyle::setStyle(QStringLiteral("Basic"));
 
+  phantomStartupTrace("main: constructing StudioBackend");
+  PhantomStartupTraceEnd studioEnd{"main: StudioBackend destroyed"};
   djfila::StudioBackend studio;
+  phantomStartupTrace("main: StudioBackend constructed");
+  PhantomStartupTraceEnd qmlEnd{"main: QQmlApplicationEngine destroyed"};
   QQmlApplicationEngine engine;
+  phantomStartupTrace("main: QML engine constructed");
   engine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
   // Load self-contained embedded Qt resources first (zero dependency on build directories).
   const bool hasQrc = QFile::exists(QStringLiteral(":/phantom/AppRoot.qml"));
@@ -46,9 +73,20 @@ int main(int argc, char* argv[]) {
       &engine, &QQmlApplicationEngine::objectCreationFailed, &app,
       []() { QCoreApplication::exit(-1); },
       Qt::QueuedConnection);
+  phantomStartupTrace("main: loading QML entry");
   engine.load(entry);
+  phantomStartupTrace("main: QML entry returned");
   if (engine.rootObjects().isEmpty()) return -1;
-  studio.configure(0,256);
-  if (app.arguments().contains("--check-startup")) return 0;
+#ifndef Q_OS_ANDROID
+  phantomStartupTrace("main: configuring default audio output");
+  studio.configure(-1,256);
+  phantomStartupTrace("main: audio configure returned");
+#endif
+  // Android targetSdk 35 requires top-app audio focus. Configure the
+  // physical sink lazily on an actual foreground playback request.
+  if (app.arguments().contains("--check-startup")) {
+    phantomStartupTrace("main: startup check completed; destroying application objects");
+    return 0;
+  }
   return app.exec();
 }

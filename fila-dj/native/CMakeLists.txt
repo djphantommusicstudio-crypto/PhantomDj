@@ -57,9 +57,9 @@ add_executable(djfila_audio_tests
 
 target_link_libraries(djfila_audio_tests PRIVATE djfila_audio)
 if(MSVC)
-  target_compile_options(djfila_audio_tests PRIVATE /O2 /W3 /permissive- /EHsc /utf-8)
+  target_compile_options(djfila_audio_tests PRIVATE /O2 /W3 /permissive- /EHsc /utf-8 /UNDEBUG)
 else()
-  target_compile_options(djfila_audio_tests PRIVATE -O2 -Wall -Wextra)
+  target_compile_options(djfila_audio_tests PRIVATE -O2 -Wall -Wextra -UNDEBUG)
 endif()
 
 add_test(NAME djfila_audio_signal_suite COMMAND djfila_audio_tests)

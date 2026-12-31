@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Qt 6.8 lacks public safe-area margins. Use Android's native fitting
+         on API 35, with the bridge measuring any remaining overlap. -->
+    <style name="PhantomLaunchTheme" parent="@style/PhantomBaseTheme">
+        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
+    </style>
+</resources>

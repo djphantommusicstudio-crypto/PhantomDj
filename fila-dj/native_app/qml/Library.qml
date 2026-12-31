@@ -68,16 +68,24 @@ Drawer {
         id: replacement
         property string oldPath
         title: "Locate the same track to restore its cues and grid"
-        onAccepted: studio.relinkTrack(oldPath,selectedFile)
+        onAccepted: {
+            studio.relinkTrack(oldPath,selectedFile)
+            studio.setPlatformPickerActive(false)
+        }
+        onRejected: studio.setPlatformPickerActive(false)
     }
-    FolderDialog { id: folder; onAccepted: studio.scanFolder(selectedFolder) }
+    FolderDialog {
+        id: folder
+        onAccepted: { studio.scanFolder(selectedFolder); studio.setPlatformPickerActive(false) }
+        onRejected: studio.setPlatformPickerActive(false)
+    }
     background: Rectangle { color: "#10151e" }
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 12
         RowLayout {
             Label { text: "Local library"; color: "#20d8ff"; font.bold: true; Layout.fillWidth: true }
-            Button { text: "Scan folder"; enabled: !studio.concertMode; onClicked: folder.open() }
+            Button { text: "Scan folder"; visible: Qt.platform.os !== "android"; enabled: !studio.concertMode; onClicked: { studio.setPlatformPickerActive(true); folder.open() } }
             Button { text: "Close"; onClicked: drawer.close() }
         }
         TextField { id: query; Layout.fillWidth: true; placeholderText: "Title, artist, album, genre or key" }
@@ -167,6 +175,7 @@ Drawer {
                     onClicked: {
                         if (!modelData.exists) {
                             replacement.oldPath=modelData.path
+                            studio.setPlatformPickerActive(true)
                             replacement.open()
                         } else if (studio.openTrack(deck.currentIndex,modelData.path)) drawer.close()
                     }

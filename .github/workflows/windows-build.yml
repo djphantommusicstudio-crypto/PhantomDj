@@ -3,7 +3,7 @@ name: PHANTOM Windows Build
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, compatibility-stabilization]
     paths:
       - "fila-dj/**"
       - ".github/workflows/windows-build.yml"
@@ -53,26 +53,45 @@ jobs:
           ninja --version
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows-x64.ps1 -SkipTests
 
-      - name: Complete portable runtime bundle
+      - name: Verify final portable runtime bundle
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "fila-dj\build\windows-stage\PHANTOM"
-          $vcpkgBin = Join-Path $env:GITHUB_WORKSPACE "fila-dj\build\vcpkg_installed\x64-windows\bin"
-          if (Test-Path $vcpkgBin) {
-            Get-ChildItem "$vcpkgBin\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stage -Force
-          }
+          # The packaging script has already deployed every dependency before hashing.
+          # Never write to a staged bundle after startup verification and ZIP creation.
           if (-not (Test-Path (Join-Path $stage "PHANTOM.exe"))) {
             throw "PHANTOM.exe was not produced"
           }
 
       - name: Upload Windows artifact
+        if: always() && hashFiles('fila-dj/dist/PHANTOM-Windows-x64.json') != ''
         uses: actions/upload-artifact@v4
         with:
           name: PHANTOM-Windows-x64
           path: |
             fila-dj/build/windows-stage/PHANTOM
             fila-dj/dist/PHANTOM-Portable-x64.zip
+            fila-dj/dist/PHANTOM-Setup-x64.exe
             fila-dj/dist/PHANTOM-Windows-x64.sha256
             fila-dj/dist/PHANTOM-Windows-x64.json
+            fila-dj/dist/PHANTOM-startup-*.txt
           if-no-files-found: error
           retention-days: 14
+
+      # The original packaging route remains unchanged. Run automated regression checks
+      # after uploading the artifact so a failing test never erases packaging evidence.
+      - name: Verify compatibility branch native tests
+        if: github.ref_name == 'compatibility-stabilization'
+        shell: pwsh
+        working-directory: fila-dj
+        run: |
+          # Test-only executable; native runtime still uses the packaged libav libraries.
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "FFmpeg test fixture tool installation failed." }
+            $env:PATH = "$env:ChocolateyInstall\bin;$env:PATH"
+          }
+          ffmpeg -version
+          if ($LASTEXITCODE -ne 0) { throw "FFmpeg test fixture tool failed preflight." }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\test-windows.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
