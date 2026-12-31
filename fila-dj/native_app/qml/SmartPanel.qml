@@ -8,17 +8,20 @@ ScrollView {
     property var plan: studio.smartTransitionPlan(0, 1)
     property int mode: studio.smartMode()
     property var profile: studio.analysisProfile(targetDeck.currentIndex)
+    readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
     function refresh() {
-        root.profile=studio.analysisProfile(targetDeck.currentIndex)
+        root.profile=studio.analysisProfile(Math.max(0, targetDeck.currentIndex))
         root.plan=studio.smartTransitionPlan(0,1)
-        curve.requestPaint()
+        curve.safeRequestPaint()
     }
     property var recs: studio.smartRecommendations(0)
+    onVisibleChanged: if (visible) refresh()
+    onAppForegroundChanged: if (visible && appForeground) curve.safeRequestPaint()
 
     Connections {
         target: studio
-        function onLoaded(deck) { root.refresh() }
-        function onAnalysisReady(deck) { root.refresh() }
+        function onLoaded(deck) { if (root.visible) root.refresh() }
+        function onAnalysisReady(deck) { if (root.visible) root.refresh() }
     }
     ColumnLayout {
         width: root.availableWidth - 24
@@ -57,12 +60,17 @@ ScrollView {
             Layout.fillWidth: true
             Layout.preferredHeight: 82
             visible: !!root.profile.curve
-            onWidthChanged: if (visible) requestPaint()
-            onHeightChanged: if (visible) requestPaint()
-            onVisibleChanged: if (visible) requestPaint()
+            function safeRequestPaint() {
+                if (root.visible && visible && available && width >= 1 && height >= 1 && root.appForeground) requestPaint()
+            }
+            onWidthChanged: safeRequestPaint()
+            onHeightChanged: safeRequestPaint()
+            onVisibleChanged: if (visible) safeRequestPaint()
+            onAvailableChanged: if (available) safeRequestPaint()
             onPaint: {
-                if (width <= 0 || height <= 0) return
+                if (!visible || width < 1 || height < 1) return
                 let c=getContext("2d")
+                if (!c) return
                 c.clearRect(0,0,width,height)
                 let data=root.profile.curve || []
                 for(let i=0;i<data.length;i++) {

@@ -8,9 +8,10 @@ ScrollView {
     property var scStatus: studio.soundcheckStatus()
     property var hwCaps: studio.hardwareCapsMap()
 
+    onVisibleChanged: if (visible) { root.scStatus = studio.soundcheckStatus(); root.hwCaps = studio.hardwareCapsMap() }
     Connections {
         target: studio
-        function onConcertUpdated() { root.scStatus = studio.soundcheckStatus() }
+        function onConcertUpdated() { if (root.visible) root.scStatus = studio.soundcheckStatus() }
     }
 
     ColumnLayout {

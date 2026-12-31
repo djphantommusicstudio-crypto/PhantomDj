@@ -36,8 +36,13 @@ ScrollView {
             source.open()
         }
     }
+    readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
     Component.onCompleted: refreshRecordings()
-    onVisibleChanged: if (visible) refreshRecordings()
+    onVisibleChanged: if (visible) {
+        root.diag = studio.diagnosticsMap()
+        root.rec = studio.recorderStatus()
+        refreshRecordings()
+    }
 
     FileDialog {
         id: source
@@ -50,6 +55,7 @@ ScrollView {
             studio.exportRecording(selectedFile,normalize)
         }
         onRejected: studio.setPlatformPickerActive(false)
+        onVisibleChanged: if (!visible) studio.setPlatformPickerActive(false)
     }
     FileDialog {
         id: destination
@@ -70,6 +76,7 @@ ScrollView {
             result.text = "Cancelled. Private recording retained."
             root.refreshRecordings()
         }
+        onVisibleChanged: if (!visible) studio.setPlatformPickerActive(false)
     }
     Connections {
         target: studio
@@ -93,7 +100,7 @@ ScrollView {
     }
 
     Timer {
-        interval: 250; running: root.visible; repeat: true
+        interval: 250; running: root.visible && root.appForeground; repeat: true
         onTriggered: {
             root.diag = studio.diagnosticsMap()
             var wasRecording = root.rec.active

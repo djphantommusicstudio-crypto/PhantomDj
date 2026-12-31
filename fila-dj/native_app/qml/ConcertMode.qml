@@ -18,8 +18,23 @@ ScrollView {
     }
     PluginEditor { id: editor }
     property var meters: ({})
+    readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+    function refreshView() {
+        root.liveInput = studio.micConnected()
+        root.rackModel = studio.micRackSlots(root.activeMic)
+        root.sceneList = studio.concertScenes()
+        root.hwCaps = studio.hardwareCapsMap()
+        if (!root.liveInput) input.model = studio.inputDevices()
+    }
+    onVisibleChanged: {
+        if (visible) refreshView()
+        else {
+            if (confirmInput.visible) confirmInput.close()
+            if (editor.visible) editor.close()
+        }
+    }
     Timer {
-        interval: 80; running: root.visible; repeat: true
+        interval: 80; running: root.visible && root.appForeground; repeat: true
         onTriggered: {
             let m = studio.micMeters()
             if (m.input !== undefined) root.meters = m
@@ -31,8 +46,9 @@ ScrollView {
 
     Connections {
         target: studio
-        function onConcertUpdated() { root.liveInput=studio.micConnected(); root.rackModel = studio.micRackSlots(root.activeMic); root.sceneList = studio.concertScenes() }
+        function onConcertUpdated() { if (root.visible) { root.liveInput=studio.micConnected(); root.rackModel = studio.micRackSlots(root.activeMic); root.sceneList = studio.concertScenes() } }
         function onChanged() {
+            if (!root.visible) return
             root.hwCaps = studio.hardwareCapsMap()
             if (!root.liveInput) input.model = studio.inputDevices()
         }
@@ -89,7 +105,10 @@ ScrollView {
                     enabled: !root.liveInput
                     Layout.fillWidth: true
                     model: studio.micPresets()
-                    onActivated: studio.applyMicPreset(root.activeMic, currentText)
+                    onActivated: {
+                        if (editor.visible) editor.close()
+                        if (currentText) studio.applyMicPreset(root.activeMic, currentText)
+                    }
                 }
                 RowLayout {
                     Label { text: "Gain"; color: "#9ba8bc" }
@@ -137,7 +156,7 @@ ScrollView {
                     }
                     Button {
                         text: "+ Add"
-                        onClicked: studio.micAddPlugin(root.activeMic, pluginPicker.currentValue)
+                        onClicked: if (pluginPicker.currentValue) studio.micAddPlugin(root.activeMic, pluginPicker.currentValue)
                     }
                 }
                 Repeater {
@@ -152,10 +171,10 @@ ScrollView {
                             text: modelData.name + " · " + modelData.latency + " smp"
                             onClicked: editor.show(root.activeMic,index,modelData.name)
                         }
-                        Button { text: "▲"; enabled: !root.liveInput && index > 0; onClicked: studio.micMovePlugin(root.activeMic, index, index - 1) }
-                        Button { text: "▼"; enabled: !root.liveInput && index + 1 < root.rackModel.length; onClicked: studio.micMovePlugin(root.activeMic, index, index + 1) }
+                        Button { text: "▲"; enabled: !root.liveInput && index > 0; onClicked: { if (editor.visible) editor.close(); studio.micMovePlugin(root.activeMic, index, index - 1) } }
+                        Button { text: "▼"; enabled: !root.liveInput && index + 1 < root.rackModel.length; onClicked: { if (editor.visible) editor.close(); studio.micMovePlugin(root.activeMic, index, index + 1) } }
                         Button { text: modelData.bypass ? "Off" : "On"; highlighted: !modelData.bypass; onClicked: studio.micSetPluginBypass(root.activeMic, index, !modelData.bypass) }
-                        Button { enabled: !root.liveInput; text: "✕"; onClicked: studio.micRemovePlugin(root.activeMic, index) }
+                        Button { enabled: !root.liveInput; text: "✕"; onClicked: { if (editor.visible) editor.close(); studio.micRemovePlugin(root.activeMic, index) } }
                     }
                 }
             }
@@ -215,8 +234,8 @@ ScrollView {
                 RowLayout {
                     visible: root.sceneList.length > 0
                     ComboBox { id: sceneBox; Layout.fillWidth: true; model: root.sceneList }
-                    Button { text: "Recall"; onClicked: studio.recallConcertScene(sceneBox.currentText) }
-                    Button { text: "✕"; onClicked: studio.deleteConcertScene(sceneBox.currentText) }
+                    Button { text: "Recall"; onClicked: if (sceneBox.currentText) studio.recallConcertScene(sceneBox.currentText) }
+                    Button { text: "✕"; onClicked: if (sceneBox.currentText) studio.deleteConcertScene(sceneBox.currentText) }
                 }
             }
         }

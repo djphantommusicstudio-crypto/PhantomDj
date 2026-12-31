@@ -9,6 +9,12 @@ ColumnLayout {
     property bool seekUnlocked: false
     property real zoom: 1
     property var deckColors: ["#20d8ff","#ff982e","#b08aff","#32e2a0"]
+    readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+    function refreshAllLanes() {
+        for (let i=0;i<lanes.count;i++) if (lanes.itemAt(i)) lanes.itemAt(i).refresh()
+    }
+    onVisibleChanged: if (visible && appForeground) refreshAllLanes()
+    onAppForegroundChanged: if (visible && appForeground) refreshAllLanes()
     RowLayout {
         Layout.fillWidth: true
         Button { text: root.vertical ? "Vertical" : "Horizontal"; onClicked: root.vertical = !root.vertical }
@@ -74,16 +80,22 @@ ColumnLayout {
                                     String(t.cues || ""), p.drop, p.breakdown,
                                     root.zoom, root.vertical].join("|")
                         }
-                        onPaintKeyChanged: requestPaint()
-                        onWaveSamplesChanged: requestPaint()
-                        onWidthChanged: requestPaint()
-                        onHeightChanged: requestPaint()
-                        onVisibleChanged: if (visible) requestPaint()
+                        function safeRequestPaint() {
+                            if (root.visible && visible && available && width >= 1 && height >= 1 && root.appForeground) requestPaint()
+                        }
+                        onPaintKeyChanged: safeRequestPaint()
+                        onWaveSamplesChanged: safeRequestPaint()
+                        onWidthChanged: safeRequestPaint()
+                        onHeightChanged: safeRequestPaint()
+                        onVisibleChanged: if (visible) safeRequestPaint()
+                        onAvailableChanged: if (available) safeRequestPaint()
                         onPaint: {
+                            if (!visible || width < 1 || height < 1) return
                             const ctx=getContext("2d")
+                            if (!ctx) return
                             ctx.clearRect(0,0,width,height)
                             const track=lane.track
-                            if (!track || !track.count || width<1 || height<1 || !(span>0)) return
+                            if (!track || !track.count || !(span>0)) return
                             const vertical=root.vertical
                             const length=vertical ? height : width
                             const depth=vertical ? width : height
@@ -106,9 +118,9 @@ ColumnLayout {
                                 rect((track.start-start)*length/span,0,(track.end-track.start)*length/span,depth)
                             }
                             const beat=track.bpm>0 && track.rate>0 ? 60*track.rate/track.bpm : 0
-                            if (beat && beat*length/span>6) {
+                            if (beat>=100 && isFinite(beat) && beat*length/span>6) {
                                 let number=Math.ceil((start-(track.beatFrame || 0))/beat)
-                                for (let frame=(track.beatFrame || 0)+number*beat;frame<start+span;frame+=beat,number++)
+                                for (let frame=(track.beatFrame || 0)+number*beat, drawn=0;frame<start+span && drawn<512;frame+=beat,number++,drawn++)
                                     mark(frame,((number%4)+4)%4===0 ? "#91a0b3" : "#354455",1)
                             }
                             if (wave.length>0) {
@@ -175,7 +187,7 @@ ColumnLayout {
         }
     }
     Timer {
-        interval: 40; running: root.visible; repeat: true
-        onTriggered: { for (let i=0;i<lanes.count;i++) if (lanes.itemAt(i)) lanes.itemAt(i).refresh() }
+        interval: 40; running: root.visible && root.appForeground; repeat: true
+        onTriggered: root.refreshAllLanes()
     }
 }

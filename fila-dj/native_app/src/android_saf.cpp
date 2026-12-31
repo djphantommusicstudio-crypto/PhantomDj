@@ -206,7 +206,8 @@ QVariantMap PlatformAudioSession::windowInsets() {
       "org/filadj/studio/PhantomBridge", "windowInsets", "()J");
   const auto packed = static_cast<quint64>(insets);
   const auto windows = QGuiApplication::topLevelWindows();
-  const qreal dpr = windows.isEmpty() ? 1.0 : qMax(qreal(1.0), windows.first()->devicePixelRatio());
+  const QWindow* firstWindow = windows.isEmpty() ? nullptr : windows.first();
+  const qreal dpr = firstWindow ? qMax(qreal(1.0), firstWindow->devicePixelRatio()) : 1.0;
   result["left"] = qCeil(qreal((packed >> 48) & 0xffff) / dpr);
   result["top"] = qCeil(qreal((packed >> 32) & 0xffff) / dpr);
   result["right"] = qCeil(qreal((packed >> 16) & 0xffff) / dpr);

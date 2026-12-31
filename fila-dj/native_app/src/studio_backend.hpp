@@ -408,7 +408,7 @@ private:
   std::atomic_bool pauseIndex_{};
   quint64 lastPressure_{}, sinkUnderruns_{};
   int cooldownTicks_{};
-  std::array<unsigned,4> generation_{};
+  std::array<std::atomic_uint,4> generation_{};
   std::array<std::shared_ptr<Media>,4> sources_;
 
   QStringList mixQueue_;

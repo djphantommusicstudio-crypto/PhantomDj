@@ -16,12 +16,14 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 import android.provider.OpenableColumns;
+import android.view.Window;
 import android.view.WindowManager;
 import android.view.WindowInsets;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.DisplayCutout;
 import android.graphics.Insets;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -40,6 +42,7 @@ public final class PhantomBridge {
     private static Context sAudioContext = null;
     private static final AtomicInteger sInterruptionEvents = new AtomicInteger();
     private static volatile long sWindowInsets = 0L;
+    private static final AtomicBoolean sInsetsPending = new AtomicBoolean(false);
     private static final int FOCUS_LOST = 1;
     private static final int BECOMING_NOISY = 2;
 
@@ -204,78 +207,105 @@ public final class PhantomBridge {
     // margins twice. Values are physical px; C++ converts to Qt logical px.
     public static long windowInsets() {
         final Activity act = PhantomActivity.activity();
-        if (act == null) return 0L;
-        act.runOnUiThread(() -> {
-            final View decor = act.getWindow().getDecorView();
-            final ViewGroup content = act.findViewById(android.R.id.content);
-            if (content == null || decor.getWidth() <= 0 || decor.getHeight() <= 0) return;
+        if (act == null || act.isFinishing() || act.isDestroyed()) return sWindowInsets;
+        if (!sInsetsPending.compareAndSet(false, true)) return sWindowInsets;
+        try {
+            act.runOnUiThread(() -> {
+                try {
+                    if (act.isFinishing() || act.isDestroyed()) return;
+                    final Window actWindow = act.getWindow();
+                    if (actWindow == null) return;
+                    final View decor = actWindow.getDecorView();
+                    final ViewGroup content = act.findViewById(android.R.id.content);
+                    if (decor == null || content == null || decor.getWidth() <= 0 || decor.getHeight() <= 0) return;
 
-            // QtActivityDelegate.setUpLayout() installs QtRootLayout as this
-            // FrameLayout's direct child via Activity.setContentView(...).
-            final View qtLayout = content.getChildCount() > 0 ? content.getChildAt(0) : content;
-            if (qtLayout.getWidth() <= 0 || qtLayout.getHeight() <= 0) return;
+                    // QtActivityDelegate.setUpLayout() installs QtRootLayout as this
+                    // FrameLayout's direct child via Activity.setContentView(...).
+                    final View qtLayout = content.getChildCount() > 0 ? content.getChildAt(0) : content;
+                    if (qtLayout == null || qtLayout.getWidth() <= 0 || qtLayout.getHeight() <= 0) return;
 
-            final WindowInsets window = decor.getRootWindowInsets();
-            if (window == null) return; // wait for the first inset dispatch
-            int left, top, right, bottom;
-            if (Build.VERSION.SDK_INT >= 30) {
-                final int types = WindowInsets.Type.systemBars() |
-                        WindowInsets.Type.displayCutout() |
-                        WindowInsets.Type.mandatorySystemGestures();
-                final Insets insets = window.getInsets(types);
-                // Root dispatch can be consumed by another view; WindowMetrics
-                // supplies the same window's unconsumed OS insets.
-                final Insets raw = act.getWindowManager().getCurrentWindowMetrics()
-                        .getWindowInsets().getInsets(types);
-                left = Math.max(insets.left, raw.left);
-                top = Math.max(insets.top, raw.top);
-                right = Math.max(insets.right, raw.right);
-                bottom = Math.max(insets.bottom, raw.bottom);
-            } else {
-                left = window.getSystemWindowInsetLeft();
-                top = window.getSystemWindowInsetTop();
-                right = window.getSystemWindowInsetRight();
-                bottom = window.getSystemWindowInsetBottom();
-                final DisplayCutout cutout = window.getDisplayCutout();
-                if (cutout != null) {
-                    left = Math.max(left, cutout.getSafeInsetLeft());
-                    top = Math.max(top, cutout.getSafeInsetTop());
-                    right = Math.max(right, cutout.getSafeInsetRight());
-                    bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+                    final WindowInsets window = decor.getRootWindowInsets();
+                    if (window == null) return; // wait for the first inset dispatch
+                    int left, top, right, bottom;
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        final int types = WindowInsets.Type.systemBars() |
+                                WindowInsets.Type.displayCutout() |
+                                WindowInsets.Type.mandatorySystemGestures();
+                        final Insets insets = window.getInsets(types);
+                        left = insets.left;
+                        top = insets.top;
+                        right = insets.right;
+                        bottom = insets.bottom;
+                        // Root dispatch can be consumed by another view; WindowMetrics
+                        // supplies the same window's unconsumed OS insets.
+                        final WindowManager wm = act.getWindowManager();
+                        if (wm != null) {
+                            final Insets raw = wm.getCurrentWindowMetrics()
+                                    .getWindowInsets().getInsets(types);
+                            left = Math.max(left, raw.left);
+                            top = Math.max(top, raw.top);
+                            right = Math.max(right, raw.right);
+                            bottom = Math.max(bottom, raw.bottom);
+                        }
+                    } else {
+                        left = window.getSystemWindowInsetLeft();
+                        top = window.getSystemWindowInsetTop();
+                        right = window.getSystemWindowInsetRight();
+                        bottom = window.getSystemWindowInsetBottom();
+                        final DisplayCutout cutout = window.getDisplayCutout();
+                        if (cutout != null) {
+                            left = Math.max(left, cutout.getSafeInsetLeft());
+                            top = Math.max(top, cutout.getSafeInsetTop());
+                            right = Math.max(right, cutout.getSafeInsetRight());
+                            bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+                        }
+                    }
+
+                    final int[] decorPos = new int[2];
+                    final int[] qtPos = new int[2];
+                    decor.getLocationInWindow(decorPos);
+                    qtLayout.getLocationInWindow(qtPos);
+                    // Both positions use one window coordinate system, including in
+                    // multi-window and landscape when a cutout/navigation bar is lateral.
+                    final int alreadyLeft = Math.max(0, qtPos[0] - decorPos[0]);
+                    final int alreadyTop = Math.max(0, qtPos[1] - decorPos[1]);
+                    final int alreadyRight = Math.max(0,
+                            decorPos[0] + decor.getWidth() - qtPos[0] - qtLayout.getWidth());
+                    final int alreadyBottom = Math.max(0,
+                            decorPos[1] + decor.getHeight() - qtPos[1] - qtLayout.getHeight());
+                    left = Math.max(0, left - alreadyLeft);
+                    top = Math.max(0, top - alreadyTop);
+                    right = Math.max(0, right - alreadyRight);
+                    bottom = Math.max(0, bottom - alreadyBottom);
+                    sWindowInsets = ((long)(left & 0xffff) << 48) |
+                            ((long)(top & 0xffff) << 32) |
+                            ((long)(right & 0xffff) << 16) |
+                            ((long)(bottom & 0xffff));
+                } catch (RuntimeException ignored) {
+                } finally {
+                    sInsetsPending.set(false);
                 }
-            }
-
-            final int[] decorPos = new int[2];
-            final int[] qtPos = new int[2];
-            decor.getLocationInWindow(decorPos);
-            qtLayout.getLocationInWindow(qtPos);
-            // Both positions use one window coordinate system, including in
-            // multi-window and landscape when a cutout/navigation bar is lateral.
-            final int alreadyLeft = Math.max(0, qtPos[0] - decorPos[0]);
-            final int alreadyTop = Math.max(0, qtPos[1] - decorPos[1]);
-            final int alreadyRight = Math.max(0,
-                    decorPos[0] + decor.getWidth() - qtPos[0] - qtLayout.getWidth());
-            final int alreadyBottom = Math.max(0,
-                    decorPos[1] + decor.getHeight() - qtPos[1] - qtLayout.getHeight());
-            left = Math.max(0, left - alreadyLeft);
-            top = Math.max(0, top - alreadyTop);
-            right = Math.max(0, right - alreadyRight);
-            bottom = Math.max(0, bottom - alreadyBottom);
-            sWindowInsets = ((long)(left & 0xffff) << 48) |
-                    ((long)(top & 0xffff) << 32) |
-                    ((long)(right & 0xffff) << 16) |
-                    ((long)(bottom & 0xffff));
-        });
+            });
+        } catch (RuntimeException ignored) {
+            sInsetsPending.set(false);
+        }
         return sWindowInsets;
     }
 
     public static void setKeepScreenOn(final boolean keepOn) {
         final Activity act = PhantomActivity.activity();
-        if (act == null) return;
-        act.runOnUiThread(() -> {
-            if (keepOn) act.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            else act.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        });
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        try {
+            act.runOnUiThread(() -> {
+                try {
+                    if (act.isFinishing() || act.isDestroyed()) return;
+                    final Window win = act.getWindow();
+                    if (win == null) return;
+                    if (keepOn) win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    else win.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                } catch (RuntimeException ignored) {}
+            });
+        } catch (RuntimeException ignored) {}
     }
 
     public static boolean installVerifiedApk(final String apkPath) {

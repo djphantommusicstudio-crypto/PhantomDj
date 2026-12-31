@@ -12,7 +12,8 @@ Rectangle {
 
     objectName: "phantomOriginalLive"
     property var audioHardware: studio.hardwareCapsMap()
-    Connections { target: studio; function onChanged() { liveView.audioHardware = studio.hardwareCapsMap() } }
+    readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+    Connections { target: studio; function onChanged() { if (liveView.visible) liveView.audioHardware = studio.hardwareCapsMap() } }
     property var session: studio.linkState()
     property var remoteState: ({})
     property bool remote: session.role === "client"
@@ -29,7 +30,20 @@ Rectangle {
     property var deckSnapshots: [emptyTrack, emptyTrack]
     property int stateTick: 0
     // Match the native engine's deck ownership, not the obsolete assignment=19 constant.
-    function deckAllowed(i){ return ready && (!remote || !!(Number(session.deckMask) & (1 << i))) }
+    function deckAllowed(i){ return i >= 0 && i < 4 && ready && (!remote || !!(Number(session.deckMask) & (1 << i))) }
+    function closeTopOverlay() {
+        if (rename.visible) { rename.close(); return true }
+        if (library.visible) { library.close(); return true }
+        if (expanded.visible) { expanded.close(); return true }
+        if (hubOpen) { hubOpen = false; return true }
+        return false
+    }
+    function closeAllPopups() {
+        if (rename.visible) rename.close()
+        if (library.visible) library.close()
+        if (expanded.visible) expanded.close()
+        hubOpen = false
+    }
     function refreshState(){
         if(!strips || !cross || !library) return
         liveView.session = studio.linkState()
@@ -61,7 +75,7 @@ Rectangle {
     readonly property int platterSize: portrait ? Math.round(Math.min(width * 0.42, midH * 0.55))
         : Math.round(Math.min(midH - 4, width * 0.232))
     readonly property int waveX: portrait ? 6 : meterW + platterSize + 14
-    readonly property int waveW: portrait ? width - 12 : Math.max(80, width - 2 * waveX)
+    readonly property int waveW: portrait ? Math.max(1, width - 12) : Math.max(80, width - 2 * waveX)
     readonly property int waveH: portrait ? Math.max(44, midH - platterSize - 8) : midH
     readonly property int wheelY: portrait ? midY + waveH + 5 : midY
     readonly property int wheelH: portrait ? platterSize : midH
@@ -81,7 +95,7 @@ Rectangle {
         studio.perform({id:i,op:op,k:k,value:v})
     }
     function sendWheel(i,frame,bend,drag){
-        if(deckAllowed(i)) studio.perform({op:"wheel",id:i,value:frame,bend:bend,drag:drag})
+        if(i >= 0 && i < 2 && deckAllowed(i)) studio.perform({op:"wheel",id:i,value:frame,bend:bend,drag:drag})
     }
     function deckTrack(i){ return deckSnapshots[i] || emptyTrack }
     function isSynced(i){ return Number(deckTrack(i).syncState || 0) >= 2 }
@@ -100,11 +114,12 @@ Rectangle {
     }
 
     Timer {
-        interval: 30; running: liveView.visible; repeat: true
+        interval: 30; running: liveView.visible && liveView.appForeground; repeat: true
         onTriggered: liveView.refreshState()
     }
     Component.onCompleted: refreshState()
-    onVisibleChanged: if (visible) refreshState()
+    onVisibleChanged: if (visible) { liveView.audioHardware = studio.hardwareCapsMap(); refreshState() }
+    onAppForegroundChanged: if (appForeground && visible) { liveView.audioHardware = studio.hardwareCapsMap(); refreshState() }
     Connections {
         target: studio
         function onLinkUpdated() { if(liveView.visible) liveView.refreshState() }
@@ -157,14 +172,20 @@ Rectangle {
             return [t.count, frameKey, t.rate, t.speed, t.bpm, t.beatFrame,
                     t.loop, t.start, t.end, String(t.cues || ""), liveView.zoom, overview].join("|")
         }
-        onPaintKeyChanged: requestPaint()
-        onWaveSamplesChanged: requestPaint()
-        onVisibleChanged: if(visible) requestPaint()
-        onWidthChanged: requestPaint()
-        onHeightChanged: requestPaint()
+        function safeRequestPaint() {
+            if (liveView.visible && visible && available && width >= 1 && height >= 1 && liveView.appForeground) requestPaint()
+        }
+        onPaintKeyChanged: safeRequestPaint()
+        onWaveSamplesChanged: safeRequestPaint()
+        onVisibleChanged: if(visible) safeRequestPaint()
+        onAvailableChanged: if(available) safeRequestPaint()
+        onWidthChanged: safeRequestPaint()
+        onHeightChanged: safeRequestPaint()
         onPaint: {
-            if(width <= 0 || height <= 0) return
-            let c = getContext("2d"), t = dataNow
+            if(!visible || width < 1 || height < 1) return
+            let c = getContext("2d")
+            if(!c) return
+            let t = dataNow
             c.fillStyle = overview ? "#0b1018" : "#090d14"
             c.fillRect(0, 0, width, height)
             if(!t || !t.count || !waveSamples || !t.rate || !(t.speed > 0)) {
@@ -192,19 +213,21 @@ Rectangle {
 
             if(!overview && t.bpm > 0){
                 let beat = t.rate * 60 / t.bpm
-                let bf = t.beatFrame || 0
-                let first = Math.ceil((start - bf) / beat)
-                c.font = "bold 9px monospace"
-                for(let n = first; bf + n * beat < start + span; n++){
-                    let pos = bf + n * beat
-                    if(pos < 0) continue
-                    let x = px(pos)
-                    let downbeat = ((n % 4) + 4) % 4 === 0
-                    c.fillStyle = downbeat ? "#4b5d75" : "#1f2937"
-                    c.fillRect(x, 0, downbeat ? 1.5 : 1, height)
-                    if(downbeat && height >= 48){
-                        c.fillStyle = "#8ca0ba"
-                        c.fillText(String(Math.floor(n/4) + 1), x + 3, 10)
+                if(beat >= 100 && isFinite(beat)){
+                    let bf = t.beatFrame || 0
+                    let first = Math.ceil((start - bf) / beat)
+                    c.font = "bold 9px monospace"
+                    for(let n = first, drawn = 0; bf + n * beat < start + span && drawn < 512; n++, drawn++){
+                        let pos = bf + n * beat
+                        if(pos < 0) continue
+                        let x = px(pos)
+                        let downbeat = ((n % 4) + 4) % 4 === 0
+                        c.fillStyle = downbeat ? "#4b5d75" : "#1f2937"
+                        c.fillRect(x, 0, downbeat ? 1.5 : 1, height)
+                        if(downbeat && height >= 48){
+                            c.fillStyle = "#8ca0ba"
+                            c.fillText(String(Math.floor(n/4) + 1), x + 3, 10)
+                        }
                     }
                 }
             }
@@ -319,7 +342,7 @@ Rectangle {
         Scope {
             id: waveA
             objectName: "phantomWaveA"
-            x: 0; y: 0; width: parent.width; height: (parent.height - 8) / 2
+            x: 0; y: 0; width: parent.width; height: Math.max(1, (parent.height - 8) / 2)
             deckId: 0
             dataNow: liveView.deckSnapshots[0]
             MouseArea {
@@ -327,10 +350,10 @@ Rectangle {
                 enabled: liveView.deckAllowed(0)
                 property real startX: 0
                 property real startFrac: 0
-                onPressed: m => { startX = m.x; let t = waveA.dataNow; startFrac = t.count ? t.frame / t.count : 0 }
+                onPressed: m => { startX = m.x; let t = waveA.dataNow; startFrac = (t && t.count > 0) ? t.frame / t.count : 0 }
                 onPositionChanged: m => {
                     let t = waveA.dataNow
-                    if(pressed && width > 0 && t.count > 0 && t.rate > 0 && t.speed > 0){
+                    if(pressed && width > 0 && t && t.count > 0 && t.rate > 0 && t.speed > 0){
                         let spanFrac = (10 * t.rate * t.speed / Math.max(1, liveView.zoom)) / t.count
                         liveView.send(0, "seek", 0, Math.max(0, Math.min(1, startFrac - ((m.x - startX) / width) * spanFrac)))
                     }
@@ -340,7 +363,7 @@ Rectangle {
 
         // Beat-phase visual comparison seam between Deck A and Deck B
         Rectangle {
-            x: 0; y: (parent.height - 8) / 2; width: parent.width; height: 8
+            x: 0; y: Math.max(0, (parent.height - 8) / 2); width: parent.width; height: 8
             color: "#111824"
             Canvas {
                 id: phaseSeam
@@ -356,13 +379,18 @@ Rectangle {
                             Math.floor((b.frame || 0)/256), b.count, b.rate, b.speed, b.bpm, b.beatFrame, b.syncState, b.gridConfirmed,
                             liveView.zoom].join("|")
                 }
-                onPaintKeyChanged: requestPaint()
-                onWidthChanged: requestPaint()
-                onHeightChanged: requestPaint()
-                onVisibleChanged: if(visible) requestPaint()
+                function safeRequestPaint() {
+                    if (liveView.visible && visible && available && width >= 1 && height >= 1 && liveView.appForeground) requestPaint()
+                }
+                onPaintKeyChanged: safeRequestPaint()
+                onWidthChanged: safeRequestPaint()
+                onHeightChanged: safeRequestPaint()
+                onVisibleChanged: if(visible) safeRequestPaint()
+                onAvailableChanged: if(available) safeRequestPaint()
                 onPaint: {
-                    if(width <= 0 || height <= 0) return
+                    if(!visible || width < 1 || height < 1) return
                     let c = getContext("2d")
+                    if(!c) return
                     c.clearRect(0, 0, width, height)
                     for(let dIdx = 0; dIdx < 2; dIdx++){
                         let t = liveView.deckSnapshots[dIdx]
@@ -370,9 +398,10 @@ Rectangle {
                         let span = 10 * t.rate * t.speed / Math.max(1, liveView.zoom)
                         let start = t.frame - span / 2
                         let beat = t.rate * 60 / t.bpm
+                        if(!(beat >= 100 && isFinite(beat))) continue
                         let bf = t.beatFrame || 0
                         c.fillStyle = liveView.prefs.colors[dIdx]
-                        for(let n = Math.ceil((start - bf) / beat); bf + n * beat < start + span; n++){
+                        for(let n = Math.ceil((start - bf) / beat), drawn = 0; bf + n * beat < start + span && drawn < 512; n++, drawn++){
                             let pos = bf + n * beat
                             if(pos < 0) continue
                             let x = (pos - start) * width / span
@@ -402,7 +431,7 @@ Rectangle {
 
         Scope {
             id: waveB
-            x: 0; y: (parent.height + 8) / 2; width: parent.width; height: (parent.height - 8) / 2
+            x: 0; y: (parent.height + 8) / 2; width: parent.width; height: Math.max(1, (parent.height - 8) / 2)
             deckId: 1
             dataNow: liveView.deckSnapshots[1]
             MouseArea {
@@ -410,10 +439,10 @@ Rectangle {
                 enabled: liveView.deckAllowed(1)
                 property real startX: 0
                 property real startFrac: 0
-                onPressed: m => { startX = m.x; let t = waveB.dataNow; startFrac = t.count ? t.frame / t.count : 0 }
+                onPressed: m => { startX = m.x; let t = waveB.dataNow; startFrac = (t && t.count > 0) ? t.frame / t.count : 0 }
                 onPositionChanged: m => {
                     let t = waveB.dataNow
-                    if(pressed && width > 0 && t.count > 0 && t.rate > 0 && t.speed > 0){
+                    if(pressed && width > 0 && t && t.count > 0 && t.rate > 0 && t.speed > 0){
                         let spanFrac = (10 * t.rate * t.speed / Math.max(1, liveView.zoom)) / t.count
                         liveView.send(1, "seek", 0, Math.max(0, Math.min(1, startFrac - ((m.x - startX) / width) * spanFrac)))
                     }
@@ -483,7 +512,7 @@ Rectangle {
                         fillMode: Image.PreserveAspectCrop
                         opacity: 0.45
                         source: (!liveView.remote && d.track.cover) || liveView.prefs.art || "../assets/Phantom_App_Icon.png"
-                        sourceSize.width: 96; asynchronous: true
+                        sourceSize.width: 96; sourceSize.height: 96; asynchronous: true
                     }
                     Text {
                         anchors.centerIn: parent
@@ -632,9 +661,9 @@ Rectangle {
                 readonly property int transH: liveView.portrait ? 42 : Math.round(height * 0.32)
                 readonly property int utilH: liveView.portrait ? 37 : 0
                 readonly property int padsY: transH + utilH + (liveView.portrait ? 8 : 3)
-                readonly property int padsH: height - padsY - 2
+                readonly property int padsH: Math.max(24, height - padsY - 2)
                 readonly property int modeW: Math.max(44, Math.min(60, Math.round(width * 0.145)))
-                readonly property int gridW: liveView.portrait ? width : width - modeW - 4
+                readonly property int gridW: Math.max(40, liveView.portrait ? width : width - modeW - 4)
 
                 // Mirrored Transport Strip (outer Mix + rounded Play pill + Cue + Sync + Loop 4 + Expand)
                 Row {
@@ -727,8 +756,8 @@ Rectangle {
                         model: 8
                         Key {
                             required property int index
-                            width: (parent.width - 9) / 4
-                            height: (parent.height - 3) / 2
+                            width: Math.max(1, (parent.width - 9) / 4)
+                            height: Math.max(1, (parent.height - 3) / 2)
                             rad: 5
                             readonly property bool hasCue: !!(d.track.cueMask & (1 << index))
                             readonly property color cueCol: liveView.cuePalette[index]
@@ -739,7 +768,7 @@ Rectangle {
                             activeFill: d.mode === 0 ? Qt.darker(cueCol, 1.18) : Qt.darker(d.ink, 1.55)
                             activeBorder: d.mode === 0 ? Qt.lighter(cueCol, 1.25) : d.ink
                             highlighted: (d.mode === 0 && hasCue) || fxLit
-                            text: d.mode === 0 ? d.labels[index].toUpperCase()
+                            text: d.mode === 0 ? String((d.labels && d.labels[index]) || ("Cue " + (index + 1))).toUpperCase()
                                 : d.mode === 1 ? ("L " + d.loops[index])
                                 : d.mode === 2 ? ((d.jumps[index] > 0 ? "+" : "") + d.jumps[index])
                                 : d.mode === 3 ? liveView.padFxNames[index]
@@ -747,7 +776,7 @@ Rectangle {
                             onPressAndHold: {
                                 if(d.mode === 0 && !liveView.remote){
                                     rename.strip = d; rename.pad = index
-                                    labelEdit.text = d.labels[index]
+                                    labelEdit.text = String((d.labels && d.labels[index]) || ("Cue " + (index + 1)))
                                     rename.open()
                                 }
                             }
@@ -772,8 +801,8 @@ Rectangle {
         visible: liveView.hubOpen
         z: 10
         x: 4; y: liveView.head + 2
-        width: liveView.width - 8
-        height: liveView.height - liveView.head - liveView.bar - 4
+        width: Math.max(1, liveView.width - 8)
+        height: Math.max(40, liveView.height - liveView.head - liveView.bar - 4)
         radius: 8
         color: "#f20d131c"
         border.color: "#2e3b4e"
@@ -796,7 +825,7 @@ Rectangle {
                     id: chRow
                     required property int index
                     width: parent.width
-                    height: liveView.portrait ? 204 : (parent.height - 38) / 2
+                    height: liveView.portrait ? 204 : Math.max(48, (parent.height - 38) / 2)
                     spacing: 4
                     enabled: liveView.deckAllowed(index)
                     readonly property var trk: liveView.deckTrack(index)
@@ -810,7 +839,7 @@ Rectangle {
 
                     Grid {
                         columns: liveView.portrait ? 2 : 1
-                        width: liveView.portrait ? chRow.width - 42 : 40
+                        width: liveView.portrait ? Math.max(40, chRow.width - 42) : 40
                         height: liveView.portrait ? 34 : parent.height; spacing: 2
                         Key {
                             width: liveView.portrait ? (parent.width - 2) / 2 : parent.width; height: liveView.portrait ? parent.height : (parent.height - 2) / 2; rad: 4
@@ -831,7 +860,7 @@ Rectangle {
                         Column {
                             required property int index
                             required property string modelData
-                            width: Math.floor(liveView.portrait ? (chRow.width - 12) / 4 : (chRow.width - 102) / 8)
+                            width: Math.max(24, Math.floor(liveView.portrait ? (chRow.width - 12) / 4 : (chRow.width - 102) / 8))
                             height: liveView.portrait ? 80 : chRow.height
                             Text {
                                 anchors.horizontalCenter: parent.horizontalCenter
@@ -839,7 +868,7 @@ Rectangle {
                             }
                             Dial {
                                 id: hubDial
-                                width: Math.min(parent.width, parent.height - 14); height: width
+                                width: Math.max(16, Math.min(parent.width, parent.height - 14)); height: width
                                 anchors.horizontalCenter: parent.horizontalCenter
                                 property int kKnob: 2 + chRow.index * 4 + (index === 6 ? 0 : (index - 1))
                                 from: index === 4 ? -1 : (index === 7 ? 0.5 : 0)
@@ -967,9 +996,10 @@ Rectangle {
 
     // ==================== EXPANDED PRECISION SCRATCH PLATTER MODAL ====================
     Popup {
-        id: expanded; anchors.centerIn: parent
-        width: Math.min(liveView.width * 0.9, liveView.height * 0.94); height: width
+        id: expanded; objectName: "phantomExpandedPlatter"; anchors.centerIn: parent
+        width: Math.max(120, Math.min(liveView.width * 0.9, liveView.height * 0.94)); height: width
         modal: true; padding: 6
+        onClosed: liveView.big = -1
         background: Rectangle { radius: 14; color: "#f2080b11"; border.color: "#2b3648" }
         Platter {
             anchors.fill: parent
@@ -985,13 +1015,15 @@ Rectangle {
 
     // ==================== RENAME OR CLEAR HOT CUE DIALOG ====================
     Dialog {
-        id: rename; property var strip; property int pad
+        id: rename; objectName: "phantomRenameDialog"; property var strip; property int pad
         anchors.centerIn: parent; modal: true; title: "Hot Cue " + (pad + 1)
         standardButtons: Dialog.Save | Dialog.Reset | Dialog.Cancel
+        onClosed: strip = null
         TextField { id: labelEdit; maximumLength: 12; placeholderText: "Intro, Drop, Break…" }
         onAccepted: {
             if(!strip) return
-            let copy = strip.labels.slice()
+            let copy = Array.isArray(strip.labels) ? strip.labels.slice() : ["Intro","Build","Drop","Break","Outro","Cue 6","Cue 7","Cue 8"]
+            while (copy.length < 8) copy.push("Cue " + (copy.length + 1))
             copy[pad] = labelEdit.text.trim() || ("Cue " + (pad + 1))
             strip.labels = copy
             studio.setScreenValue("liveLabels" + strip.index, copy)
@@ -1011,13 +1043,15 @@ Rectangle {
             studio.setPlatformPickerActive(false)
         }
         onRejected: studio.setPlatformPickerActive(false)
+        onVisibleChanged: if (!visible) studio.setPlatformPickerActive(false)
     }
     Popup {
         id: library
+        objectName: "phantomLiveLibraryPopup"
         property var rows: []
         anchors.centerIn: parent
-        width: liveView.phone ? liveView.width : Math.min(liveView.width * 0.92, 840)
-        height: liveView.phone ? liveView.height : liveView.height * 0.82
+        width: Math.max(120, liveView.phone ? liveView.width : Math.min(liveView.width * 0.92, 840))
+        height: Math.max(120, liveView.phone ? liveView.height : liveView.height * 0.82)
         modal: true
         background: Rectangle { radius: 8; color: "#101620"; border.color: "#2b3648" }
         function refreshRows() {
@@ -1027,6 +1061,7 @@ Rectangle {
             } else rows = studio.libraryEntries()
         }
         onOpened: refreshRows()
+        onClosed: searchDelay.stop()
         ColumnLayout {
             anchors.fill: parent
             RowLayout {
@@ -1054,7 +1089,7 @@ Rectangle {
                     onClicked: searchField.text = ""
                 }
             }
-            Timer { id: searchDelay; interval: 250; onTriggered: library.refreshRows() }
+            Timer { id: searchDelay; interval: 250; onTriggered: if (library.opened) library.refreshRows() }
             Label {
                 visible: liveView.remote && !liveView.libraryAllowed
                 text: "Host library unavailable"
@@ -1067,20 +1102,23 @@ Rectangle {
                 model: {
                     if(liveView.remote) return library.rows
                     const tokens = searchField.text.trim().toLowerCase().split(/\s+/).filter(Boolean)
-                    if(!tokens.length) return library.rows
-                    return library.rows.filter(t => {
+                    const rows = library.rows || []
+                    if(!tokens.length) return rows
+                    return rows.filter(t => {
+                        if(!t) return false
                         const hay = [t.name, t.artist, t.album, t.bpm, t.key, liveView.camelotCode(t.key), t.playlist].join(" ").toLowerCase()
                         return tokens.every(tok => hay.includes(tok))
                     })
                 }
                 delegate: Key {
                     required property var modelData
-                    readonly property string itemMeta: modelData.bpm > 0
+                    readonly property string itemMeta: modelData && modelData.bpm > 0
                         ? ("  ·  " + Number(modelData.bpm).toFixed(1) + " BPM" + (modelData.key ? " · " + liveView.camelotCode(modelData.key) : "")) : ""
                     width: list.width; height: liveView.phone ? 48 : 38
-                    text: (modelData.favorite ? "★ " : "") + (modelData.name || "") + itemMeta
-                    enabled: liveView.libraryAllowed && liveView.deckAllowed(liveView.selected) && modelData.exists !== false
+                    text: modelData ? ((modelData.favorite ? "★ " : "") + (modelData.name || "") + itemMeta) : ""
+                    enabled: !!modelData && liveView.libraryAllowed && liveView.deckAllowed(liveView.selected) && modelData.exists !== false
                     onClicked: {
+                        if(!modelData || !modelData.path) return
                         if(liveView.remote) {
                             studio.linkLoadRemoteTrack(liveView.selected, modelData.path)
                             library.close()

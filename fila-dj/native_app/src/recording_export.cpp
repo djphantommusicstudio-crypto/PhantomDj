@@ -173,7 +173,10 @@ void StudioBackend::exportRecording(const QUrl& url,bool normalize) {
     indexer_.start([this,path=url.toLocalFile(),normalize] {
       QString error;
       auto result=exportWavCopy(path,normalize,error);
-      emit exportResult(result.isEmpty() ? error : "Saved "+result);
+      const QString msg = result.isEmpty() ? error : "Saved "+result;
+      QMetaObject::invokeMethod(this,[this,msg] {
+        emit exportResult(msg);
+      },Qt::QueuedConnection);
     });
     return;
   }
@@ -251,8 +254,11 @@ void StudioBackend::savePreparedRecording(const QString& path,const QUrl& destin
           copyRecording(input,out,error) && out.flush();
     }
     if (!ok && error.isEmpty()) error=QStringLiteral("Unable to write to the selected destination.");
-    emit exportResult(ok ? QStringLiteral("Saved recording copy.") :
-      error+QStringLiteral(" Private original retained; choose a new destination to retry."));
+    const QString msg = ok ? QStringLiteral("Saved recording copy.") :
+      error+QStringLiteral(" Private original retained; choose a new destination to retry.");
+    QMetaObject::invokeMethod(this,[this,msg] {
+      emit exportResult(msg);
+    },Qt::QueuedConnection);
   });
 }
 }

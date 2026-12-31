@@ -34,16 +34,24 @@ ColumnLayout {
         onAccepted: root.commit(root.pendingPair,root.pendingBus,root.pendingLevel,true)
         onRejected: { root.hardware=studio.hardwareCapsMap() }
     }
+    function refreshDevices() {
+        root.hardware = studio.hardwareCapsMap()
+        let names = studio.devices()
+        if (names.join("|") !== (output.model || []).join("|")) output.model = names
+    }
+    onVisibleChanged: {
+        if (visible) refreshDevices()
+        else if (confirm.visible) confirm.close()
+    }
     Connections {
         target: studio
         function onChanged() {
-            root.hardware = studio.hardwareCapsMap()
-            let names = studio.devices()
-            if (names.join("|") !== output.model.join("|")) output.model = names
+            if (!root.visible) return
+            root.refreshDevices()
         }
     }
     Label { text: "Output routing"; color: "#7dd3fc"; font.bold: true }
-    ComboBox { id: output; Layout.fillWidth: true; model: studio.devices(); Component.onCompleted: currentIndex = Math.max(0,root.hardware.outputIndex) }
+    ComboBox { id: output; Layout.fillWidth: true; model: studio.devices(); Component.onCompleted: currentIndex = count > 0 ? Math.max(0, Math.min(count - 1, root.hardware.outputIndex || 0)) : -1 }
     RowLayout {
         ComboBox { id: channels; model: studio.channelOptions(output.currentIndex); Layout.fillWidth: true; displayText: count ? currentText + " ch" : "Unavailable" }
         ComboBox { id: block; model: [128,256,512,1024,2048]; currentIndex: 1; displayText: currentText + " frames" }
@@ -61,26 +69,28 @@ ColumnLayout {
             (root.hardware.outputError || "No active output. Select a compatible device and Apply.")
     }
     Repeater {
-        model: root.activePairs
+        model: Math.min(4, Math.max(0, root.activePairs))
         RowLayout {
             id: mapping
             required property int index
             Layout.fillWidth: true
+            readonly property int routeVal: Number((root.routes && root.routes[mapping.index]) || 0)
+            readonly property real levelVal: Number((root.levels && root.levels[mapping.index]) || 0)
             Label { text: root.hardware.outputChannels === 1 ? "1 (mono)" : (2*mapping.index+1)+" / "+(2*mapping.index+2); color: "white" }
             ComboBox {
                 Layout.fillWidth: true
                 model: root.busNames.slice(0,root.activePairs+1)
-                currentIndex: root.routes[mapping.index]
-                onActivated: root.request(mapping.index,currentIndex,root.levels[mapping.index])
+                currentIndex: Math.max(0, Math.min(count - 1, mapping.routeVal))
+                onActivated: root.request(mapping.index,currentIndex,mapping.levelVal)
             }
             Slider {
                 Layout.fillWidth: true
-                enabled: root.routes[mapping.index] !== 0
-                value: root.levels[mapping.index]
-                onPressedChanged: if (!pressed) root.request(mapping.index,root.routes[mapping.index],value)
-                onMoved: if (!pressed) root.request(mapping.index,root.routes[mapping.index],value)
+                enabled: mapping.routeVal !== 0
+                value: mapping.levelVal
+                onPressedChanged: if (!pressed) root.request(mapping.index,mapping.routeVal,value)
+                onMoved: if (!pressed) root.request(mapping.index,mapping.routeVal,value)
             }
-            Label { text: Math.round(100*root.levels[mapping.index])+"%"; color: "#99acc4" }
+            Label { text: Math.round(100*mapping.levelVal)+"%"; color: "#99acc4" }
         }
     }
 }

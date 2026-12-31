@@ -161,6 +161,9 @@ Item {
             }
         }
 
+        readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+        onAppForegroundChanged: if (!appForeground) { touchWheel.releaseGesture(); mouseWheel.releaseGesture() }
+
         MultiPointTouchArea {
             id: touchWheel
             anchors.fill: parent
@@ -177,6 +180,7 @@ Item {
                 dragging = false
                 root.gesture(0, 0.0, false)
             }
+            Component.onDestruction: releaseGesture()
             onPressed: {
                 lastX = platterFinger.x
                 movedSinceTick = false
@@ -200,7 +204,7 @@ Item {
             Timer {
                 interval: 30
                 repeat: true
-                running: touchWheel.dragging
+                running: touchWheel.dragging && parent.parent.appForeground
                 onTriggered: {
                     if (!touchWheel.dragging) return
                     if (!touchWheel.movedSinceTick) root.gesture(0, 0.0, true)
@@ -221,6 +225,7 @@ Item {
                 dragging = false
                 root.gesture(0, 0.0, false)
             }
+            Component.onDestruction: releaseGesture()
             onPressed: m => { lastX = m.x; movedSinceTick = false; dragging = true; root.gesture(0, 0, true) }
             onPositionChanged: m => {
                 if (pressed && dragging) {
@@ -237,7 +242,7 @@ Item {
             Timer {
                 interval: 30
                 repeat: true
-                running: mouseWheel.dragging
+                running: mouseWheel.dragging && parent.parent.appForeground
                 onTriggered: {
                     if (!mouseWheel.dragging) return
                     if (!mouseWheel.movedSinceTick) root.gesture(0, 0.0, true)

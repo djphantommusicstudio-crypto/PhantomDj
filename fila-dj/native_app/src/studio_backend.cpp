@@ -360,9 +360,12 @@ StudioBackend::StudioBackend(QObject* parent)
     // No background playback service in this release. A visible performance is
     // unaffected by simple inactive state (dialogs). Going to background stops
     // local audio, never the remote host decks.
-    if ((state==Qt::ApplicationSuspended || state==Qt::ApplicationHidden) &&
-        !platformPickerActive_)
+    if (state == Qt::ApplicationActive) {
+      platformPickerActive_ = false;
+    } else if ((state==Qt::ApplicationSuspended || state==Qt::ApplicationHidden) &&
+        !platformPickerActive_) {
       interruptPlatformAudio(QStringLiteral("PHANTOM moved to background. Press Play to resume."));
+    }
   });
   PlatformAudioSession::setKeepScreenOn(screenValue(QStringLiteral("awake"), false).toBool());
 #endif
@@ -482,6 +485,11 @@ StudioBackend::StudioBackend(QObject* parent)
 
 StudioBackend::~StudioBackend() {
   phantomStartupTrace("backend: destructor begin");
+  midi_.setControlCallback({});
+  midi_.setLearnCallback({});
+  midi_.setMonitorCallback({});
+  midi_.setPlatformSendCallback({});
+  midi_.closeAllDevices();
   stopTransitionPreview();
   stopMultitrackRecording();
   enableMicrophone(false);
@@ -914,13 +922,15 @@ bool StudioBackend::openTrack(int id, const QString& file) {
   }
   if (previewDeck_ == id) stopTransitionPreview();
   if (automix_ && !mixInternalLoad_ && id<2) endAutomix("Manual track load");
-  auto gen=++generation_[id];
+  const unsigned gen = ++generation_[id];
   pool_.start([this,id,file,resolved,displayName,safImport,gen]() mutable {
+    if (gen != generation_[id].load(std::memory_order_acquire)) return;
     QString importError;
     const QString path = safImport ? resolveMediaSourcePath(file, displayName, importError) : resolved;
+    if (gen != generation_[id].load(std::memory_order_acquire)) return;
     if (path.isEmpty()) {
       QMetaObject::invokeMethod(this,[this,id,gen,importError] {
-        if (gen!=generation_[id]) return;
+        if (gen!=generation_[id].load(std::memory_order_acquire)) return;
         if (mixLoading_==id) endAutomix("Queued track unavailable");
         emit problem(importError.isEmpty() ? QStringLiteral("Cannot import the selected audio document.") : importError);
       },Qt::QueuedConnection);
@@ -928,14 +938,16 @@ bool StudioBackend::openTrack(int id, const QString& file) {
     }
     auto src=std::make_shared<Media>(path);
     bool ok=src->prepare();
+    if (gen != generation_[id].load(std::memory_order_acquire)) return;
     SmartAnalysisResult analysis;
     if (ok) {
       QFileInfo fi(path);
       auto sig=QString("preview8-%1-%2").arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch());
       analysis=smart_.analyzeSync(src->left,src->right,48000,path.toStdString(),displayName.toStdString(),sig.toStdString(),false,src->frames()/48000.);
     }
+    if (gen != generation_[id].load(std::memory_order_acquire)) return;
     QMetaObject::invokeMethod(this,[this,id,src,gen,ok,analysis,path,displayName,safImport,file] {
-      if (gen!=generation_[id] || linkClientRequested_ || link_.status().value("role") == QLatin1String("client")) return;
+      if (gen!=generation_[id].load(std::memory_order_acquire) || linkClientRequested_ || link_.status().value("role") == QLatin1String("client")) return;
       if (!ok && mixLoading_==id) endAutomix("Queued track unavailable");
       if (!ok) { emit problem("Decode failed. Check file and local FFmpeg tools: "+path); return; }
       auto& meta=deckMeta_[id];
@@ -993,10 +1005,12 @@ bool StudioBackend::openTrack(int id, const QString& file) {
       meta.profile.clear();
       meta.cover.clear();
       if (!pauseIndex_) indexer_.start([this,path,id,gen,frames=src->frames()] {
+        if (generation_[id].load(std::memory_order_acquire) != gen || pauseIndex_) return;
         auto wave=Overview::compute(path,frames,pauseIndex_);
+        if (generation_[id].load(std::memory_order_acquire) != gen || pauseIndex_) return;
         wave.profile=trackProfile(wave.detail,frames/48000.);
         QMetaObject::invokeMethod(this,[this,path,id,gen,wave] {
-          if (generation_[id]!=gen) return;
+          if (generation_[id].load(std::memory_order_acquire)!=gen) return;
           auto& meta=deckMeta_[id];
           meta.waveSummary=wave.detail;
           meta.smallWave=wave.small;
@@ -1928,7 +1942,7 @@ bool StudioBackend::micAddPlugin(int ch, const QString& pluginId) {
 }
 
 bool StudioBackend::micMovePlugin(int ch, int fromIdx, int toIdx) {
-  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return false;
+  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics) || fromIdx < 0 || toIdx < 0) return false;
   if (audioSource_) { emit problem("Disconnect live input before changing the rack order."); return false; }
   audioIo_.beginDeckChange();
   const bool ok = engine_.mic(static_cast<std::size_t>(ch)).rack.movePlugin(static_cast<std::size_t>(fromIdx), static_cast<std::size_t>(toIdx));
@@ -1938,7 +1952,7 @@ bool StudioBackend::micMovePlugin(int ch, int fromIdx, int toIdx) {
 }
 
 bool StudioBackend::micRemovePlugin(int ch, int idx) {
-  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return false;
+  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics) || idx < 0) return false;
   if (audioSource_) { emit problem("Disconnect live input before changing the rack order."); return false; }
   audioIo_.beginDeckChange();
   const bool ok = engine_.mic(static_cast<std::size_t>(ch)).rack.removePlugin(static_cast<std::size_t>(idx));
@@ -1948,7 +1962,7 @@ bool StudioBackend::micRemovePlugin(int ch, int idx) {
 }
 
 void StudioBackend::micSetPluginBypass(int ch, int idx, bool bypassed) {
-  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return;
+  if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics) || idx < 0) return;
   if (auto* p = engine_.mic(static_cast<std::size_t>(ch)).rack.pluginAt(static_cast<std::size_t>(idx))) {
     // Bypass is lock-free std::atomic<bool>; never stalls audio callback.
     p->setBypass(bypassed);
