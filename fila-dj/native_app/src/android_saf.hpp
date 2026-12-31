@@ -22,6 +22,10 @@ public:
   static int takeInterruptionEvents();
   static QVariantMap windowInsets();
   static QString previousExitReason(qint64 pid,qint64 started);
+  static bool beginBackgroundPlayback();
+  static bool backgroundPlaybackActive();
+  static bool takePlaybackStopRequest();
+  static void endBackgroundPlayback();
   static bool isAndroidPlatform() noexcept;
 };
 

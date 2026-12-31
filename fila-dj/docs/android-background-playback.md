@@ -1,0 +1,11 @@
+# Android standalone playback background candidate
+
+This branch preserves the native mixer, deck transport and QAudioSink. No second media player, web engine, boot startup, remote host ownership change or background microphone capture. Android only, API 28–35. Explicit deck Play while foreground starts a same-process mediaPlayback service. The service owns a notification Stop and partial (not screen) wake lock. No service after both decks stop, decode stops, route disconnect or focus loss. A failed service start does not permit hidden playback; Qt's normal legacy stop path remains the fallback. Qt 6.8 requires android.app.background_running for background event processing, but warns about drawing after suspension; no explicit drawing is requested here, index work is paused. Real device validation is essential, including whether the platform QAudioSink continues to pull buffers under lock.
+
+**Not yet device verified.** Before merging/releasing, use a current Pixel with two locally generated WAV test tones:
+- Play A, then B, lock the display for 2 min and 15 min; monitor uninterrupted audio/crossfade and exact progressing transport after unlock. Check both deck pause/stop, natural end, decode failure.
+- Home, reopen, lock/unlock repeatedly, notification Stop and task removal must stop all local decks and release wake lock/notification (no automatic restart). Do not force stop during playback except as an explicit test; no new service after reboot.
+- Deny notification permission; verify Android media-session notification/Stop remains accessible or fail closed. If FGS start is rejected, visible playback can continue but hidden playback stops. 
+- Active mic/recording/soundcheck/preview must cease on background; never auto-enable on return. Incoming call/focus loss and unplug headphone/USB must stop, not redirect to speakers. Verify no background draw crash or ANR and no dead/stuck notification.
+- Windows and controller-only client unchanged. Desktop host must continue independently of phone screen lock; separate Link milestone.
+- Compare Android APK manifest mediaPlayback type/permissions and DEX class validity. CI verifies packaging, not physical sound/lock-screen behavior.

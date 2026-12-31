@@ -376,6 +376,7 @@ private:
   void interruptPlatformAudio(const QString& reason);
   void prepareForRemoteControl();
   bool ensurePlatformAudioForPlayback();
+  void beginBackgroundDeckPlayback();
   void rebuildWaveSummary(int deckIdx);
   QVariantMap buildLinkSnapshot() const;
   QVariantMap buildLinkDelta() const;
@@ -493,6 +494,9 @@ private:
   QByteArray interruptedOutputId_;
   int interruptedChannels_{2};
   bool platformPickerActive_{false};
+  bool platformBackground_{false};
+  bool backgroundPlaybackRequested_{false};
+  int backgroundIdleTicks_{0};
   bool micPermissionPending_{false};
 
   // Phantom Sense private headphone preview & alert/recommendation state

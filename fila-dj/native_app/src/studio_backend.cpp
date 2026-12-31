@@ -344,7 +344,7 @@ StudioBackend::StudioBackend(QObject* parent)
     if (pressure>lastPressure_) cooldownTicks_=20;
     else if (cooldownTicks_>0) --cooldownTicks_;
     lastPressure_=pressure;
-    pauseIndex_=concertMode_ || cooldownTicks_>0 || recorder_.active();
+    pauseIndex_=platformBackground_ || concertMode_ || cooldownTicks_>0 || recorder_.active();
     if (!pauseIndex_) for (int id=0;id<4;++id) maybeScheduleTempoRefinement(id);
   });
   protection->start(250);
@@ -372,17 +372,41 @@ StudioBackend::StudioBackend(QObject* parent)
   auto* platformAudioEvents = new QTimer(this);
   connect(platformAudioEvents, &QTimer::timeout, this, [this] {
     const int events=PlatformAudioSession::takeInterruptionEvents();
+    if (PlatformAudioSession::takePlaybackStopRequest()) {
+      interruptPlatformAudio(QStringLiteral("Android playback stopped. Press Play to resume."));
+      return;
+    }
+    // The transport snapshot is authoritative; never keep an idle FGS alive.
+    const auto snapshot=audioIo_.engineSnapshot();
+    bool playing=false;
+    for (const auto& deck:snapshot.decks) playing |= deck.playing;
+    if (backgroundPlaybackRequested_) {
+      if (playing) backgroundIdleTicks_=0;
+      else if (++backgroundIdleTicks_ >= 12) {
+        backgroundPlaybackRequested_=false;
+        PlatformAudioSession::endBackgroundPlayback();
+        if (platformBackground_) interruptPlatformAudio(QStringLiteral("Playback finished."));
+      }
+      if (platformBackground_ && !PlatformAudioSession::backgroundPlaybackActive())
+        interruptPlatformAudio(QStringLiteral("Android background playback unavailable. Press Play to resume."));
+    }
     if (events & 2) interruptPlatformAudio(QStringLiteral("Headphones disconnected. Playback stopped to protect the master output."));
     else if (events & 1) interruptPlatformAudio(QStringLiteral("Android audio focus lost. Resume playback when ready."));
   });
   platformAudioEvents->start(25);
   connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
-    // No background playback service in this release. A visible performance is
-    // unaffected by simple inactive state (dialogs). Going to background stops
-    // local audio, never the remote host decks.
-    if ((state==Qt::ApplicationSuspended || state==Qt::ApplicationHidden) &&
-        !platformPickerActive_)
-      interruptPlatformAudio(QStringLiteral("PHANTOM moved to background. Press Play to resume."));
+    platformBackground_=state==Qt::ApplicationSuspended || state==Qt::ApplicationHidden;
+    if (!platformBackground_) return;
+    // Media playback permission is not permission to capture in the background.
+    pauseIndex_=true;
+    if (audioSource_) { setEmergencyMicMute(true); enableMicrophone(false); }
+    if (recorder_.active()) stopMultitrackRecording();
+    soundcheck_.stopTestTone();
+    stopAllSamples();
+    if (previewDeck_>=0) stopTransitionPreview();
+    // Never transfer local playback to a controller or reopen a sink here.
+    if (!backgroundPlaybackRequested_ || !PlatformAudioSession::backgroundPlaybackActive())
+      interruptPlatformAudio(QStringLiteral("Android background playback unavailable. Press Play to resume."));
   });
   PlatformAudioSession::setKeepScreenOn(screenValue(QStringLiteral("awake"), false).toBool());
 #endif
@@ -514,6 +538,8 @@ StudioBackend::~StudioBackend() {
   stopTransitionPreview();
   stopMultitrackRecording();
   enableMicrophone(false);
+  backgroundPlaybackRequested_=false;
+  PlatformAudioSession::endBackgroundPlayback();
   PlatformAudioSession::abandonAudioFocus();
   if (audioSink_) audioSink_->stop();
   audioIo_.stopStream();
@@ -552,6 +578,8 @@ void StudioBackend::stopOutput(const QString& reason) {
     engine_.setDeckScratch(i,false,0.f);
   }
   if (recorder_.active()) stopMultitrackRecording();
+  backgroundPlaybackRequested_=false;
+  PlatformAudioSession::endBackgroundPlayback();
   PlatformAudioSession::abandonAudioFocus();
   outputError_=reason;
   refreshAudioDevices();
@@ -622,7 +650,7 @@ void StudioBackend::setConcertMode(bool on) {
   // Switching DJ Mode <-> Concert Mode NEVER stops playback or recreates the audio device.
   if (on && automix_) endAutomix("Concert Mode");
   concertMode_ = on;
-  pauseIndex_=on || cooldownTicks_>0 || recorder_.active();
+  pauseIndex_=platformBackground_ || on || cooldownTicks_>0 || recorder_.active();
   emit modeChanged();
 }
 
@@ -1416,6 +1444,17 @@ void StudioBackend::interruptPlatformAudio(const QString& reason) {
   stopOutput(reason);
 }
 
+void StudioBackend::beginBackgroundDeckPlayback() {
+#ifdef Q_OS_ANDROID
+  if (platformBackground_ || backgroundPlaybackRequested_ ||
+      QGuiApplication::applicationState()!=Qt::ApplicationActive) return;
+  backgroundIdleTicks_=0;
+  backgroundPlaybackRequested_=PlatformAudioSession::beginBackgroundPlayback();
+  if (!backgroundPlaybackRequested_)
+    emit problem(QStringLiteral("Playback works while visible, but Android background playback permission is unavailable."));
+#endif
+}
+
 bool StudioBackend::ensurePlatformAudioForPlayback() {
   if (!PlatformAudioSession::isAndroidPlatform()) {
     // The offscreen regression entry point examines DSP without an OS endpoint.
@@ -1424,6 +1463,7 @@ bool StudioBackend::ensurePlatformAudioForPlayback() {
     emit problem(QStringLiteral("No active audio output. Select a device in Diagnostics."));
     return false;
   }
+  if (platformBackground_ && !PlatformAudioSession::backgroundPlaybackActive()) return false;
   if (outputActive()) {
     // An explicit output setup may have happened after the interruption.
     platformAudioInterrupted_=false;
@@ -1511,8 +1551,10 @@ void StudioBackend::action(int deckIdx, int op) {
     }
     if (!d.playing && !ensurePlatformAudioForPlayback()) return;
     if (previewDeck_==deckIdx) stopTransitionPreview();
-    if (submitControl({AudioControlOp::TogglePlay,deckIdx}) && !d.playing && d.stream)
+    if (submitControl({AudioControlOp::TogglePlay,deckIdx}) && !d.playing && d.stream) {
+      beginBackgroundDeckPlayback();
       updateTrack(deckMeta_[deckIdx].path,"play",true);
+    }
   } else if (op==0) submitControl({AudioControlOp::StopReset,deckIdx});
   emit changed();
 }
@@ -1677,8 +1719,10 @@ void StudioBackend::perform(const QVariantMap& cmd) {
     }
     if(wantPlay && !ensurePlatformAudioForPlayback())return;
     if(wantPlay && previewDeck_==id)stopTransitionPreview();
-    if(submitControl({AudioControlOp::Play,id,0,0,0,0,wantPlay}) && wantPlay && !d.playing && d.stream)
+    if(submitControl({AudioControlOp::Play,id,0,0,0,0,wantPlay}) && wantPlay && !d.playing && d.stream) {
+      beginBackgroundDeckPlayback();
       updateTrack(deckMeta_[id].path,"play",true);
+    }
   } else if(op=="seek")submitControl({AudioControlOp::SeekFraction,id,v});
   else if(op=="trim")submitControl({AudioControlOp::Trim,id,v});
   else if(op=="filter")submitControl({AudioControlOp::Filter,id,v});
@@ -1879,6 +1923,7 @@ bool StudioBackend::enableMicrophone(bool on, int inputDeviceIndex, bool confirm
     return true;
   }
 #ifdef Q_OS_ANDROID
+  if (platformBackground_) return false;
   const QMicrophonePermission micPermission;
   const Qt::PermissionStatus status=qApp->checkPermission(micPermission);
   if (status!=Qt::PermissionStatus::Granted) {
@@ -2593,7 +2638,7 @@ QVariantMap StudioBackend::smartTransitionPlan(int fromDeck, int toDeck) {
 }
 
 bool StudioBackend::startMultitrackRecording(const QString& dirPath, bool float32) {
-  if (recorder_.active() || !ensurePlatformAudioForPlayback()) return false;
+  if (platformBackground_ || recorder_.active() || !ensurePlatformAudioForPlayback()) return false;
   const QString baseDir=dirPath.isEmpty() || PlatformAudioSession::isAndroidPlatform()
       ? recordingStorageDirectory() : dirPath;
   if (baseDir.isEmpty() || !QDir().mkpath(baseDir)) { emit problem("Recording folder unavailable"); return false; }
