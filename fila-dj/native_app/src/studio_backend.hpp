@@ -141,6 +141,9 @@ private:
 // exposes Smart Engine, Concert Mode, Soundcheck, Stage View & Diagnostics.
 class StudioBackend final : public QObject {
   Q_OBJECT
+  Q_PROPERTY(bool libraryScanning READ libraryScanning NOTIFY libraryScanChanged)
+  Q_PROPERTY(QString libraryScanStatus READ libraryScanStatus NOTIFY libraryScanChanged)
+  Q_PROPERTY(bool libraryHasRoots READ libraryHasRoots NOTIFY libraryScanChanged)
   Q_PROPERTY(bool concertMode READ concertMode WRITE setConcertMode NOTIFY modeChanged)
   Q_PROPERTY(bool stageView READ stageView WRITE setStageView NOTIFY modeChanged)
   Q_PROPERTY(bool controlsLocked READ controlsLocked WRITE setControlsLocked NOTIFY safetyChanged)
@@ -177,6 +180,7 @@ public:
   Q_INVOKABLE void setScreenValue(const QString& key, const QVariant& value);
   Q_INVOKABLE bool automix() const { return automix_; }
   Q_INVOKABLE void setAutomix(bool on);
+  Q_INVOKABLE bool startDeckTransition();
   Q_INVOKABLE bool startPlaylistMix(const QVariantList& rows);
   Q_INVOKABLE QString automixStatus() const { return mixStatus_; }
   Q_INVOKABLE bool splitCue() const { return splitCue_; }
@@ -191,6 +195,13 @@ public:
   Q_INVOKABLE void updateTrack(const QString& path,const QString& field,const QVariant& value);
   Q_INVOKABLE bool relinkTrack(const QString& oldPath,const QUrl& replacement);
   Q_INVOKABLE void scanFolder(const QUrl&);
+  Q_INVOKABLE void discoverMusic();
+  Q_INVOKABLE void rescanMusic();
+  Q_INVOKABLE void cancelLibraryScan();
+  Q_INVOKABLE QUrl musicFolder() const;
+  bool libraryScanning() const { return libraryScanning_; }
+  QString libraryScanStatus() const { return libraryScanStatus_; }
+  bool libraryHasRoots() const;
   Q_INVOKABLE QVariantList libraryEntries() const;
   Q_INVOKABLE void toggleFavorite(const QString& path);
   Q_INVOKABLE bool openTrack(int deckIdx, const QString& path);
@@ -341,6 +352,7 @@ signals:
   void changed();
   void loaded(int deck);
   void catalogChanged();
+  void libraryScanChanged();
   void analysisReady(int deck);
   void exportResult(const QString& message);
   void recordingExportReady(const QString& privatePath);
@@ -376,6 +388,8 @@ private:
     QVariantMap profile;
     std::array<double, 8> cues{-1, -1, -1, -1, -1, -1, -1, -1};
     SmartAnalysisResult smart;
+    bool tempoRefinementPending{},tempoRefinementDone{};
+    unsigned tempoGeneration{};
   };
 
   AudioEngine engine_;
@@ -410,12 +424,23 @@ private:
   QList<QAudioDevice> outputList_;
   QList<QAudioDevice> inputList_;
   QVariantList library_;
+  std::atomic_uint libraryScanGeneration_{};
+  bool libraryScanning_{false};
+  QString libraryScanStatus_;
+  QTimer* libraryPermissionTimer_{nullptr};
+  void startLibraryScan(const QStringList& roots, bool android);
+  bool openTrackInternal(int id,const QString& file,bool explicitImport);
+  void applyLibraryScanBatch(unsigned generation,const QVariantList& batch);
+  void finishLibraryScan(unsigned generation,const QStringList& roots,bool android,
+                         const QSet<QString>& seen,const QString& error);
+
   sqlite3* catalog_{};
   bool saveEntry(const QVariantMap&);
   std::array<bool,4> reportedDecodeFailure_{};
   std::uint64_t pendingControlRecovery_{};
   QTimer* tempoChangedTimer_{}; // GUI-thread trailing notification, never delays audio commands.
   void saveCues(int,const RealtimeDeckSnapshot* stateOverride=nullptr);
+  void maybeScheduleTempoRefinement(int id);
   bool submitControl(const AudioControlCommand& cmd);
   RealtimeDeckSnapshot deckSnapshot(int id) const { return audioIo_.engineSnapshot().decks[std::size_t(id)]; }
   QThreadPool pool_, indexer_;
@@ -447,6 +472,8 @@ private:
   int mixDeck_{-1}, mixLoading_{-1};
   double mixStartFrame_{-1}, mixNextFrame_{};
   bool mixInternalLoad_{};
+  bool oneShotTransition_{}, transitionSettlePending_{};
+  std::uint64_t transitionSerialExpected_{};
   void tickAutomix();
   void endAutomix(const QString& reason);
   bool concertMode_{false};

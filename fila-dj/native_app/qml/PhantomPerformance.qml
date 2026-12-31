@@ -295,7 +295,7 @@ Item {
                     RowLayout {
                         spacing: 6
                         Label {
-                            text: (pane.info && pane.info.ready)
+                            text: (pane.info && pane.info.ready && pane.info.bpm > 0)
                                 ? (Number(pane.info.bpm * (pane.info.speed || 1)).toFixed(1) + " BPM")
                                 : "— BPM"
                             color: pane.accent; font.bold: true; font.pixelSize: 11
@@ -551,7 +551,7 @@ Item {
                     implicitHeight: 32
                     highlighted: root.focusedDeck === 0
                     text: "A · " + ((root.deckA && root.deckA.ready)
-                        ? ((root.deckA.playing ? "▶ " : "❚❚ ") + Number(root.deckA.bpm * (root.deckA.speed || 1)).toFixed(0))
+                        ? ((root.deckA.playing ? "▶ " : "❚❚ ") + (root.deckA.bpm > 0 ? Number(root.deckA.bpm * (root.deckA.speed || 1)).toFixed(0) : "— BPM"))
                         : "Empty")
                     onClicked: root.focusedDeck = 0
                 }
@@ -560,7 +560,7 @@ Item {
                     implicitHeight: 32
                     highlighted: root.focusedDeck === 1
                     text: "B · " + ((root.deckB && root.deckB.ready)
-                        ? ((root.deckB.playing ? "▶ " : "❚❚ ") + Number(root.deckB.bpm * (root.deckB.speed || 1)).toFixed(0))
+                        ? ((root.deckB.playing ? "▶ " : "❚❚ ") + (root.deckB.bpm > 0 ? Number(root.deckB.bpm * (root.deckB.speed || 1)).toFixed(0) : "— BPM"))
                         : "Empty")
                     onClicked: root.focusedDeck = 1
                 }
@@ -971,7 +971,7 @@ Item {
                             anchors.fill: parent; anchors.margins: 6; spacing: 4
                             Label {
                                 Layout.fillWidth: true; elide: Text.ElideRight; font.bold: true; color: "#F1F3F7"; font.pixelSize: 12
-                                text: (modelData.name || "Track") + " · " + Number(modelData.bpm || 0).toFixed(1) + " BPM " + (modelData.camelot || "")
+                                text: (modelData.name || "Track") + " · " + (modelData.bpm > 0 ? Number(modelData.bpm).toFixed(1) + " BPM " : "— BPM ") + (modelData.camelot || "")
                             }
                             Label {
                                 Layout.fillWidth: true; wrapMode: Text.Wrap; color: "#9099B0"; font.pixelSize: 10

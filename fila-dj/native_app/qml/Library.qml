@@ -4,6 +4,8 @@ import QtQuick.Layouts
 import QtQuick.Dialogs
 Drawer {
     id: drawer
+    property var theme: null
+    function tok(name, fallback) { return (drawer.theme && drawer.theme[name] !== undefined) ? drawer.theme[name] : fallback }
     property var rows: []
     property var rules: []
     property var plays: []
@@ -31,10 +33,11 @@ Drawer {
         width: drawer.width
         height: drawer.height
         onOpened: drawer.plays=studio.performanceHistory()
+        background: Rectangle { color: drawer.tok("surface", "#12141E") }
         ColumnLayout {
             anchors.fill: parent
             RowLayout {
-                Label { text: "Performance history"; Layout.fillWidth: true }
+                Label { text: "Performance history"; color: drawer.tok("textPrimary", "#F1F3F7"); Layout.fillWidth: true }
                 Button { text: "Close"; onClicked: history.close() }
             }
             ListView {
@@ -81,17 +84,39 @@ Drawer {
     }
     FolderDialog {
         id: folder
+        currentFolder: studio.musicFolder()
         onAccepted: { studio.scanFolder(selectedFolder); studio.setPlatformPickerActive(false) }
         onRejected: studio.setPlatformPickerActive(false)
     }
-    background: Rectangle { color: "#10151e" }
+    background: Rectangle { color: drawer.tok("surface", "#12141E") }
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 12
         RowLayout {
-            Label { text: "Local library"; color: "#20d8ff"; font.bold: true; Layout.fillWidth: true }
-            Button { text: "Scan folder"; visible: Qt.platform.os !== "android"; enabled: !studio.concertMode; onClicked: { studio.setPlatformPickerActive(true); folder.open() } }
+            Label { text: "Local library"; color: drawer.tok("accent", "#9B6DFF"); font.bold: true; Layout.fillWidth: true }
+            Button {
+                text: studio.libraryScanning ? "Cancel scan" : (Qt.platform.os === "android" ? "Find music" : "Scan folder")
+                enabled: studio.libraryScanning || !studio.concertMode
+                onClicked: {
+                    if (studio.libraryScanning) studio.cancelLibraryScan()
+                    else if (Qt.platform.os === "android") studio.discoverMusic()
+                    else { studio.setPlatformPickerActive(true); folder.open() }
+                }
+            }
+            Button {
+                text: "Rescan"
+                visible: Qt.platform.os !== "android" && studio.libraryHasRoots && !studio.libraryScanning
+                enabled: !studio.concertMode
+                onClicked: studio.rescanMusic()
+            }
             Button { text: "Close"; onClicked: drawer.close() }
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: studio.libraryScanStatus.length > 0
+            text: studio.libraryScanStatus
+            wrapMode: Text.Wrap
+            color: drawer.tok("textSecondary", "#B5BDD0")
         }
         RowLayout {
             Layout.fillWidth: true
@@ -112,7 +137,7 @@ Drawer {
             }
         }
         RowLayout {
-            CheckBox { id: stars; text: "★"; palette.windowText: "#ffd270" }
+            CheckBox { id: stars; text: "★"; palette.windowText: drawer.tok("accentSecondary", "#DFC08E") }
             TextField { id: bpm; placeholderText: "Min BPM"; Layout.fillWidth: true; validator: IntValidator { bottom: 0; top: 400 } }
             ComboBox { id: deck; model: ["Deck A","Deck B","Deck C","Deck D"] }
         }
@@ -137,7 +162,7 @@ Drawer {
             Button { text: "Save filters"; onClicked: saveRule.open() }
             Button { text: "History"; onClicked: history.open() }
         }
-        Label { id: ruleNotice; visible: !!text; wrapMode: Text.Wrap; Layout.fillWidth: true; color: "#ffc877" }
+        Label { id: ruleNotice; visible: !!text; wrapMode: Text.Wrap; Layout.fillWidth: true; color: drawer.tok("warning", "#F59E0B") }
         Button {
             Layout.fillWidth: true
             id: mixButton
@@ -185,14 +210,14 @@ Drawer {
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
-                    Label { Layout.fillWidth: true; elide: Text.ElideRight; color: "white"; text: (modelData && modelData.name) || "" }
+                    Label { Layout.fillWidth: true; elide: Text.ElideRight; color: drawer.tok("textPrimary", "#F1F3F7"); text: (modelData && modelData.name) || "" }
                     Label {
-                        Layout.fillWidth: true; elide: Text.ElideRight; color: "#99acc4"
-                        text: modelData ? [modelData.playlist,modelData.artist,modelData.key,modelData.bpm ? Math.round(modelData.bpm)+" BPM" : "",modelData.status].filter(Boolean).join(" · ") : ""
+                        Layout.fillWidth: true; elide: Text.ElideRight; color: drawer.tok("textMuted", "#8793A8")
+                        text: modelData ? [modelData.playlist,modelData.artist,modelData.key,modelData.bpm > 0 ? Math.round(modelData.bpm)+" BPM" : "— BPM",modelData.status].filter(Boolean).join(" · ") : ""
                     }
                 }
                 ToolButton {
-                    text: "⋯"; palette.buttonText: "#20d8ff"
+                    text: "⋯"; palette.buttonText: drawer.tok("accent", "#9B6DFF")
                     onClicked: if (modelData && modelData.path) {
                         edit.path = modelData.path
                         playlist.text = modelData.playlist || ""
@@ -201,9 +226,11 @@ Drawer {
                     }
                 }
                 Button {
-                    text: modelData && modelData.exists ? "Load" : "Locate"
+                    text: modelData && modelData.exists ? "Load" :
+                          (modelData && modelData.sourceKind === "mediastore" ? "Refresh" : "Locate")
                     onClicked: if (modelData && modelData.path) {
-                        if (!modelData.exists) {
+                        if (!modelData.exists && modelData.sourceKind === "mediastore") studio.discoverMusic()
+                        else if (!modelData.exists) {
                             replacement.oldPath=modelData.path
                             studio.setPlatformPickerActive(true)
                             replacement.open()

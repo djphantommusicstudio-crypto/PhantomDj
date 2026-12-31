@@ -5,6 +5,8 @@ import QtQuick.Layouts
 ScrollView {
     id: root
     contentWidth: availableWidth
+    property var theme: null
+    function tok(name, fallback) { return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback }
     property var scStatus: studio.soundcheckStatus()
     property var hwCaps: studio.hardwareCapsMap()
 
@@ -18,10 +20,10 @@ ScrollView {
         width: root.availableWidth - 24
         x: 12; y: 12; spacing: 12
 
-        Label { text: "PHANTOM PRE-EVENT SOUNDCHECK"; color: "#9B6DFF"; font.bold: true; font.pixelSize: 18; Layout.fillWidth: true; wrapMode: Text.Wrap }
+        Label { text: "PHANTOM PRE-EVENT SOUNDCHECK"; color: root.tok("accent", "#9B6DFF"); font.bold: true; font.pixelSize: 18; Layout.fillWidth: true; wrapMode: Text.Wrap }
         Label {
             text: "Safety Notice: All test tones require explicit activation and are capped <= -12 dBFS (default -24 dBFS). Never auto-played."
-            color: "#fde68a"; wrapMode: Text.Wrap; Layout.fillWidth: true
+            color: root.tok("warning", "#F59E0B"); wrapMode: Text.Wrap; Layout.fillWidth: true
         }
 
         Flow {
@@ -37,12 +39,12 @@ ScrollView {
 
         Rectangle {
             Layout.fillWidth: true
-            color: "#111620"; radius: 10; border.color: "#253044"
+            color: root.tok("surface", "#12141E"); radius: 10; border.color: root.tok("border", "#272C40")
             implicitHeight: scInfo.implicitHeight + 20
             Label {
                 id: scInfo
                 anchors.fill: parent; anchors.margins: 10
-                color: "#e2e8f0"; wrapMode: Text.Wrap
+                color: root.tok("textPrimary", "#F1F3F7"); wrapMode: Text.Wrap
                 text: "Test Tone: " + (root.scStatus.testToneActive ? ("ACTIVE @ " + root.scStatus.testToneDb + " dBFS") : "OFF") +
                       "\nBackground Noise Floor: " + Number(root.scStatus.backgroundNoiseFloorDb).toFixed(1) + " dBFS" +
                       "\nFeedback Risk: " + (root.scStatus.feedbackRiskWarning ? "ELEVATED" : "LOW") +

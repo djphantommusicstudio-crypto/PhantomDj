@@ -10,6 +10,8 @@ Drawer {
     modal: false
     interactive: false
 
+    property var theme: null
+    function tok(name, fallback) { return (midiDrawer.theme && midiDrawer.theme[name] !== undefined) ? midiDrawer.theme[name] : fallback }
     property var statusData: studio.midiStatus()
     property var mappingsData: studio.midiMappings()
     property var monitorData: studio.midiMonitorLog()
@@ -54,8 +56,8 @@ Drawer {
     }
 
     background: Rectangle {
-        color: "#0D101B"
-        border.color: "#2A304A"
+        color: midiDrawer.tok("surface", "#12141E")
+        border.color: midiDrawer.tok("border", "#272C40")
         border.width: 1
     }
 
@@ -77,7 +79,7 @@ Drawer {
             Layout.fillWidth: true
             Label {
                 text: "MIDI CONTROLLER & LEARN"
-                color: "#F1F3F7"
+                color: midiDrawer.tok("textPrimary", "#F1F3F7")
                 font.bold: true
                 font.letterSpacing: 1.1
                 Layout.fillWidth: true
@@ -95,7 +97,7 @@ Drawer {
         Label {
             Layout.fillWidth: true
             text: "Backend: " + (midiDrawer.statusData.backend || "Unavailable")
-            color: "#9B6DFF"
+            color: midiDrawer.tok("accent", "#9B6DFF")
             font.pixelSize: 12
             elide: Text.ElideRight
         }
@@ -107,7 +109,7 @@ Drawer {
             columnSpacing: 8
             rowSpacing: 6
 
-            Label { text: "MIDI In"; color: "#B8C0D6"; font.pixelSize: 12 }
+            Label { text: "MIDI In"; color: midiDrawer.tok("textSecondary", "#B5BDD0"); font.pixelSize: 12 }
             ComboBox {
                 id: inBox
                 Layout.fillWidth: true
@@ -121,7 +123,7 @@ Drawer {
                 onClicked: if (inBox.currentIndex >= 0 && inBox.model[inBox.currentIndex]) studio.connectMidiInput(inBox.model[inBox.currentIndex].id)
             }
 
-            Label { text: "MIDI Out (LED)"; color: "#B8C0D6"; font.pixelSize: 12 }
+            Label { text: "MIDI Out (LED)"; color: midiDrawer.tok("textSecondary", "#B5BDD0"); font.pixelSize: 12 }
             ComboBox {
                 id: outBox
                 Layout.fillWidth: true
@@ -141,7 +143,7 @@ Drawer {
             Label {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
-                color: "#B8C0D6"
+                color: midiDrawer.tok("textSecondary", "#B5BDD0")
                 text: "Input: " + (midiDrawer.statusData.inputOpening ? "opening" : midiDrawer.statusData.inputConnected ? (midiDrawer.statusData.inputName || "connected") : "disconnected")
                     + "\nLED out: " + (midiDrawer.statusData.outputOpening ? "opening" : midiDrawer.statusData.outputConnected ? (midiDrawer.statusData.outputName || "connected") : "disconnected")
             }
@@ -155,7 +157,7 @@ Drawer {
             Layout.fillWidth: true
             visible: !!(midiDrawer.statusData.inputError || midiDrawer.statusData.outputError || midiDrawer.statusData.droppedPackets)
             wrapMode: Text.Wrap
-            color: "#FBBF24"
+            color: midiDrawer.tok("warning", "#F59E0B")
             text: [midiDrawer.statusData.inputError || "",midiDrawer.statusData.outputError || "",
                 midiDrawer.statusData.droppedPackets ? ("Dropped MIDI packets: " + midiDrawer.statusData.droppedPackets) : ""].filter(s => s.length > 0).join("\n")
         }
@@ -165,7 +167,7 @@ Drawer {
             Layout.fillWidth: true
             wrapMode: Text.Wrap
             text: "No USB MIDI controllers detected. Connect a standard class-compliant controller and tap Refresh."
-            color: "#8D96B2"
+            color: midiDrawer.tok("textMuted", "#8793A8")
             font.pixelSize: 11
         }
 
@@ -174,8 +176,8 @@ Drawer {
             Layout.fillWidth: true
             implicitHeight: learnCol.implicitHeight + 16
             radius: 8
-            color: midiDrawer.statusData.learning ? "#231942" : "#141828"
-            border.color: midiDrawer.statusData.learning ? "#9B6DFF" : "#252B42"
+            color: midiDrawer.statusData.learning ? Qt.darker(midiDrawer.tok("accent", "#9B6DFF"), 2.8) : midiDrawer.tok("surfaceRaised", "#191C2A")
+            border.color: midiDrawer.statusData.learning ? midiDrawer.tok("accent", "#9B6DFF") : midiDrawer.tok("border", "#272C40")
 
             ColumnLayout {
                 id: learnCol
@@ -187,7 +189,7 @@ Drawer {
                     text: midiDrawer.statusData.learning
                           ? ("Move a fader, knob, jog, or button for: " + midiDrawer.statusData.learnTarget)
                           : "MIDI Learn"
-                    color: midiDrawer.statusData.learning ? "#D5C2FF" : "#F1F3F7"
+                    color: midiDrawer.tok("textPrimary", "#F1F3F7")
                     font.bold: true
                     font.pixelSize: 12
                     wrapMode: Text.Wrap
@@ -223,7 +225,7 @@ Drawer {
             Layout.fillWidth: true
             Label {
                 text: "Mappings (" + (midiDrawer.mappingsData ? midiDrawer.mappingsData.length : 0) + ")"
-                color: "#F1F3F7"
+                color: midiDrawer.tok("textPrimary", "#F1F3F7")
                 font.bold: true
                 font.pixelSize: 12
                 Layout.fillWidth: true
@@ -246,8 +248,8 @@ Drawer {
                 width: ListView.view ? ListView.view.width : 0
                 height: 34
                 radius: 6
-                color: "#141828"
-                border.color: "#232940"
+                color: midiDrawer.tok("surfaceRaised", "#191C2A")
+                border.color: midiDrawer.tok("border", "#272C40")
                 RowLayout {
                     anchors.fill: parent
                     anchors.leftMargin: 8
@@ -255,14 +257,14 @@ Drawer {
                     spacing: 8
                     Label {
                         text: modelData.target
-                        color: "#F1F3F7"
+                        color: midiDrawer.tok("textPrimary", "#F1F3F7")
                         font.pixelSize: 12
                         Layout.fillWidth: true
                         elide: Text.ElideRight
                     }
                     Label {
                         text: modelData.midiKey + " (" + modelData.type + ")"
-                        color: "#9B6DFF"
+                        color: midiDrawer.tok("accent", "#9B6DFF")
                         font.pixelSize: 11
                     }
                     Button {
@@ -280,7 +282,7 @@ Drawer {
             Layout.fillWidth: true
             Label {
                 text: "MIDI Monitor"
-                color: "#B8C0D6"
+                color: midiDrawer.tok("textSecondary", "#B5BDD0")
                 font.bold: true
                 font.pixelSize: 12
                 Layout.fillWidth: true
@@ -300,7 +302,7 @@ Drawer {
             delegate: Label {
                 width: ListView.view ? ListView.view.width : 0
                 text: (modelData.outgoing ? "OUT " : "IN  ") + modelData.key + " val=" + modelData.data2 + " [" + modelData.device + "]"
-                color: modelData.outgoing ? "#32E2A0" : "#9099B0"
+                color: modelData.outgoing ? midiDrawer.tok("ok", "#22C55E") : midiDrawer.tok("textMuted", "#8793A8")
                 font.family: "monospace"
                 font.pixelSize: 11
                 elide: Text.ElideRight

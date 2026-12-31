@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace djfila {
 #if !defined(Q_OS_ANDROID) && !defined(DJFILA_HAS_LIBAV)
@@ -51,6 +52,51 @@ QVariantMap Media::probe(const QString& file) {
   format["tags"]=tags;
   return format;
 #endif
+}
+
+bool Media::readTempoWindow(const QString& file,size_t startFrame,size_t count,
+                            std::vector<float>& L,std::vector<float>& R,
+                            const std::atomic_bool& cancel) {
+  L.clear();R.clear();
+  if (cancel || count<48000 || count>12*48000 ||
+      startFrame>size_t(std::numeric_limits<qint64>::max())-count) return false;
+  std::vector<float> interleaved;
+  int received=0;
+#ifdef DJFILA_HAS_LIBAV
+  LocalDecoder reader;
+  if (!reader.open(file)) return false;
+  interleaved.resize(2*count);
+  // Keep cancellation checks between bounded reads. Seek on this private
+  // decoder only; the playing Media worker continues its own stream.
+  while (!cancel && size_t(received)<count) {
+    const int want=int(std::min<size_t>(4096,count-size_t(received)));
+    const int got=reader.read(qint64(startFrame)+received,interleaved.data()+2*received,want);
+    if (got<0 || got>want) return false;
+    if (!got) break;
+    received+=got;
+    if (got<want) break;
+  }
+#elif defined(Q_OS_ANDROID) || defined(PHANTOM_TEST_WAV_FALLBACK)
+  WavReader reader;
+  if (!reader.open(file)) return false;
+  received=reader.read(qint64(startFrame),int(count),interleaved);
+#else
+  const auto bytes=run("ffmpeg",{"-nostdin","-xerror","-ss",QString::number(double(startFrame)/48000.,'f',6),
+    "-i",file,"-map","0:a:0","-vn","-af",QStringLiteral("aresample=48000,atrim=end_sample=%1").arg(qulonglong(count)),
+    "-ac","2","-f","f32le","pipe:1"},int(count*8));
+  if (bytes.size()%8) return false;
+  received=int(bytes.size()/8);
+  interleaved.resize(2*size_t(received));
+  if (received>0) std::memcpy(interleaved.data(),bytes.constData(),size_t(received)*8);
+#endif
+  if (cancel || received<48000 || size_t(received)>count ||
+      interleaved.size()<2*size_t(received)) return false;
+  L.resize(size_t(received));R.resize(size_t(received));
+  for (int i=0;i<received;++i) {
+    L[size_t(i)]=interleaved[2*size_t(i)];
+    R[size_t(i)]=interleaved[2*size_t(i)+1];
+  }
+  return true;
 }
 
 bool Media::prepare() {

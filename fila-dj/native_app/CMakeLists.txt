@@ -69,6 +69,7 @@ foreach(f
   PhantomLink.qml
   MidiPanel.qml
   themes/ElectricBlue.qml
+  themes/PhantomTheme.qml
   components/Deck.qml
   components/Platter.qml
   components/Fader.qml
@@ -86,6 +87,8 @@ add_library(djfila_backend STATIC
   src/threaded_audio_sink.cpp
   src/android_saf.hpp
   src/android_saf.cpp
+  src/local_music_discovery.cpp
+  src/library_scan.cpp
   src/update_verifier.hpp
   src/update_verifier.cpp
   src/phantom_link.hpp
@@ -122,6 +125,7 @@ qt_add_resources(djfila_backend "phantom_qml_res"
     "${DJFILA_QML_STAGE}/PhantomLink.qml"
     "${DJFILA_QML_STAGE}/MidiPanel.qml"
     "${DJFILA_QML_STAGE}/themes/ElectricBlue.qml"
+    "${DJFILA_QML_STAGE}/themes/PhantomTheme.qml"
     "${DJFILA_QML_STAGE}/components/Live.qml"
     "${DJFILA_QML_STAGE}/components/Deck.qml"
     "${DJFILA_QML_STAGE}/components/Platter.qml"

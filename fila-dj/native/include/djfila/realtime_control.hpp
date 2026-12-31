@@ -14,7 +14,7 @@ enum class AudioControlOp : std::uint8_t {
   Play, PlayFrom, TogglePlay, StopReset, PauseRelease, SeekFrame, SeekFraction, JumpBeats,
   Rate, Volume, Trim, Eq, Filter, KeyLock, Slip, Reverse, Pfl, Match, LoopSet,
   Scratch, Bpm, PreviewStart, PreviewRestore, Crossfade, SplitCue, MasterGain,
-  MicGain, MicMute, MicMonitor, MicEq, Talkover
+  MicGain, MicMute, MicMonitor, MicEq, Talkover, TransitionStart, TransitionCancel
 };
 struct AudioControlCommand {
   AudioControlOp op{};
@@ -44,7 +44,8 @@ struct RealtimeEngineSnapshot {
   float talkoverGain{1},crossfade{0.5f},masterGain{0.85f},cueBlend{0.25f};
   int curve{1};
   bool splitCue{};
-  std::uint64_t rejectedHandled{};
+  AudioEngine::DeckTransitionStatus transitionStatus{AudioEngine::DeckTransitionStatus::Idle};
+  std::uint64_t rejectedHandled{},transitionSerial{};
 };
 
 // One writer, many readers. All object-representation words are atomic; unlike
@@ -174,6 +175,8 @@ public:
   void apply(AudioEngine& e,const AudioControlCommand& c) noexcept {
     if (!valid(c)) return;
     switch(c.op) {
+    case AudioControlOp::TransitionStart:e.startDeckTransition(c.deck,c.a,c.b);return;
+    case AudioControlOp::TransitionCancel:e.cancelDeckTransition();return;
     case AudioControlOp::Crossfade:
       e.setCrossfader(float(c.a),static_cast<CrossfaderCurve>(int(std::clamp(c.b,0.,2.)))); return;
     case AudioControlOp::MasterGain:e.setMasterGain(float(c.a)); return;
@@ -185,6 +188,7 @@ public:
     case AudioControlOp::MicEq:e.setMicEq(c.deck,float(c.a),float(c.b),float(c.c),float(c.d));return;
     default: break;
     }
+    if(c.deck<2 && c.op!=AudioControlOp::Pfl && c.op!=AudioControlOp::Bpm) e.cancelDeckTransition();
     auto& d=e.deck(c.deck);
     auto seek=[&](double frame) noexcept {
       d.playhead=std::clamp(frame,0.,double(d.frames()?d.frames()-1:0));
@@ -263,6 +267,7 @@ public:
       const auto& m=e.mic(i);s.mics[i]={m.gain.target(),m.hpfHz,m.eqLowDb,m.eqMidDb,m.eqHighDb,m.mute,m.monitorEnabled};
     }
     s.diagnostics=e.diagnostics();s.talkoverGain=e.currentTalkoverGain();
+    s.transitionStatus=e.deckTransitionStatus();s.transitionSerial=e.deckTransitionSerial();
     s.crossfade=e.crossfaderPosition();s.curve=int(e.crossfaderCurve());s.masterGain=e.masterGainTarget();
     s.splitCue=e.splitCueEnabled();s.cueBlend=e.cueBlend();
     return s;
@@ -280,6 +285,7 @@ public:
   }
 private:
   void emergencyStop(AudioEngine& e) noexcept {
+    e.cancelDeckTransition();
     for(std::size_t i=0;i<AudioEngine::kMaxDecks;++i) {
       e.deck(i).playing=false;e.deck(i).cuePreviewOnly=false;e.setDeckScratch(i,false,0);
     }

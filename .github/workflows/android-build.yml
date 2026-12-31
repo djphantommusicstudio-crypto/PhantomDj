@@ -3,7 +3,7 @@ name: PHANTOM Android APK
 on:
   workflow_dispatch:
   push:
-    branches: [main, compatibility-stabilization, audio-engine-stability, stability-integration, crash-recovery, android-tempo-anr, android-touch-mixer-redesign]
+    branches: [main, compatibility-stabilization, audio-engine-stability, stability-integration, crash-recovery, android-tempo-anr, android-touch-mixer-redesign, bpm-analysis-stability, automate-deck-transition, local-music-discovery]
     paths:
       - "fila-dj/native/**"
       - "fila-dj/native_app/**"

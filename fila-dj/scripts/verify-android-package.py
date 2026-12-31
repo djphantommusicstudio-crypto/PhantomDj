@@ -27,7 +27,7 @@ def dex_classes(data):
         yield string(u32(types_off + 4 * type_idx))
 
 required = {b"Lorg/filadj/studio/" + name + b";" for name in
-            (b"PhantomActivity", b"PhantomBridge", b"PhantomMidiBridge", b"PhantomFileProvider")}
+            (b"PhantomActivity", b"PhantomBridge", b"PhantomMidiBridge", b"PhantomFileProvider", b"MusicDiscovery")}
 with zipfile.ZipFile(pathlib.Path(sys.argv[1])) as apk:
     found = set()
     for name in apk.namelist():

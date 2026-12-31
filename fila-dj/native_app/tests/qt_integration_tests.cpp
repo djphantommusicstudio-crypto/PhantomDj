@@ -143,6 +143,41 @@ private slots:
     QVERIFY(engine.deck(1).playing);
   }
 
+  void testOneTapAutomate() {
+    auto storage=std::make_unique<djfila::StudioBackend>();auto& studio=*storage;
+    auto& engine=studio.audioEngine();
+    std::vector<float> signal(48000*10,0.25f);
+    engine.loadDeckBuffer(0,signal,signal);
+    studio.action(0,1);
+    QVERIFY(!studio.startDeckTransition());
+    QVERIFY(engine.deck(0).playing);
+    engine.loadDeckBuffer(1,signal,signal);
+    studio.perform({{"op","level"},{"id",4},{"k",0},{"value",0.}});
+    studio.perform({{"op","automix"},{"id",4},{"value",1.}});
+    QVERIFY(studio.automix());
+    float l[256]{},r[256]{};
+    djfila::EngineOutputs out{};out.masterL=l;out.masterR=r;
+    auto render=[&](){for(int k=0;k<760;++k)engine.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);};
+    render();
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.automix(),1000);
+    QVERIFY(!engine.deck(0).playing && engine.deck(1).playing);
+    QCOMPARE(studio.value(0),1.);
+    studio.perform({{"op","automix"},{"id",4},{"value",1.}});
+    QVERIFY(studio.automix());
+    render();
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.automix(),1000);
+    QVERIFY(engine.deck(0).playing && !engine.deck(1).playing);
+    // Both decks playing: dominant side determines outgoing. Manual crossfader
+    // interrupts without loading anything or pausing either deck.
+    studio.action(1,1);studio.perform({{"op","level"},{"id",4},{"k",0},{"value",0.25}});
+    studio.perform({{"op","automix"},{"id",4},{"value",1.}});
+    QVERIFY(studio.automix());
+    studio.perform({{"op","level"},{"id",4},{"k",0},{"value",0.4}});
+    QVERIFY(!studio.automix());
+    QVERIFY(engine.deck(0).playing && engine.deck(1).playing);
+    QCOMPARE(studio.value(0),0.4);
+  }
+
   void testExportCopies() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -586,6 +621,189 @@ private slots:
     QVERIFY(!studio->state(1).value("playing").toBool());
     QVERIFY(studio->discardRecovery());
     QVERIFY(!next.pending());
+  }
+
+  void testLoadedTempoUnknownAndLaterWindowRecovery() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // Actual file/decoder/SmartEngine/StudioBackend loading, including
+    // 44.1 kHz source normalization to the 48 kHz transport clock.
+    auto writeFile=[&](const QString& name,int seconds,double bpm,double intro)->QString {
+      const auto path=dir.filePath(name);
+      QFile file(path);
+      if (!file.open(QIODevice::WriteOnly)) return {};
+      constexpr int rate=44100;
+      const int frames=seconds*rate;
+      const quint32 bytes=quint32(frames*4);
+      QDataStream stream(&file);stream.setByteOrder(QDataStream::LittleEndian);
+      stream.writeRawData("RIFF",4);stream<<quint32(36+bytes);
+      stream.writeRawData("WAVEfmt ",8);
+      stream<<quint32(16)<<quint16(1)<<quint16(2)<<quint32(rate)<<quint32(rate*4)<<quint16(4)<<quint16(16);
+      stream.writeRawData("data",4);stream<<bytes;
+      QByteArray pcm(qsizetype(bytes),0);
+      for (int i=0;i<frames;++i) {
+        const double t=double(i)/rate;
+        if (!(bpm>0.) || t<intro) continue;
+        const double phase=std::fmod(t-intro+.137,60./bpm);
+        const qint16 v=qint16(std::lround(18000.*std::exp(-phase*30)*std::sin(6.283185307179586*60*phase)));
+        qToLittleEndian(v,pcm.data()+4*i);qToLittleEndian(v,pcm.data()+4*i+2);
+      }
+      return file.write(pcm)==pcm.size() ? path : QString();
+    };
+    const auto longIntro=writeFile("later128.wav",30,128.,11.);
+    const auto silent=writeFile("silent.wav",3,0.,0.);
+    const auto actual120=writeFile("actual120.wav",8,120.,0.);
+    QVERIFY(!longIntro.isEmpty() && !silent.isEmpty() && !actual120.isEmpty());
+    auto storage=std::make_unique<djfila::StudioBackend>();
+    auto& studio=*storage;
+    auto blocker=std::make_shared<QSemaphore>();
+    studio.indexer_.start([blocker]{blocker->acquire();});
+    struct Unblock {
+      std::shared_ptr<QSemaphore> semaphore;bool pending=true;
+      void release(){if(pending){pending=false;semaphore->release();}}
+      ~Unblock(){release();}
+    } unblock{blocker};
+    QSignalSpy loaded(&studio,&djfila::StudioBackend::loaded);
+    QVERIFY(studio.openTrack(0,longIntro));
+    QVERIFY(studio.openTrack(1,silent));
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),2,15000);
+    // No fallback 120 is displayed or used for unknown-grid sync/loop.
+    QCOMPARE(studio.state(0).value("bpm").toDouble(),0.);
+    QCOMPARE(studio.state(1).value("bpm").toDouble(),0.);
+    QVERIFY(studio.state(0).value("bpmPending").toBool());
+    QVERIFY(!studio.state(0).value("bpmKnown").toBool());
+    QVERIFY(!studio.halfBpm(0));
+    studio.perform({{"id",0},{"op","loop"},{"k",4}});
+    QVERIFY(!studio.state(0).value("loop").toBool());
+    QCOMPARE(studio.deckSyncState(0).value("state").toInt(),0);
+    auto& io=studio.audioIo();
+    io.startStream(256,2,48000,djfila::DevicePcm::Int16,2048);
+    io.setRealtimeActive(true);
+    studio.perform({{"id",0},{"op","play"},{"value",1}});
+    QByteArray packet(2048*4,0);
+    QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
+    const auto before=studio.state(0).value("frame").toLongLong();
+    QVERIFY(studio.state(0).value("playing").toBool());
+    unblock.release();
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("bpmKnown").toBool(),15000);
+    QVERIFY(std::abs(studio.state(0).value("bpm").toDouble()-128.)<1.);
+    QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
+    QVERIFY(studio.state(0).value("frame").toLongLong()>before);
+    QVERIFY(studio.state(0).value("playing").toBool());
+    QVERIFY(std::abs(studio.audioEngine().deck(0).bpm-128.)<1.);
+    QCOMPARE(studio.state(1).value("bpm").toDouble(),0.);
+    QCOMPARE(studio.deckSyncState(0).value("state").toInt(),0);
+    QCOMPARE(io.rejectedControls(),quint64(0));
+    io.setRealtimeActive(false);io.stopStream();
+    studio.perform({{"id",0},{"op","play"},{"value",0}});
+    QVERIFY(studio.correctGrid(0,126.,0.));
+    QVERIFY(studio.openTrack(0,longIntro));
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),3,15000);
+    QCOMPARE(studio.state(0).value("bpm").toDouble(),126.);
+    QVERIFY(studio.state(0).value("gridConfirmed").toBool());
+    QVERIFY(studio.openTrack(1,actual120));
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),4,15000);
+    QVERIFY(studio.state(1).value("bpmKnown").toBool());
+    QVERIFY(std::abs(studio.state(1).value("bpm").toDouble()-120.)<1.);
+  }
+
+  void testMusicDiscoveryRescanCancelAndDirectLoad() {
+    QTemporaryDir selected,outside;
+    QVERIFY(selected.isValid() && outside.isValid());
+    QVERIFY(QDir(selected.path()).mkpath("nested"));
+    const QString a=selected.filePath("Alpha.wav"), b=selected.filePath("nested/Beta.WAV");
+    const QString extra=outside.filePath("NotSelected.wav");
+    const auto fixture=[](const QString& path,int seconds,int hz) {
+      return QProcess::execute("ffmpeg",{"-nostdin","-v","error","-y","-f","lavfi","-i",
+          QString("sine=frequency=%1:duration=%2:sample_rate=48000").arg(hz).arg(seconds),
+          "-f","wav",path})==0;
+    };
+    QVERIFY(fixture(a,2,220)); QVERIFY(fixture(b,3,330)); QVERIFY(fixture(extra,2,440));
+    QFile unrelated(selected.filePath("notes.txt"));
+    QVERIFY(unrelated.open(QIODevice::WriteOnly)); unrelated.write("not audio"); unrelated.close();
+    auto studio=std::make_unique<djfila::StudioBackend>();
+    studio->settings_.remove("library/discoveryRoots");
+    auto find=[&](const QString& path) {
+      for (const auto& item:studio->libraryEntries()) {
+        auto row=item.toMap();
+        if (row.value("path").toString()==QFileInfo(path).canonicalFilePath() ||
+            row.value("path").toString()==path) return row;
+      }
+      return QVariantMap{};
+    };
+    studio->scanFolder(QUrl::fromLocalFile(selected.path()));
+    QTRY_VERIFY_WITH_TIMEOUT(!studio->libraryScanning(),15000);
+    QCOMPARE(studio->libraryEntries().size(),2);
+    QVERIFY(find(extra).isEmpty());
+    QVERIFY(!find(a).contains("bpm")); // Metadata scan never invents BPM.
+    QVERIFY(studio->libraryHasRoots());
+    studio->toggleFavorite(QFileInfo(a).canonicalFilePath());
+    studio->updateTrack(QFileInfo(a).canonicalFilePath(),"playlist","Fixture playlist");
+    studio->updateTrack(QFileInfo(a).canonicalFilePath(),"rating",4);
+    const QString oldSignature=find(a).value("indexSignature").toString();
+    QVERIFY(fixture(a,4,220));
+    studio->rescanMusic();
+    QTRY_VERIFY_WITH_TIMEOUT(!studio->libraryScanning(),15000);
+    QCOMPARE(studio->libraryEntries().size(),2);
+    QVERIFY(find(a).value("indexSignature").toString()!=oldSignature);
+    QVERIFY(find(a).value("favorite").toBool());
+    QCOMPARE(find(a).value("rating").toInt(),4);
+    QCOMPARE(find(a).value("playlist").toString(),QString("Fixture playlist"));
+    studio->scanFolder(QUrl::fromLocalFile(outside.path()));
+    studio->cancelLibraryScan();
+    QTest::qWait(200);
+    QVERIFY(!studio->libraryScanning());
+    QVERIFY(find(extra).isEmpty());
+    // Cancelled scope is remembered (it was explicitly chosen), but does not
+    // appear until the next complete scan.
+    studio->settings_.setValue("library/discoveryRoots",QStringList{selected.path()});
+    QSignalSpy loaded(studio.get(),&djfila::StudioBackend::loaded);
+    QVERIFY(studio->openTrack(0,find(a).value("path").toString()));
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),1,15000);
+    QVERIFY(studio->openTrack(1,find(b).value("path").toString()));
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),2,15000);
+    QCOMPARE(studio->state(0).value("count").toLongLong(),192000LL);
+    QCOMPARE(studio->state(1).value("count").toLongLong(),144000LL);
+    // Closing the deck/source before deleting avoids Windows open-file locks.
+    const QString bCanonical=QFileInfo(b).canonicalFilePath();
+    studio.reset();
+    QVERIFY(QFile::remove(b));
+    studio=std::make_unique<djfila::StudioBackend>();
+    studio->rescanMusic();
+    QTRY_VERIFY_WITH_TIMEOUT(!studio->libraryScanning(),15000);
+    QCOMPARE(studio->libraryEntries().size(),2);
+    QVERIFY(!find(bCanonical).isEmpty());
+    QVERIFY(!find(bCanonical).value("exists").toBool());
+    QVERIFY(find(a).value("favorite").toBool());
+    studio->settings_.remove("library/discoveryRoots");
+  }
+
+  void testDiscoveredUriMetadataMergePreservesUserData() {
+    auto studio=std::make_unique<djfila::StudioBackend>();
+    const QString uri="content://media/external_primary/audio/media/42";
+    const unsigned token=++studio->libraryScanGeneration_;
+    studio->libraryScanning_=true;
+    QVariantMap source{{"path",uri},{"sourceUri",uri},{"sourceIdentity",uri},
+      {"sourceKind","mediastore"},{"name","Discovered fixture"},{"exists",true},
+      {"status","Unanalyzed"},{"indexSignature","media-1"}};
+    studio->applyLibraryScanBatch(token,{source});
+    QCOMPARE(studio->libraryEntries().size(),1);
+    studio->toggleFavorite(uri);
+    studio->updateTrack(uri,"playlist","Keep this playlist");
+    studio->updateTrack(uri,"rating",5);
+    source["indexSignature"]="media-2";
+    source["name"]="Updated fixture";
+    studio->applyLibraryScanBatch(token,{source});
+    QCOMPARE(studio->libraryEntries().size(),1);
+    const auto row=studio->libraryEntries().first().toMap();
+    QCOMPARE(row.value("name").toString(),QString("Updated fixture"));
+    QVERIFY(row.value("favorite").toBool());
+    QCOMPARE(row.value("playlist").toString(),QString("Keep this playlist"));
+    QCOMPARE(row.value("rating").toInt(),5);
+    QVERIFY(!row.contains("bpm"));
+    studio->finishLibraryScan(token,{},true,{},QString("Permission denied; scan incomplete."));
+    QCOMPARE(studio->libraryEntries().size(),1);
+    QVERIFY(studio->libraryEntries().first().toMap().value("exists").toBool());
   }
 
   void testLocalMediaAndCatalog() {
@@ -2055,6 +2273,224 @@ private slots:
       for (const auto& w : warnings) qWarning() << "QML warning:" << w.toString();
     }
     QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings during UI crash & stability stress test");
+  }
+
+  void testThemeSystemLiveSwitchAndPersistence() {
+    QVERIFY(QFile::exists(QStringLiteral(":/phantom/themes/PhantomTheme.qml")));
+
+    auto studioStorage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *studioStorage;
+    // Start from default Spectre theme cleanly.
+    studio.setScreenValue(QStringLiteral("theme"), QStringLiteral("spectre"));
+    QVERIFY(studio.loadDemoTracks());
+
+    // Configure non-default tempos on both decks, a MIDI mapping, and a Phantom Link host session
+    // to prove theme switching never reloads tracks, resets transport/tempo, or disturbs MIDI/Link.
+    studio.perform({{"id", 0}, {"op", "tempo"}, {"value", 1.06}});
+    studio.perform({{"id", 1}, {"op", "tempo"}, {"value", 0.97}});
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 1}});
+    QVERIFY(studio.state(0).value(QStringLiteral("playing")).toBool());
+    QVERIFY(studio.state(1).value(QStringLiteral("playing")).toBool());
+
+    studio.clearMidiMappings();
+    studio.startMidiLearn(QStringLiteral("mixer.crossfader"), QStringLiteral("fader"));
+    studio.injectMidiMessage(0xB0, 12, 64, QStringLiteral("theme-test-midi"));
+    QTest::qWait(20);
+    QCOMPARE(studio.midiMappings().size(), 1);
+
+    studio.linkStartHost(1, QStringLiteral("ThemeTestBooth"), 0, false);
+    QTRY_COMPARE_WITH_TIMEOUT(studio.linkState().value(QStringLiteral("role")).toString(),
+                              QStringLiteral("host"), 3000);
+    const QString initialLinkRole = studio.linkState().value(QStringLiteral("role")).toString();
+    const bool linkStarted = (initialLinkRole == QStringLiteral("host"));
+    struct LinkCleanup {
+      djfila::StudioBackend& s;
+      bool active;
+      ~LinkCleanup() {
+        if (active) s.linkStopSession();
+        s.setScreenValue(QStringLiteral("theme"), QStringLiteral("spectre"));
+      }
+    } linkCleanup{studio, linkStarted};
+
+    QSignalSpy loadedSpy(&studio, &djfila::StudioBackend::loaded);
+
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+      warnings.append(w);
+    });
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "AppRoot.qml failed to load in theme test");
+    auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+    window->setProperty("splashVisible", false);
+
+    auto findVisual = [](auto&& self, QQuickItem* root, const QString& name) -> QQuickItem* {
+      if (!root) return nullptr;
+      if (root->objectName() == name) return root;
+      for (auto* child : root->childItems()) {
+        if (auto* found = self(self, child, name)) return found;
+      }
+      return nullptr;
+    };
+    auto* live = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomOriginalLive"));
+    auto* waveA = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomWaveA"));
+    auto* phaseSeam = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomPhaseSeam"));
+    auto* settingsDialog = window->findChild<QObject*>(QStringLiteral("phantomSettingsDialog"));
+    QObject* themeObj = window->property("theme").value<QObject*>();
+    QVERIFY(live && waveA && phaseSeam && settingsDialog && themeObj);
+
+    QCOMPARE(window->property("activeThemeId").toString(), QStringLiteral("spectre"));
+    QVERIFY(QMetaObject::invokeMethod(settingsDialog, "open"));
+    QTRY_VERIFY_WITH_TIMEOUT(settingsDialog->property("visible").toBool(), 1000);
+
+    // All 5 theme cards must be instantiated in Settings.
+    const QStringList allThemes = {
+      QStringLiteral("spectre"),
+      QStringLiteral("club_classic"),
+      QStringLiteral("ice"),
+      QStringLiteral("ember"),
+      QStringLiteral("mono")
+    };
+    for (const QString& tid : allThemes) {
+      const QString cardName = QStringLiteral("phantomThemeCard_") + tid;
+      QObject* card = findVisual(findVisual, window->contentItem(), cardName);
+      if (!card) card = window->findChild<QObject*>(cardName);
+      QVERIFY2(card != nullptr, qPrintable(QStringLiteral("Missing theme card: ") + tid));
+    }
+
+    // Back navigation must close Settings dialog cleanly.
+    QVariant backRet;
+    QVERIFY(QMetaObject::invokeMethod(window, "handleBackNavigation", Q_RETURN_ARG(QVariant, backRet)));
+    QVERIFY(backRet.toBool());
+    QTRY_VERIFY_WITH_TIMEOUT(!settingsDialog->property("visible").toBool(), 1000);
+
+    // Start live dual-deck audio pull while cycling all 5 themes across desktop + phone layouts.
+    auto& io = studio.audioIo();
+    io.startStream(256, 2);
+    io.setRealtimeActive(true);
+    std::atomic<bool> stopAudio{false};
+    std::atomic<int> blocksPulled{0};
+    std::atomic<int> nonFinite{0};
+    std::atomic<int> silentBlocks{0};
+    std::thread audioPull([&] {
+      while (!stopAudio.load(std::memory_order_relaxed)) {
+        const QByteArray blk = io.read(256 * 2 * sizeof(float));
+        if (blk.size() == static_cast<qsizetype>(256 * 2 * sizeof(float))) {
+          const auto* f = reinterpret_cast<const float*>(blk.constData());
+          float pk = 0.0f;
+          for (int i = 0; i < 512; ++i) {
+            if (!std::isfinite(f[i])) ++nonFinite;
+            pk = std::max(pk, std::abs(f[i]));
+          }
+          if (pk < 1e-4f) ++silentBlocks;
+          ++blocksPulled;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      }
+    });
+    struct PullGuard {
+      djfila::EngineAudioIoDevice& io;
+      std::atomic<bool>& stop;
+      std::thread& worker;
+      bool done = false;
+      void finish() {
+        if (done) return;
+        done = true;
+        stop.store(true, std::memory_order_relaxed);
+        if (worker.joinable()) worker.join();
+        io.setRealtimeActive(false);
+        io.stopStream();
+      }
+      ~PullGuard() { finish(); }
+    } pullGuard{io, stopAudio, audioPull};
+
+    const qint64 initialFrameA = studio.state(0).value(QStringLiteral("frame")).toLongLong();
+    const qint64 initialFrameB = studio.state(1).value(QStringLiteral("frame")).toLongLong();
+    const QList<QSize> layouts = {
+      QSize(1200, 780),
+      QSize(390, 844),
+      QSize(844, 390),
+      QSize(1200, 780)
+    };
+    const QStringList switchOrder = {
+      QStringLiteral("club_classic"),
+      QStringLiteral("ice"),
+      QStringLiteral("ember"),
+      QStringLiteral("mono"),
+      QStringLiteral("spectre"),
+      QStringLiteral("ember")
+    };
+
+    for (int i = 0; i < switchOrder.size(); ++i) {
+      const QString& tid = switchOrder[i];
+      window->resize(layouts[i % layouts.size()]);
+      live->setProperty("touchMixer", (i % 2) == 1);
+      live->setProperty("hubOpen", (i % 3) == 1);
+      QVERIFY(QMetaObject::invokeMethod(window, "setTheme", Q_ARG(QVariant, tid)));
+      QTest::qWait(45);
+
+      QCOMPARE(window->property("activeThemeId").toString(), tid);
+      QCOMPARE(studio.screenValue(QStringLiteral("theme"), QStringLiteral("spectre")).toString(), tid);
+      QVERIFY(waveA->property("paintKey").toString().endsWith(QStringLiteral("|") + tid));
+      QVERIFY(phaseSeam->property("paintKey").toString().endsWith(QStringLiteral("|") + tid));
+      // Red clipping indicator MUST remain invariant across all 5 themes.
+      QCOMPARE(themeObj->property("meterClip").value<QColor>(), QColor(QStringLiteral("#EF4444")));
+      QCOMPARE(themeObj->property("danger").value<QColor>(), QColor(QStringLiteral("#EF4444")));
+      // Zero track reloads, zero transport resets, unchanged tempo, preserved MIDI & Link.
+      QCOMPARE(loadedSpy.count(), 0);
+      QVERIFY(studio.state(0).value(QStringLiteral("playing")).toBool());
+      QVERIFY(studio.state(1).value(QStringLiteral("playing")).toBool());
+      QVERIFY(std::abs(studio.state(0).value(QStringLiteral("speed")).toDouble() - 1.06) < 1e-3);
+      QVERIFY(std::abs(studio.state(1).value(QStringLiteral("speed")).toDouble() - 0.97) < 1e-3);
+      QCOMPARE(studio.midiMappings().size(), 1);
+      QCOMPARE(studio.linkState().value(QStringLiteral("role")).toString(), initialLinkRole);
+    }
+
+    live->setProperty("hubOpen", false);
+    QTest::qWait(40);
+    pullGuard.finish();
+
+    QVERIFY(blocksPulled.load() > 15);
+    QCOMPARE(nonFinite.load(), 0);
+    QCOMPARE(silentBlocks.load(), 0);
+    QVERIFY(studio.state(0).value(QStringLiteral("frame")).toLongLong() > initialFrameA + 2048);
+    QVERIFY(studio.state(1).value(QStringLiteral("frame")).toLongLong() > initialFrameB + 2048);
+
+    // Offline persistence across relaunch: "ember" was last selected above.
+    {
+      QQmlApplicationEngine reloadEngine;
+      reloadEngine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+      reloadEngine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+      connect(&reloadEngine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+        warnings.append(w);
+      });
+      reloadEngine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+      QVERIFY(!reloadEngine.rootObjects().isEmpty());
+      QCOMPARE(reloadEngine.rootObjects().first()->property("activeThemeId").toString(), QStringLiteral("ember"));
+    }
+
+    // Corrupt/unknown persisted theme ID must fall back cleanly to default "spectre".
+    studio.setScreenValue(QStringLiteral("theme"), QStringLiteral("invalid_theme_id"));
+    {
+      QQmlApplicationEngine fallbackEngine;
+      fallbackEngine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+      fallbackEngine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+      connect(&fallbackEngine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+        warnings.append(w);
+      });
+      fallbackEngine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+      QVERIFY(!fallbackEngine.rootObjects().isEmpty());
+      QCOMPARE(fallbackEngine.rootObjects().first()->property("activeThemeId").toString(), QStringLiteral("spectre"));
+    }
+
+    if (!warnings.isEmpty()) {
+      for (const auto& w : warnings) qWarning() << "Theme QML warning:" << w.toString();
+    }
+    QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings across all 5 themes and responsive layouts");
   }
 
 };

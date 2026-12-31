@@ -5,6 +5,8 @@ import QtQuick.Layouts
 ScrollView {
     id: root
     contentWidth: availableWidth
+    property var theme: null
+    function tok(name, fallback) { return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback }
 
     property var st: studio.linkState()
     property var pairing: studio.linkPairingInfo()
@@ -54,9 +56,9 @@ ScrollView {
         Rectangle {
             Layout.fillWidth: true
             implicitHeight: hdrCol.implicitHeight + 20
-            color: "#111422"
+            color: root.tok("surface", "#12141E")
             radius: 10
-            border.color: "#9B6DFF"
+            border.color: root.tok("accent", "#9B6DFF")
 
             ColumnLayout {
                 id: hdrCol
@@ -68,26 +70,28 @@ ScrollView {
                     Layout.fillWidth: true
                     Label {
                         text: "PHANTOM LINK"
-                        color: "#9B6DFF"
+                        color: root.tok("accent", "#9B6DFF")
                         font.bold: true
                         font.pixelSize: 18
                     }
                     Label {
                         text: "Command the Sound · Offline LAN / Hotspot / USB Tether"
-                        color: "#9099B0"
+                        color: root.tok("textMuted", "#8793A8")
                         Layout.fillWidth: true
                         elide: Text.ElideRight
                     }
                     Rectangle {
                         radius: 6
-                        color: root.st.state === 4 ? "#14532d" : (root.st.state === 5 || root.st.state === 2 ? "#4c1d95" : "#1f1a33")
+                        color: root.st.state === 4 ? Qt.darker(root.tok("ok", "#22C55E"), 2.8)
+                             : (root.st.state === 5 || root.st.state === 2 ? Qt.darker(root.tok("accent", "#9B6DFF"), 2.6) : root.tok("surfaceRaised", "#191C2A"))
+                        border.color: root.st.state === 4 ? root.tok("ok", "#22C55E") : root.tok("border", "#272C40")
                         implicitWidth: stLbl.implicitWidth + 16
                         implicitHeight: 26
                         Label {
                             id: stLbl
                             anchors.centerIn: parent
                             text: root.st.stateLabel || "Disconnected"
-                            color: root.st.state === 4 ? "#86efac" : "#e9d5ff"
+                            color: root.st.state === 4 ? root.tok("ok", "#22C55E") : root.tok("textPrimary", "#F1F3F7")
                             font.bold: true
                             font.pixelSize: 12
                         }
@@ -99,7 +103,7 @@ ScrollView {
                           "  ·  Mode: " + (root.st.modeLabel || "Standalone") +
                           "  ·  LAN IP: " + (root.st.localIp || "127.0.0.1") +
                           (root.st.tcpPort > 0 ? ("  ·  TCP " + root.st.tcpPort + " / UDP " + root.st.udpPort) : "")
-                    color: "#ddd6fe"
+                    color: root.tok("textSecondary", "#B5BDD0")
                     wrapMode: Text.Wrap
                     Layout.fillWidth: true
                 }
@@ -113,7 +117,7 @@ ScrollView {
                           " / P99 " + Number(root.lat.p99Ms || 0).toFixed(2) + " ms)" +
                           "  ·  Jitter: " + Number(root.lat.jitterMs || 0).toFixed(2) + " ms" +
                           "  ·  Loss: " + Number(root.lat.lossPercent || 0).toFixed(1) + "%"
-                    color: "#c4b5fd"
+                    color: root.tok("accentSecondary", "#DFC08E")
                     wrapMode: Text.Wrap
                     Layout.fillWidth: true
                 }
@@ -124,9 +128,9 @@ ScrollView {
         Rectangle {
             Layout.fillWidth: true
             implicitHeight: hostCol.implicitHeight + 20
-            color: "#111422"
+            color: root.tok("surface", "#12141E")
             radius: 10
-            border.color: "#252B42"
+            border.color: root.tok("border", "#272C40")
 
             ColumnLayout {
                 id: hostCol
@@ -134,7 +138,7 @@ ScrollView {
                 anchors.margins: 10
                 spacing: 8
 
-                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "HOST SESSION (AUTHORITATIVE PC MIXER)"; color: "#9B6DFF"; font.bold: true }
+                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "HOST SESSION (AUTHORITATIVE PC MIXER)"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
 
                 Flow {
                     Layout.fillWidth: true
@@ -173,7 +177,7 @@ ScrollView {
                     }
                 }
 
-                // Scannable QR Pairing & Expiring PIN
+                // Scannable QR Pairing & Expiring PIN (invariant white/black for camera readability)
                 RowLayout {
                     visible: root.st.role === "host" && (root.pairing.qrSize || 0) > 0
                     Layout.fillWidth: true
@@ -226,13 +230,13 @@ ScrollView {
                         spacing: 6
                         Label {
                             text: "Temporary Pairing PIN: " + (root.pairing.pin || "------")
-                            color: "#f5d0fe"
+                            color: root.tok("textPrimary", "#F1F3F7")
                             font.bold: true
                             font.pixelSize: 20
                         }
                         Label {
                             text: "Expires in " + (root.pairing.ttlSec || 0) + "s  ·  Encrypted X25519 + Ed25519 + AES-256-GCM"
-                            color: "#9099B0"
+                            color: root.tok("textMuted", "#8793A8")
                         }
                         TextField {
                             Layout.fillWidth: true
@@ -250,16 +254,16 @@ ScrollView {
             visible: root.pending.length > 0
             Layout.fillWidth: true
             implicitHeight: pendCol.implicitHeight + 20
-            color: "#1e1233"
+            color: root.tok("surfaceRaised", "#191C2A")
             radius: 10
-            border.color: "#9B6DFF"
+            border.color: root.tok("accent", "#9B6DFF")
 
             ColumnLayout {
                 id: pendCol
                 anchors.fill: parent
                 anchors.margins: 10
                 spacing: 6
-                Label { text: "PENDING PAIRING APPROVALS"; color: "#f5d0fe"; font.bold: true }
+                Label { text: "PENDING PAIRING APPROVALS"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
                 Repeater {
                     model: root.pending
                     RowLayout {
@@ -267,7 +271,7 @@ ScrollView {
                         spacing: 8
                         Label {
                             text: modelData.name + " (" + modelData.shortFp + ") · " + modelData.ip
-                            color: "#F1F3F7"
+                            color: root.tok("textPrimary", "#F1F3F7")
                             Layout.fillWidth: true
                         }
                         Button {
@@ -293,9 +297,9 @@ ScrollView {
             visible: root.st.role === "host"
             Layout.fillWidth: true
             implicitHeight: ctrlCol.implicitHeight + 20
-            color: "#111422"
+            color: root.tok("surface", "#12141E")
             radius: 10
-            border.color: "#252B42"
+            border.color: root.tok("border", "#272C40")
 
             ColumnLayout {
                 id: ctrlCol
@@ -303,11 +307,11 @@ ScrollView {
                 anchors.margins: 10
                 spacing: 6
 
-                Label { text: "CONNECTED CONTROLLERS (" + root.controllers.length + ")"; color: "#9B6DFF"; font.bold: true }
+                Label { text: "CONNECTED CONTROLLERS (" + root.controllers.length + ")"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
                 Label {
                     visible: root.controllers.length === 0
                     text: "No remote controllers connected yet. Scan the QR code or connect by IP + PIN."
-                    color: "#9099B0"
+                    color: root.tok("textMuted", "#8793A8")
                 }
                 Repeater {
                     model: root.controllers
@@ -316,7 +320,7 @@ ScrollView {
                         spacing: 6
                         Label {
                             text: modelData.name + " [" + modelData.shortFp + "]"
-                            color: "#F1F3F7"
+                            color: root.tok("textPrimary", "#F1F3F7")
                             font.bold: true
                         }
                         Button {
@@ -357,9 +361,9 @@ ScrollView {
         Rectangle {
             Layout.fillWidth: true
             implicitHeight: cliCol.implicitHeight + 20
-            color: "#111422"
+            color: root.tok("surface", "#12141E")
             radius: 10
-            border.color: "#252B42"
+            border.color: root.tok("border", "#272C40")
 
             ColumnLayout {
                 id: cliCol
@@ -367,7 +371,7 @@ ScrollView {
                 anchors.margins: 10
                 spacing: 8
 
-                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "FIND DEVICES · SCAN QR · MANUAL CONNECTION"; color: "#9B6DFF"; font.bold: true }
+                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "FIND DEVICES · SCAN QR · MANUAL CONNECTION"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
 
                 RowLayout {
                     Layout.fillWidth: true
@@ -379,7 +383,7 @@ ScrollView {
                     }
                     Label {
                         text: "mDNS (_phantomlink._tcp.local) + LAN broadcast fallback"
-                        color: "#9099B0"
+                        color: root.tok("textMuted", "#8793A8")
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
                     }
@@ -392,7 +396,7 @@ ScrollView {
                         spacing: 8
                         Label {
                             text: modelData.name + " · " + modelData.ip + ":" + modelData.port + " · " + modelData.fingerprint
-                            color: "#ddd6fe"
+                            color: root.tok("textSecondary", "#B5BDD0")
                             Layout.fillWidth: true
                             elide: Text.ElideRight
                         }
@@ -443,7 +447,7 @@ ScrollView {
                     Layout.fillWidth: true
                     spacing: 6
 
-                    Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "HOST MUSIC LIBRARY (AUTHORIZED REMOTE BROWSE)"; color: "#9B6DFF"; font.bold: true }
+                    Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "HOST MUSIC LIBRARY (AUTHORIZED REMOTE BROWSE)"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 8
@@ -460,7 +464,7 @@ ScrollView {
                             spacing: 6
                             Label {
                                 text: (modelData.name || "") + " — " + (modelData.artist || "") + " (" + Number(modelData.bpm || 0).toFixed(1) + " BPM · " + (modelData.key || "") + ")"
-                                color: "#F1F3F7"
+                                color: root.tok("textPrimary", "#F1F3F7")
                                 Layout.fillWidth: true
                                 elide: Text.ElideRight
                             }
@@ -478,9 +482,9 @@ ScrollView {
         Rectangle {
             Layout.fillWidth: true
             implicitHeight: trustCol.implicitHeight + 20
-            color: "#111422"
+            color: root.tok("surface", "#12141E")
             radius: 10
-            border.color: "#252B42"
+            border.color: root.tok("border", "#272C40")
 
             ColumnLayout {
                 id: trustCol
@@ -488,11 +492,11 @@ ScrollView {
                 anchors.margins: 10
                 spacing: 6
 
-                Label { text: "TRUSTED DEVICES (" + root.trusted.length + ")"; color: "#9B6DFF"; font.bold: true }
+                Label { text: "TRUSTED DEVICES (" + root.trusted.length + ")"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
                 Label {
                     visible: root.trusted.length === 0
                     text: "No paired devices saved yet."
-                    color: "#9099B0"
+                    color: root.tok("textMuted", "#8793A8")
                 }
                 Repeater {
                     model: root.trusted
@@ -501,7 +505,7 @@ ScrollView {
                         spacing: 8
                         Label {
                             text: modelData.name + " [" + modelData.shortFp + "]" + (modelData.revoked ? " · REVOKED" : " · Trusted")
-                            color: modelData.revoked ? "#f87171" : "#ddd6fe"
+                            color: modelData.revoked ? root.tok("danger", "#EF4444") : root.tok("textSecondary", "#B5BDD0")
                             Layout.fillWidth: true
                         }
                         Button {

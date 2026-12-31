@@ -4,6 +4,8 @@ import QtQuick.Layouts
 ColumnLayout {
     id: root
     objectName: "phantomOutputMatrix"
+    property var theme: null
+    function tok(name, fallback) { return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback }
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
     property var hardware: studio.hardwareCapsMap()
     property int activePairs: Math.ceil(hardware.outputChannels/2)
@@ -56,7 +58,7 @@ ColumnLayout {
             root.refreshDevices()
         }
     }
-    Label { text: "Output routing"; color: "#7dd3fc"; font.bold: true }
+    Label { text: "Output routing"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
     ComboBox { id: output; objectName: "phantomOutputSelector"; Layout.fillWidth: true; model: studio.devices(); Component.onCompleted: currentIndex = count > 0 ? Math.max(0, Math.min(count - 1, root.hardware.outputIndex || 0)) : -1 }
     RowLayout {
         ComboBox { id: channels; model: studio.channelOptions(output.currentIndex); Layout.fillWidth: true; displayText: count ? currentText + " ch" : "Unavailable" }
@@ -70,7 +72,7 @@ ColumnLayout {
         }
     }
     Label {
-        Layout.fillWidth: true; wrapMode: Text.Wrap; color: "#9ba8bc"
+        Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.tok("textMuted", "#8793A8")
         text: root.hardware.outputActive ? "Active output · " + root.hardware.outputDevice + " · " + root.hardware.outputChannels + " ch · " + root.hardware.outputSampleRate + " Hz" :
             (root.hardware.outputError || "No active output. Select a compatible device and Apply.")
     }
@@ -82,7 +84,7 @@ ColumnLayout {
             Layout.fillWidth: true
             readonly property int routeVal: Number((root.routes && root.routes[mapping.index]) || 0)
             readonly property real levelVal: Number((root.levels && root.levels[mapping.index]) || 0)
-            Label { text: root.hardware.outputChannels === 1 ? "1 (mono)" : (2*mapping.index+1)+" / "+(2*mapping.index+2); color: "white" }
+            Label { text: root.hardware.outputChannels === 1 ? "1 (mono)" : (2*mapping.index+1)+" / "+(2*mapping.index+2); color: root.tok("textPrimary", "#F1F3F7") }
             ComboBox {
                 Layout.fillWidth: true
                 model: root.busNames.slice(0,root.activePairs+1)
@@ -96,7 +98,7 @@ ColumnLayout {
                 onPressedChanged: if (!pressed) root.request(mapping.index,mapping.routeVal,value)
                 onMoved: if (!pressed) root.request(mapping.index,mapping.routeVal,value)
             }
-            Label { text: Math.round(100*mapping.levelVal)+"%"; color: "#99acc4" }
+            Label { text: Math.round(100*mapping.levelVal)+"%"; color: root.tok("textSecondary", "#B5BDD0") }
         }
     }
 }

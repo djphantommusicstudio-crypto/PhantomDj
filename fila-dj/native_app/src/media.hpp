@@ -14,6 +14,11 @@ class Media final : public PlaybackSource {
   static constexpr size_t chunk = 8 * 48000;
   explicit Media(QString file) : path(std::move(file)) {}
   static QVariantMap probe(const QString& path);
+  // Separate decoder for a bounded later rhythm window, never touches
+  // playback slots or the render owner.
+  static bool readTempoWindow(const QString& path,size_t startFrame,size_t count,
+                              std::vector<float>& L,std::vector<float>& R,
+                              const std::atomic_bool& cancel);
   bool prepare();
   size_t frames() const noexcept override { return length.load(); }
   bool sample(size_t, float, float&, float&) noexcept override;

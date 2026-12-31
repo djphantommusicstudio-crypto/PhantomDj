@@ -194,6 +194,11 @@ public:
   // Master & Crossfader API
   void setCrossfader(float pos01, CrossfaderCurve curve);
   // Read by the render owner when publishing a coherent control snapshot.
+  enum class DeckTransitionStatus { Idle, Running, Completed, Cancelled, Failed };
+  bool startDeckTransition(int outgoing,double seconds,double incomingFrame=-1.0) noexcept;
+  void cancelDeckTransition() noexcept;
+  DeckTransitionStatus deckTransitionStatus() const noexcept { return transitionStatus_; }
+  std::uint64_t deckTransitionSerial() const noexcept { return transitionSerial_; }
   float crossfaderPosition() const noexcept { return crossPos_; }
   CrossfaderCurve crossfaderCurve() const noexcept { return crossCurve_; }
   float masterGainTarget() const noexcept { return masterGain_.target(); }
@@ -261,6 +266,18 @@ private:
   std::vector<float> bufPflL_, bufPflR_;
 
   // Master controls & processors
+  DeckTransitionStatus transitionStatus_{DeckTransitionStatus::Idle};
+  std::uint64_t transitionSerial_{};
+  int transitionOutgoing_{0};
+  std::size_t transitionElapsed_{}, transitionDuration_{};
+  std::array<float,2> transitionInitial_{};
+  bool transitionReady_{};
+  bool transitionHold_{};
+  std::array<float,2> transitionHeld_{};
+  std::size_t transitionHoldFrames_{},transitionHoldRemaining_{},transitionRecoveryRemaining_{};
+  float heldGain(std::size_t deck,std::size_t sample) const noexcept;
+  void beginTransitionSettle() noexcept;
+  float transitionGain(std::size_t deck,std::size_t sample) const noexcept;
   float crossPos_{0.5f};
   CrossfaderCurve crossCurve_{CrossfaderCurve::Smooth};
   SmoothedParam masterGain_{0.85f};

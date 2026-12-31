@@ -12,7 +12,7 @@ namespace djfila {
 
 namespace {
 
-constexpr int kSmartCacheVersion = 3;
+constexpr int kSmartCacheVersion = 4;
 
 const std::array<const char*, 12> kNoteNames = {
   "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
@@ -52,13 +52,42 @@ double detectBpmSlice(const float* mono, std::size_t n, double sr, double& beatO
     for (std::size_t i = start; i < end; ++i) sq += static_cast<double>(mono[i] * mono[i]);
     energy[f] = static_cast<float>(std::sqrt(sq / static_cast<double>(std::max<std::size_t>(1, end - start))));
   }
+  // A single 12.5 ms RMS cell can beat against a steady bass/synth
+  // fundamental and invent rhythmic modulation. Overlap-average four cells
+  // (50 ms) and require a material relative onset before claiming tempo.
+  const auto rawEnergy=energy;
+  for (std::size_t f=0;f<nFrames;++f) {
+    double sum=0.;int count=0;
+    for (int j=-1;j<=2;++j) {
+      const auto at=static_cast<std::ptrdiff_t>(f)+j;
+      if (at>=0 && at<static_cast<std::ptrdiff_t>(nFrames)) {
+        const double e=rawEnergy[std::size_t(at)];
+        sum+=e*e;++count;
+      }
+    }
+    energy[f]=float(std::sqrt(sum/count));
+  }
   std::vector<float> onset(nFrames, 0.0f);
   float maxOnset = 0.0f;
   for (std::size_t f = 1; f < nFrames; ++f) {
     onset[f] = std::max(0.0f, energy[f] - energy[f - 1]);
     if (onset[f] > maxOnset) maxOnset = onset[f];
   }
-  if (maxOnset < 1e-4f) return 0.0;
+  if (maxOnset < std::max(1e-4f,0.075f * *std::max_element(energy.begin(),energy.end()))) return 0.0;
+
+  // Spread an onset across adjacent analysis hops before correlation. At
+  // 12.5 ms resolution e.g. 128 BPM is 37.5 hops: the unsmoothed integer
+  // correlation otherwise prefers the exactly aligned 75-hop half tempo.
+  const auto rawOnset=onset;
+  constexpr std::array<float,5> weights{1.f/9,2.f/9,3.f/9,2.f/9,1.f/9};
+  for (std::size_t f=0; f<nFrames; ++f) {
+    onset[f]=0.f;
+    for (int j=-2;j<=2;++j) {
+      const auto at=static_cast<std::ptrdiff_t>(f)+j;
+      if (at>=0 && at<static_cast<std::ptrdiff_t>(nFrames))
+        onset[f]+=rawOnset[std::size_t(at)]*weights[std::size_t(j+2)];
+    }
+  }
 
   const std::size_t minLag = std::max<std::size_t>(1, static_cast<std::size_t>(sr * 60.0 / 200.0 / hop));
   const std::size_t maxLag = std::min<std::size_t>(nFrames - 1, std::max<std::size_t>(minLag + 1, static_cast<std::size_t>(sr * 60.0 / 60.0 / hop)));
@@ -82,10 +111,16 @@ double detectBpmSlice(const float* mono, std::size_t n, double sr, double& beatO
     if (sc > bestScore + 1e-6) { bestScore = sc; bestLag = lag; }
   }
   if (bestScore < 0.38 || bestLag == 0) return 0.0;
-  // Prefer the shorter credible period over a competing half-tempo peak.
+  // Prefer a shorter credible harmonic period, not an arbitrary nearby
+  // correlation shoulder. Strong alternating accents can genuinely imply
+  // half-time, so require meaningful support at the shorter period.
   for (std::size_t lag = minLag; lag < bestLag; ++lag) {
-    if (ac(lag) >= bestScore*0.94 && ac(lag) >= ac(lag+1)) {
-      bestLag = lag; bestScore = ac(lag); break;
+    const double harmonic=double(bestLag)/double(lag);
+    if (std::abs(harmonic-std::round(harmonic))>0.09 || harmonic<1.8) continue;
+    const double sc=ac(lag);
+    if (sc>=std::max(0.38,bestScore*0.76) &&
+        (lag==minLag || sc>=ac(lag-1)) && sc>=ac(lag+1)) {
+      bestLag=lag;bestScore=sc;break;
     }
   }
   confidenceOut = std::clamp(bestScore, 0.0, 1.0);
@@ -103,8 +138,13 @@ double detectBpmSlice(const float* mono, std::size_t n, double sr, double& beatO
 
   if (bpm > 0.0) {
     const double beatSec = 60.0 / bpm;
-    for (std::size_t f = 0; f < nFrames; ++f) {
-      if (onset[f] >= maxOnset * 0.35f) {
+    // Use unsmoothed RMS edges for phase; the overlapping correlation
+    // envelope must not shift the reported beat earlier by two hops.
+    float rawPeak=0.f;
+    for (std::size_t f=1;f<nFrames;++f)
+      rawPeak=std::max(rawPeak,rawEnergy[f]-rawEnergy[f-1]);
+    for (std::size_t f = 1; f < nFrames; ++f) {
+      if (rawPeak>0.f && rawEnergy[f]-rawEnergy[f-1] >= rawPeak * 0.35f) {
         const double t0 = static_cast<double>(f * hop) / sr;
         beatOffsetOut = std::fmod(t0, beatSec);
         if (beatOffsetOut < 0.0) beatOffsetOut += beatSec;
@@ -258,7 +298,7 @@ bool SmartEngine::loadCached(const std::string& trackId, const std::string& sign
     const int ver = sqlite3_column_int(st, 2);
     const char* sigPtr = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
     const std::string cachedSig = sigPtr ? sigPtr : "";
-    if ((ver == kSmartCacheVersion || (allowLegacyManual && ver == 2 && sqlite3_column_int(st,3)!=0)) &&
+    if ((ver == kSmartCacheVersion || (allowLegacyManual && (ver == 2 || ver == 3) && sqlite3_column_int(st,3)!=0)) &&
         (signature.empty() || cachedSig == signature)) {
       out = SmartAnalysisResult{};
       out.trackId = trackId;
@@ -286,6 +326,9 @@ bool SmartEngine::loadCached(const std::string& trackId, const std::string& sign
       out.bpmConfidence = sqlite3_column_double(st, 20);
       out.keyConfidence = sqlite3_column_double(st, 21);
       out.fromCache = true;
+      if (!hasKnownTempo(out)) {
+        out.bpm=0.;out.bpmConfidence=0.;out.beatOffsetSec=0.;
+      }
       rebuildSuggestions(out);
       found = true;
     }
@@ -452,10 +495,78 @@ SmartAnalysisResult SmartEngine::analyzeSync(
     }
     if (legacy.keyConfidence==1.0) { setManualKey(res,legacy.camelot); res.manualOverride=true; }
   }
+  if (!hasKnownTempo(res)) {
+    res.bpm=0.;res.bpmConfidence=0.;res.beatOffsetSec=0.;
+  }
   rebuildSuggestions(res);
 
   if (!trackId.empty()) saveToDb(res);
   return res;
+}
+
+TempoEstimate SmartEngine::estimateTempo(const std::vector<float>& L,
+    const std::vector<float>& R,double sr,double windowStartSec) {
+  TempoEstimate result;
+  if (!std::isfinite(sr) || sr<4000 || sr>384000 ||
+      !std::isfinite(windowStartSec) || windowStartSec<0 || L.empty()) return result;
+  const auto n=L.size();
+  const auto& Rref=R.size()==n ? R : L;
+  std::vector<float> mono(n);
+  double monoEnergy=0,leftEnergy=0,rightEnergy=0;
+  for (std::size_t i=0;i<n;++i) {
+    if (!std::isfinite(L[i]) || !std::isfinite(Rref[i])) return {};
+    mono[i]=0.5f*(L[i]+Rref[i]);
+    monoEnergy+=double(mono[i])*mono[i];
+    leftEnergy+=double(L[i])*L[i];rightEnergy+=double(Rref[i])*Rref[i];
+  }
+  if (monoEnergy<0.4*0.5*(leftEnergy+rightEnergy)) mono=leftEnergy>=rightEnergy ? L : Rref;
+  result.bpm=detectBpmSlice(mono.data(),n,sr,result.beatOffsetSec,result.confidence);
+  if (result.bpm>0.) {
+    const double beat=60./result.bpm;
+    result.beatOffsetSec=std::fmod(windowStartSec+result.beatOffsetSec,beat);
+  }
+  return result;
+}
+
+bool SmartEngine::refineCachedTempo(const SmartAnalysisResult& opening,
+    const TempoEstimate& estimate,SmartAnalysisResult& refined) {
+  if (opening.manualOverride || hasKnownTempo(opening) ||
+      !std::isfinite(estimate.bpm) || estimate.bpm<40. || estimate.bpm>260. ||
+      !std::isfinite(estimate.confidence) || estimate.confidence<0.55 ||
+      !std::isfinite(estimate.beatOffsetSec)) return false;
+  refined=opening;
+  refined.bpm=estimate.bpm;
+  // Later windows still estimate tempo rather than certifying a full-track grid.
+  refined.bpmConfidence=std::min(0.72,estimate.confidence);
+  refined.beatOffsetSec=std::clamp(estimate.beatOffsetSec,0.,60./estimate.bpm);
+  refined.tempoVarianceBpm=std::isfinite(estimate.varianceBpm) ? std::max(0.,estimate.varianceBpm) : 0.;
+  refined.isVariableTempo=refined.tempoVarianceBpm>2.5;
+  if (refined.isVariableTempo) refined.bpmConfidence=std::min(0.55,refined.bpmConfidence);
+  refined.cacheVersion=kSmartCacheVersion;
+  refined.fromCache=false;
+  rebuildSuggestions(refined);
+  if (opening.trackId.empty()) return true;
+  std::lock_guard<std::mutex> lk(dbMutex_);
+  if (!db_) return true;
+  // A manual edit or file/signature replacement racing this worker must win.
+  // Update only this exact cache version's still-unresolved automatic record.
+  sqlite3_stmt* st=nullptr;
+  const char* sql="UPDATE smart_analysis SET bpm=?,bpm_conf=?,beat_offset=?,tempo_var=? "
+      "WHERE track_id=? AND signature=? AND cache_version=? AND manual_override=0 "
+      "AND (bpm<=0 OR bpm_conf<0.38);";
+  if (sqlite3_prepare_v2(db_,sql,-1,&st,nullptr)!=SQLITE_OK) return false;
+  sqlite3_bind_double(st,1,refined.bpm);
+  sqlite3_bind_double(st,2,refined.bpmConfidence);
+  sqlite3_bind_double(st,3,refined.beatOffsetSec);
+  sqlite3_bind_double(st,4,refined.tempoVarianceBpm);
+  sqlite3_bind_text(st,5,opening.trackId.c_str(),-1,SQLITE_TRANSIENT);
+  sqlite3_bind_text(st,6,opening.signature.c_str(),-1,SQLITE_TRANSIENT);
+  sqlite3_bind_int(st,7,kSmartCacheVersion);
+  const bool changed=sqlite3_step(st)==SQLITE_DONE && sqlite3_changes(db_)>0;
+  sqlite3_finalize(st);
+  // A parallel deck may have just refined the same record. The caller can
+  // read the updated cache, but must not overwrite a manual grid.
+  return changed;
 }
 
 void SmartEngine::analyzeAsync(
@@ -491,8 +602,9 @@ void SmartEngine::workerLoop() {
 SmartAnalysisResult SmartEngine::applyManualOverride(
     const std::string& trackId, double bpm, const std::string& camelot, double beatOffsetSec) {
   SmartAnalysisResult r;
-  loadCached(trackId, "", r);
+  loadCached(trackId, "", r,true);
   r.trackId = trackId;
+  r.cacheVersion=kSmartCacheVersion;
   if (std::isfinite(bpm) && bpm>=40 && bpm<=260) { r.bpm = bpm; r.bpmConfidence = 1.0; }
   if (!camelot.empty()) setManualKey(r,camelot);
   if (std::isfinite(beatOffsetSec) && beatOffsetSec >= 0.0 && r.bpm>0) r.beatOffsetSec = std::min(beatOffsetSec,60.0/r.bpm);

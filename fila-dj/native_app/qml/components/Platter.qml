@@ -4,9 +4,31 @@ Item {
     id: root
     property var info: ({})
     property var prefs: ({})
-    property color accent: "#20d8ff"
+    property var theme: null
+    property int deckIndex: 0
+    property color accent: tok("deckA", "#9B6DFF")
     property bool synced: false
     signal gesture(real frame, real bend, bool drag)
+
+    function tok(name, fallback) {
+        return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback
+    }
+
+    readonly property string themeKey: tok("activeId", "spectre")
+    readonly property color vinylBase: tok("vinylBase", "#0C0D12")
+    readonly property color vinylOuter: tok("vinylOuter", "#161822")
+    readonly property color vinylRim: tok("vinylRim", "#32374B")
+    readonly property color vinylSheen: tok("vinylSheen", "#312B42")
+    readonly property color vinylGroove: tok("vinylGroove", "#1D202C")
+    readonly property color labelBg: tok("labelBg", "#141620")
+    readonly property color labelText: tok("labelText", "#F1F3F7")
+    readonly property color labelMuted: tok("labelMuted", "#949DB2")
+    readonly property color labelBorder: tok("labelBorder", "#2E3347")
+    readonly property color syncColor: tok("syncActive", "#34D399")
+    readonly property color dangerColor: tok("danger", "#EF4444")
+    readonly property color warnColor: tok("warning", "#F59E0B")
+    readonly property color ringAccent: root.synced ? root.syncColor : root.accent
+
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
     function releaseInputGestures() {
         if (touchWheel) touchWheel.releaseGesture()
@@ -18,156 +40,237 @@ Item {
     readonly property real angleDeg: (info && info.rate > 0)
         ? ((info.frame / info.rate) * ((prefs && prefs.rpm) ? prefs.rpm : 33.33) * 6.0) % 360.0
         : 0.0
+
     readonly property string timeText: {
         if (!info || !info.rate || !info.count) return "0:00"
-        const s = Math.max(0, Math.floor((info.frame || 0) / info.rate))
-        return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0")
+        const remSec = Math.max(0, (Number(info.count || 0) - Number(info.frame || 0)) / Number(info.rate))
+        const mins = Math.floor(remSec / 60)
+        const secs = Math.floor(remSec % 60)
+        const tenths = Math.floor((remSec - Math.floor(remSec)) * 10)
+        return "-" + String(mins).padStart(2, "0") + ":" + String(secs).padStart(2, "0") + "." + tenths
     }
-    readonly property string statusText: {
+
+    readonly property string alertStatus: {
         if (info && info.decodeFailed) return "ERROR"
         if (info && info.buffering && info.playing) return "BUFFER"
         if (info && info.scratching) return "SCRATCH"
         if (info && info.slipMode && info.playing) return "SLIP"
-        return (info && info.playing) ? "PLAY" : "PAUSE"
+        return ""
     }
 
-    Rectangle {
-        anchors.fill: parent
-        radius: width / 2
-        color: "#090B13"
-        border.width: Math.max(3, Math.round(width * 0.025))
-        border.color: root.synced ? "#22C55E" : root.accent
+    readonly property string bpmText: (info && info.bpm > 0)
+        ? Number(info.bpm * (info.speed || 1.0)).toFixed(1)
+        : "—.—"
 
-        // Subtle concentric vinyl grooves
-        Repeater {
-            model: 3
-            Rectangle {
-                required property int index
-                anchors.centerIn: parent
-                width: parent.width * (0.86 - index * 0.13)
-                height: width
-                radius: width / 2
-                color: "transparent"
-                border.width: 1
-                border.color: "#1B2033"
-                opacity: (!root.prefs || root.prefs.grooves !== false) ? 0.75 : 0.0
+    // Outer smooth black touch-vinyl housing
+    Item {
+        anchors.fill: parent
+
+        // Static brushed black touch-vinyl disc + micro-grooves + top identity arc.
+        // Repaints only on size/theme/sync/accent changes (never on playhead ticks).
+        Canvas {
+            id: vinylCanvas
+            anchors.fill: parent
+            readonly property string paintKey: [
+                Math.round(width), Math.round(height),
+                root.themeKey, String(root.ringAccent),
+                (!root.prefs || root.prefs.grooves !== false)
+            ].join("|")
+            function safeRequestPaint() {
+                if (visible && available && width >= 4 && height >= 4 && root.appForeground) requestPaint()
+            }
+            onPaintKeyChanged: safeRequestPaint()
+            onVisibleChanged: if (visible) safeRequestPaint()
+            onAvailableChanged: if (available) safeRequestPaint()
+
+            onPaint: {
+                if (!root.appForeground || !visible || width < 4 || height < 4) return
+                const c = getContext("2d")
+                if (!c) return
+                c.clearRect(0, 0, width, height)
+
+                const cx = width * 0.5
+                const cy = height * 0.5
+                const r = Math.max(2, Math.min(cx, cy) - 2)
+
+                // Deep black vinyl body with subtle radial tone falloff
+                const bodyGrad = c.createRadialGradient(cx, cy, r * 0.25, cx, cy, r)
+                bodyGrad.addColorStop(0.0, String(root.vinylBase))
+                bodyGrad.addColorStop(0.84, String(root.vinylBase))
+                bodyGrad.addColorStop(1.0, String(root.vinylOuter))
+                c.beginPath()
+                c.arc(cx, cy, r, 0, Math.PI * 2)
+                c.fillStyle = bodyGrad
+                c.fill()
+
+                // Subtle diagonal brushed vinyl light sheen (clipped to disc)
+                c.save()
+                c.beginPath()
+                c.arc(cx, cy, r - 1.5, 0, Math.PI * 2)
+                c.clip()
+                const sheen = c.createLinearGradient(cx - r * 0.85, cy - r * 0.85, cx + r * 0.85, cy + r * 0.85)
+                sheen.addColorStop(0.0, "rgba(255,255,255,0.00)")
+                sheen.addColorStop(0.28, "rgba(255,255,255,0.00)")
+                sheen.addColorStop(0.42, "rgba(255,255,255,0.09)")
+                sheen.addColorStop(0.50, "rgba(255,255,255,0.02)")
+                sheen.addColorStop(0.62, "rgba(255,255,255,0.07)")
+                sheen.addColorStop(0.76, "rgba(255,255,255,0.00)")
+                sheen.addColorStop(1.0, "rgba(255,255,255,0.00)")
+                c.fillStyle = sheen
+                c.fillRect(0, 0, width, height)
+
+                // Soft theme-tinted specular wedge along upper-left vinyl contour
+                const tintSheen = c.createRadialGradient(cx - r * 0.35, cy - r * 0.42, r * 0.05, cx, cy, r)
+                tintSheen.addColorStop(0.0, String(root.vinylSheen))
+                tintSheen.addColorStop(0.55, "rgba(0,0,0,0)")
+                c.globalAlpha = 0.42
+                c.fillStyle = tintSheen
+                c.fillRect(0, 0, width, height)
+                c.globalAlpha = 1.0
+
+                // Fine concentric vinyl micro-grooves
+                if (!root.prefs || root.prefs.grooves !== false) {
+                    c.strokeStyle = String(root.vinylGroove)
+                    c.lineWidth = 1
+                    const rings = [0.91, 0.84, 0.77, 0.70, 0.63]
+                    for (let i = 0; i < rings.length; i++) {
+                        c.globalAlpha = 0.52 - i * 0.05
+                        c.beginPath()
+                        c.arc(cx, cy, r * rings[i], 0, Math.PI * 2)
+                        c.stroke()
+                    }
+                    c.globalAlpha = 1.0
+                }
+                c.restore()
+
+                // Machined outer platter bezel
+                c.beginPath()
+                c.arc(cx, cy, r - 1, 0, Math.PI * 2)
+                c.lineWidth = Math.max(1.5, width * 0.014)
+                c.strokeStyle = String(root.vinylRim)
+                c.stroke()
+
+                // Clean upper deck-identity / sync arc along the rim (not a watch bezel)
+                c.beginPath()
+                c.arc(cx, cy, r - 1, -Math.PI * 0.84, -Math.PI * 0.16)
+                c.lineWidth = Math.max(2.2, width * 0.020)
+                c.lineCap = "round"
+                c.strokeStyle = String(root.ringAccent)
+                c.stroke()
             }
         }
 
-        // Real playhead-driven rotating platter layer (marker + centered Phantom emblem)
+        // Playhead-driven rotating vinyl slip-cue needle (GPU-rotated, zero per-frame repaints)
         Item {
             anchors.fill: parent
             rotation: root.angleDeg
 
-            // High-contrast Titanium White playhead needle indicator
             Rectangle {
                 visible: !root.prefs || root.prefs.markers !== false
                 anchors.horizontalCenter: parent.horizontalCenter
-                y: parent.height * 0.045
-                width: Math.max(3, parent.width * 0.032)
-                height: parent.height * 0.20
+                y: parent.height * 0.032
+                width: Math.max(2.5, parent.width * 0.024)
+                height: parent.height * 0.185
                 radius: width / 2
-                color: "#F1F3F7"
+                color: root.synced ? root.syncColor : "#F5F7FA"
+                opacity: (root.info && root.info.playing) ? 0.96 : 0.78
             }
 
-            // Center vinyl label carrying the Phantom Spectre emblem
+            // Subtle vinyl cue dot on opposite side for rotational velocity perception
             Rectangle {
-                anchors.centerIn: parent
-                width: parent.width * 0.44
+                visible: !root.prefs || root.prefs.markers !== false
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: parent.height * 0.895
+                width: Math.max(3, parent.width * 0.022)
                 height: width
                 radius: width / 2
-                color: "#0E1220"
-                border.width: 2
-                border.color: root.accent
-
-                Image {
-                    anchors.centerIn: parent
-                    width: parent.width * 0.76
-                    height: width
-                    source: "../assets/Phantom_Emblem.png"
-                    fillMode: Image.PreserveAspectFit
-                    smooth: true
-                    mipmap: true
-                    opacity: 0.92
-                }
-
-                // Minimalist center spindle pin
-                Rectangle {
-                    anchors.centerIn: parent
-                    width: Math.max(5, parent.width * 0.12)
-                    height: width
-                    radius: width / 2
-                    color: "#090B13"
-                    border.width: 1
-                    border.color: "#9B6DFF"
-                }
+                color: root.ringAccent
+                opacity: 0.55
             }
         }
 
-        // Top BPM telemetry pill — positioned cleanly above the rotating emblem
+        // Stationary solid center vinyl label — compact BPM & remaining time readout
         Rectangle {
-            anchors.horizontalCenter: parent.horizontalCenter
-            y: parent.height * 0.075
-            width: Math.min(parent.width * 0.56, bpmRow.implicitWidth + 12)
-            height: Math.max(18, parent.height * 0.165)
-            radius: height / 2
-            color: "#D9090B13"
-            border.width: 1
-            border.color: root.synced ? "#22C55E" : root.accent
+            id: centerLabel
+            anchors.centerIn: parent
+            width: parent.width * 0.56
+            height: width
+            radius: width / 2
+            color: root.labelBg
+            border.width: Math.max(1.5, parent.width * 0.012)
+            border.color: root.synced ? root.syncColor : root.labelBorder
 
-            Row {
-                id: bpmRow
+            // Subtle inner accent hair-ring on the vinyl label
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: Math.max(2, parent.width * 0.04)
+                radius: width / 2
+                color: "transparent"
+                border.width: 1
+                border.color: root.ringAccent
+                opacity: root.themeKey === "club_classic" ? 0.35 : 0.45
+            }
+
+            Column {
                 anchors.centerIn: parent
-                spacing: 3
+                width: parent.width * 0.86
+                spacing: Math.max(1, Math.round(parent.height * 0.02))
+
+                // Compact deck / play status mark at top of label
+                Row {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: 4
+                    Rectangle {
+                        width: Math.max(5, centerLabel.width * 0.065)
+                        height: width
+                        radius: width / 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: (root.info && root.info.decodeFailed) ? root.dangerColor
+                             : (root.info && root.info.playing) ? root.ringAccent
+                             : root.labelMuted
+                    }
+                    Text {
+                        text: root.alertStatus !== "" ? root.alertStatus
+                            : ("DECK " + (root.deckIndex === 1 ? "B" : root.deckIndex === 2 ? "C" : root.deckIndex === 3 ? "D" : "A"))
+                        color: root.alertStatus === "ERROR" ? root.dangerColor
+                             : root.alertStatus === "BUFFER" ? root.warnColor
+                             : root.labelMuted
+                        font.pixelSize: Math.max(7, Math.round(centerLabel.width * 0.11))
+                        font.bold: true
+                        font.letterSpacing: 0.6
+                    }
+                }
+
+                // Primary compact BPM readout
                 Text {
-                    text: (root.info && root.info.bpm > 0)
-                        ? Number(root.info.bpm * (root.info.speed || 1.0)).toFixed(1)
-                        : "—.—"
-                    color: "#F1F3F7"
-                    font.pixelSize: Math.max(10, root.width * 0.105)
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: root.bpmText
+                    color: root.labelText
+                    font.pixelSize: Math.max(11, Math.round(centerLabel.width * 0.255))
                     font.bold: true
                 }
+
                 Text {
-                    visible: root.width >= 110
-                    anchors.verticalCenter: parent.verticalCenter
+                    visible: centerLabel.width >= 68
+                    anchors.horizontalCenter: parent.horizontalCenter
                     text: "BPM"
-                    color: root.accent
-                    font.pixelSize: Math.max(7, root.width * 0.058)
+                    color: root.labelMuted
+                    font.pixelSize: Math.max(6, Math.round(centerLabel.width * 0.095))
                     font.bold: true
+                    font.letterSpacing: 0.8
                 }
-            }
-        }
 
-        // Bottom playback status + elapsed time pill — never obscured by the center emblem
-        Rectangle {
-            anchors.horizontalCenter: parent.horizontalCenter
-            y: parent.height * 0.765
-            width: Math.min(parent.width * 0.62, statusRow.implicitWidth + 12)
-            height: Math.max(16, parent.height * 0.145)
-            radius: height / 2
-            color: "#D9090B13"
-            border.width: 1
-            border.color: "#2A3047"
-
-            Row {
-                id: statusRow
-                anchors.centerIn: parent
-                spacing: 4
+                // Compact remaining time display
                 Text {
-                    text: root.statusText
-                    color: root.info && root.info.decodeFailed ? "#EF4444" : root.info && root.info.buffering && root.info.playing ? "#F59E0B" : (root.info && root.info.playing) ? "#9B6DFF" : "#9099B0"
-                    font.pixelSize: Math.max(7, root.width * 0.062)
-                    font.bold: true
-                }
-                Text {
+                    anchors.horizontalCenter: parent.horizontalCenter
                     text: root.timeText
-                    color: "#F1F3F7"
-                    font.pixelSize: Math.max(8, root.width * 0.070)
+                    color: root.labelMuted
+                    font.pixelSize: Math.max(8, Math.round(centerLabel.width * 0.14))
+                    font.family: "monospace"
                     font.bold: true
                 }
             }
         }
-
 
         MultiPointTouchArea {
             id: touchWheel
@@ -242,8 +345,8 @@ Item {
             }
             onReleased: releaseGesture()
             onCanceled: releaseGesture()
-            onEnabledChanged: if(!enabled) releaseGesture()
-            onVisibleChanged: if(!visible) releaseGesture()
+            onEnabledChanged: if (!enabled) releaseGesture()
+            onVisibleChanged: if (!visible) releaseGesture()
             Timer {
                 interval: 30
                 repeat: true
@@ -257,3 +360,4 @@ Item {
         }
     }
 }
+

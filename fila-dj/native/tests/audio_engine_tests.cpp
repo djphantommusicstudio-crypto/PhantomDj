@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -520,10 +521,65 @@ void testSmartEngineStability() {
     SmartEngine migrated(legacyPath);
     auto old=migrated.analyzeSync(pulse,pulse,sr,"legacy","Legacy","preview8-legacy",false,180.);
     assert(!old.fromCache && old.manualOverride && old.bpm==126. && old.beatOffsetSec==.02);
-    assert(old.durationSec==180. && old.camelot=="8A" && old.cacheVersion==3);
+    assert(old.durationSec==180. && old.camelot=="8A" && old.cacheVersion==4);
   }
   std::filesystem::remove(legacyPath,ec);
   std::cout<<"[PASS] Smart Engine truthful preview, noise rejection, stereo, and cache parity\n";
+}
+
+void testOpeningTempoRefinement() {
+  constexpr double sr=48000.;
+  auto makePulse=[&](double bpm,double seconds,double intro=0.,double start=0.,int variant=0) {
+    std::vector<float> samples(size_t(seconds*sr));
+    std::mt19937 rng(4);
+    for (size_t i=0;i<samples.size();++i) {
+      const double t=start+i/sr;
+      if (t<intro) continue;
+      const double period=60./bpm,phase=std::fmod(t-intro+.137,period);
+      const double off=std::fmod(t-intro+.137+period*.5,period);
+      const double accent=variant==1 && int((t-intro+.137)/period)%4!=0 ? .65 : 1.;
+      samples[i]=float(accent*.7*std::exp(-phase*30)*std::sin(kTwoPi*60*phase));
+      samples[i]+=0.02f*(float(rng()>>8)/16777215.f-.5f);
+      if (variant==2) samples[i]+=float(.17*std::exp(-off*85)*std::sin(kTwoPi*1600*off)+.12*std::sin(kTwoPi*191*t));
+    }
+    return samples;
+  };
+  for (double bpm:{65.,72.,92.,105.,120.,123.,128.,132.,145.,160.,174.,188.,200.}) {
+    for (int variant=0;variant<3;++variant) {
+      const auto x=makePulse(bpm,8.,0.,0.,variant);
+      const auto estimate=SmartEngine::estimateTempo(x,x,sr);
+      assert(std::abs(estimate.bpm-bpm)<1.);
+      assert(estimate.confidence>=.55);
+    }
+  }
+  SmartEngine smart;
+  std::vector<float> silence(size_t(sr*8),0.);
+  auto opening=smart.analyzeSync(silence,silence,sr,"later","Long intro","preview8-a",false,40.);
+  assert(opening.bpm==0. && !hasKnownTempo(opening));
+  auto window=makePulse(128.,12.,11.,8.,2);
+  auto anti=window;for(auto& x:anti)x=-x;
+  const auto estimate=SmartEngine::estimateTempo(window,anti,sr,8.);
+  assert(std::abs(estimate.bpm-128.)<1.);
+  assert(estimate.beatOffsetSec>=0. && estimate.beatOffsetSec<60./estimate.bpm);
+  SmartAnalysisResult refined;
+  assert(smart.refineCachedTempo(opening,estimate,refined));
+  assert(hasKnownTempo(refined) && std::abs(refined.bpm-128.)<1.);
+  auto reload=smart.analyzeSync(silence,silence,sr,"later","Long intro","preview8-a",false,40.);
+  assert(reload.fromCache && reload.bpm==refined.bpm);
+  smart.applyManualOverride("later",125.,"",.1);
+  assert(!smart.refineCachedTempo(opening,estimate,refined)); // manual override wins
+  reload=smart.analyzeSync(silence,silence,sr,"later","Long intro","preview8-a",false,40.);
+  assert(reload.manualOverride && reload.bpm==125.);
+  const auto true120=makePulse(120.,8.);
+  auto known=smart.analyzeSync(true120,true120,sr,"true120","Known","preview8-c",false,20.);
+  assert(hasKnownTempo(known) && std::abs(known.bpm-120.)<1.);
+  assert(SmartEngine::estimateTempo(silence,silence,sr).bpm==0.);
+  for (double hz:{55.,110.,191.,220.,311.,445.}) {
+    std::vector<float> sustained(size_t(sr*8));
+    for (size_t i=0;i<sustained.size();++i) sustained[i]=float(.3*std::sin(kTwoPi*hz*i/sr));
+    assert(SmartEngine::estimateTempo(sustained,sustained,sr).bpm==0.);
+  }
+  std::cout<<"[PASS] Tempo octave resistance, real 120, unknown intro, cached refinement and manual precedence\n";
 }
 
 void testReverseBoundaries() {
@@ -943,9 +999,138 @@ void testDecoderRecovery() {
   std::cout << "[DECODER] transient recovery, EOF, failure, timeout and independent deck playback OK\n";
 }
 
+void testSingleDeckTransition() {
+  auto fixture=[](int direction) {
+    auto storage=std::make_unique<AudioEngine>();auto& e=*storage;e.prepare(48000,256);e.setSafeMode(true);
+    std::vector<float> a(96000,0.25f),b(96000,0.25f),l(256),r(256);
+    e.loadDeckBuffer(0,a,a);e.loadDeckBuffer(1,b,b);
+    for(int d=0;d<2;++d){e.deck(d).volume.reset(1);e.deck(d).trim.reset(1);}
+    e.deck(direction).playing=true;e.setCrossfader(float(direction),CrossfaderCurve::Smooth);
+    assert(e.startDeckTransition(direction,0.5));
+    EngineOutputs out{};out.masterL=l.data();out.masterR=r.data();
+    float prior=0;bool first=true;
+    for(int k=0;k<110;++k) {
+      e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+      for(float x:l){if(!first) assert(std::abs(x-prior)<0.004f);prior=x;first=false;}
+    }
+    assert(e.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Completed);
+    assert(!e.deck(direction).playing && e.deck(direction^1).playing);
+    assert(e.crossfaderPosition()==float(direction^1));
+    assert(!e.deck(2).playing && !e.deck(3).playing);
+    assert(e.startDeckTransition(direction^1,0.2));
+    e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+    e.setCrossfader(0.4f,CrossfaderCurve::Smooth);
+    assert(e.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Cancelled);
+    assert(e.deck(0).playing && e.deck(1).playing);
+  };
+  fixture(0);fixture(1);
+  struct DelayedSource final:PlaybackSource {
+    PlaybackAvailability state{PlaybackAvailability::Buffering};
+    std::size_t frames() const noexcept override {return 96000;}
+    bool sample(std::size_t,float,float& l,float& r) noexcept override {
+      if(state!=PlaybackAvailability::Ready)return false;l=r=0.25f;return true;
+    }
+    PlaybackAvailability availability(std::size_t) const noexcept override {return state;}
+  } source;
+  auto bufferedStorage=std::make_unique<AudioEngine>();auto& buffered=*bufferedStorage;buffered.prepare(48000,256);buffered.setSafeMode(true);
+  std::vector<float> signal(96000,0.25f),l(256),r(256);
+  buffered.loadDeckBuffer(0,signal,signal);buffered.deck(0).playing=true;buffered.deck(1).stream=&source;
+  buffered.setCrossfader(0,CrossfaderCurve::Smooth);
+  assert(buffered.startDeckTransition(0,0.5));
+  EngineOutputs out{};out.masterL=l.data();out.masterR=r.data();
+  for(int k=0;k<20;++k)buffered.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+  assert(buffered.deck(0).playing && buffered.deck(1).playhead==0 && buffered.crossfaderPosition()==0);
+  assert(l.back()>0.1f);
+  source.state=PlaybackAvailability::Ready;
+  for(int k=0;k<110;++k)buffered.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+  assert(!buffered.deck(0).playing && buffered.deck(1).playing);
+  buffered.deck(1).stream=nullptr;
+  auto storage=std::make_unique<AudioEngine>();auto& e=*storage;e.prepare(48000,256);std::vector<float>a(48000,0.25f);
+  e.loadDeckBuffer(0,a,a);e.deck(0).playing=true;
+  assert(!e.startDeckTransition(0,0.5));assert(e.deck(0).playing && !e.deck(1).playing);
+  // Separate output channels reveal outgoing gain even when incoming samples drop out.
+  struct PartialSource final:PlaybackSource {
+    PlaybackAvailability state{PlaybackAvailability::Ready};
+    std::size_t limit{96000};
+    std::size_t frames()const noexcept override{return 96000;}
+    bool sample(std::size_t frame,float,float& l,float& r)noexcept override {
+      if(state!=PlaybackAvailability::Ready || frame>=limit)return false;
+      l=0;r=.25f;return true;
+    }
+    PlaybackAvailability availability(std::size_t)const noexcept override {
+      return state==PlaybackAvailability::Ready?PlaybackAvailability::Buffering:state;
+    }
+  } partial;
+  auto edgeStorage=std::make_unique<AudioEngine>();auto& edge=*edgeStorage;
+  edge.prepare(48000,256);edge.setSafeMode(true);
+  std::vector<float> leftOnly(96000,.25f),quiet(96000,0.f);
+  edge.loadDeckBuffer(0,leftOnly,quiet);edge.deck(1).stream=&partial;
+  for(int d=0;d<2;++d){edge.deck(d).volume.reset(1);edge.deck(d).trim.reset(1);}
+  edge.deck(0).playing=true;edge.setCrossfader(0,CrossfaderCurve::Smooth);
+  assert(edge.startDeckTransition(0,.5));
+  auto serial=edge.deckTransitionSerial();
+  assert(!edge.startDeckTransition(0,.5));assert(edge.deckTransitionSerial()==serial);
+  assert(edge.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Running);
+  auto renderEdge=[&]{edge.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);};
+  for(int k=0;k<40;++k)renderEdge();
+  partial.limit=std::size_t(edge.deck(1).playhead)+128;
+  renderEdge();const float boundary=l.back();renderEdge();
+  assert(std::abs(l.front()-boundary)<0.0001f); // no rollback after partial block
+  partial.limit=96000;renderEdge();
+  assert(std::abs(r.front())<0.0001f); // recovered source fades back from zero
+  for(int i=1;i<64;++i)assert(std::abs(r[i]-r[i-1])<0.005f);
+  partial.state=PlaybackAvailability::Failed;renderEdge();const float failureBoundary=l.back();renderEdge();
+  assert(edge.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Failed);
+  assert(edge.deck(0).playing && !edge.deck(1).playing);
+  assert(std::abs(l.front()-failureBoundary)<0.0001f);
+  for(int k=0;k<5;++k)renderEdge();
+  assert(edge.crossfaderPosition()==0.f && l.back()>0.15f);
+  edge.deck(1).stream=nullptr;
+
+  auto eofStorage=std::make_unique<AudioEngine>();auto& eof=*eofStorage;
+  eof.prepare(48000,256);eof.setSafeMode(true);
+  std::vector<float> shortSignal(12000,.25f);
+  eof.loadDeckBuffer(0,shortSignal,shortSignal);eof.deck(0).playing=true;
+  partial.state=PlaybackAvailability::Buffering;eof.deck(1).stream=&partial;
+  eof.setCrossfader(0,CrossfaderCurve::Smooth);
+  assert(eof.startDeckTransition(0,.5)); // duration bounded by outgoing EOF
+  auto renderEof=[&]{eof.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);};
+  for(int k=0;k<55;++k)renderEof();
+  assert(!eof.deck(0).playing && eof.deck(1).playing);
+  assert(eof.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Running);
+  partial.state=PlaybackAvailability::Ready;renderEof();
+  assert(eof.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Running);
+  assert(std::abs(r.front())<0.0001f); // never jump to full target at outgoing EOF
+  for(int k=0;k<60;++k)renderEof();
+  assert(eof.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Completed);
+  eof.deck(1).stream=nullptr;
+
+  auto cancelStorage=std::make_unique<AudioEngine>();auto& cancel=*cancelStorage;
+  cancel.prepare(48000,256);cancel.setSafeMode(true);
+  cancel.loadDeckBuffer(0,leftOnly,quiet);cancel.loadDeckBuffer(1,quiet,leftOnly);
+  cancel.deck(0).playing=true;cancel.setCrossfader(.3f,CrossfaderCurve::Linear);
+  assert(cancel.startDeckTransition(0,.5));
+  auto renderCancel=[&]{cancel.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);};
+  for(int k=0;k<25;++k)renderCancel();
+  const float cancelL=l.back(),cancelR=r.back();cancel.cancelDeckTransition();renderCancel();
+  assert(std::abs(l.front()-cancelL)<.001f && std::abs(r.front()-cancelR)<.001f);
+  cancel.setCrossfader(.25f,CrossfaderCurve::Linear);
+  for(int k=0;k<5;++k)renderCancel();
+  assert(cancel.crossfaderPosition()==.25f);
+  const float ratio=l.back()/r.back();assert(std::abs(ratio-3.f)<.01f);
+  cancel.deck(1).playing=false;cancel.loadDeckBuffer(1,quiet,leftOnly);
+  cancel.deck(1).playing=true;renderCancel();assert(std::abs(l.back()/r.back()-3.f)<.01f);
+  cancel.deck(1).playing=false;cancel.deck(1).playhead=100;
+  cancel.deck(0).playhead=95998;
+  assert(!cancel.startDeckTransition(0,1.,95999.)); // invalid near-EOF seek never mutates cue on refusal
+  assert(cancel.deck(1).playhead==100);
+  std::cout<<"[AUTOMATE] bidirectional smooth single-deck transition and manual takeover OK\n";
+}
+
 int main(int argc,char** argv) {
+  testSingleDeckTransition();
   if(argc==2 && std::string_view(argv[1])=="--stability-only") {
-    testSmartEngineStability();testRealtimeControlOwnership();testTempoCoalescingAndOrdering();testPluginFaultQuarantine();
+    testSmartEngineStability();testOpeningTempoRefinement();testRealtimeControlOwnership();testTempoCoalescingAndOrdering();testPluginFaultQuarantine();
     testMalformedPcmGuard();testReverseBoundaries();testDecoderRecovery();
     std::cout<<"PHANTOM focused stability regressions passed.\n";return 0;
   }
@@ -959,6 +1144,7 @@ int main(int argc,char** argv) {
   testAll26PluginsRealSignals();
   testNativeSmartEngine();
   testSmartEngineStability();
+  testOpeningTempoRefinement();
   testRealtimeControlOwnership();
   testTempoCoalescingAndOrdering();
   testPluginFaultQuarantine();

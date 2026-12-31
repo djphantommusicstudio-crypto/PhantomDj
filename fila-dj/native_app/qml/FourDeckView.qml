@@ -5,10 +5,12 @@ import QtQuick.Layouts
 ColumnLayout {
     id: root
     spacing: 6
+    property var theme: null
+    function tok(name, fallback) { return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback }
     property bool vertical: false
     property bool seekUnlocked: false
     property real zoom: 1
-    property var deckColors: ["#20d8ff","#ff982e","#b08aff","#32e2a0"]
+    readonly property var deckColors: tok("deckColors", ["#9B6DFF","#DFC08E","#4CC9F0","#34D399"])
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
     function refreshAllLanes() {
         for (let i=0;i<lanes.count;i++) if (lanes.itemAt(i)) lanes.itemAt(i).refresh()
@@ -38,8 +40,8 @@ ColumnLayout {
                 Layout.preferredWidth: 1
                 Layout.preferredHeight: 1
                 radius: 5
-                color: "#101820"
-                border.color: "#263648"
+                color: root.tok("surface", "#12141E")
+                border.color: root.tok("border", "#272C40")
                 property var track: studio.state(index)
                 property var profile: ({})
                 function updateProfile() { profile=studio.analysisProfile(index) }
@@ -78,7 +80,7 @@ ColumnLayout {
                             const p = lane.profile || ({})
                             return [t.count, frameKey, t.rate, t.bpm, t.beatFrame, t.loop, t.start, t.end,
                                     String(t.cues || ""), p.drop, p.breakdown,
-                                    root.zoom, root.vertical].join("|")
+                                    root.zoom, root.vertical, root.tok("activeId", "spectre")].join("|")
                         }
                         function safeRequestPaint() {
                             if (root.visible && visible && available && width >= 1 && height >= 1 && root.appForeground) requestPaint()
@@ -93,14 +95,18 @@ ColumnLayout {
                             if (!root.appForeground || !visible || width < 1 || height < 1) return
                             const ctx=getContext("2d")
                             if (!ctx) return
-                            ctx.clearRect(0,0,width,height)
+                            ctx.fillStyle=String(root.tok("waveBg", "#08090E"))
+                            ctx.fillRect(0,0,width,height)
                             const track=lane.track
                             if (!track || !track.count || !(span>0)) return
                             const vertical=root.vertical
                             const length=vertical ? height : width
                             const depth=vertical ? width : height
                             const wave=waveSamples
-                            const palR=[37, 36, 167], palG=[137, 209, 136], palB=[190, 193, 240]
+                            const evenDeck = (lane.index % 2) === 0
+                            const palR = evenDeck ? root.tok("waveAR", [139, 196, 243]) : root.tok("waveBR", [217, 231, 245])
+                            const palG = evenDeck ? root.tok("waveAG", [92, 181, 232]) : root.tok("waveBG", [167, 202, 240])
+                            const palB = evenDeck ? root.tok("waveAB", [246, 253, 210]) : root.tok("waveBB", [96, 155, 255])
                             function rect(at,cross,w,h) {
                                 if (vertical) ctx.fillRect(cross,at,h,w)
                                 else ctx.fillRect(at,cross,w,h)
@@ -114,14 +120,17 @@ ColumnLayout {
                             ctx.fillStyle="rgba(255,255,255,0.06)"
                             rect(0,Math.floor(depth/2),length,1)
                             if (track.loop) {
-                                ctx.fillStyle="rgba(36,69,59,0.55)"
+                                const lc=root.tok("loopActive", "#34D399")
+                                ctx.fillStyle=Qt.rgba(lc.r, lc.g, lc.b, 0.25)
                                 rect((track.start-start)*length/span,0,(track.end-track.start)*length/span,depth)
                             }
                             const beat=track.bpm>0 && track.rate>0 ? 60*track.rate/track.bpm : 0
                             if (beat>=100 && isFinite(beat) && beat*length/span>6) {
                                 let number=Math.ceil((start-(track.beatFrame || 0))/beat)
+                                const dbCol=String(root.tok("beatGridDownbeat", "#4A526B"))
+                                const bgCol=String(root.tok("beatGrid", "#1E2333"))
                                 for (let frame=(track.beatFrame || 0)+number*beat, drawn=0;frame<start+span && drawn<512;frame+=beat,number++,drawn++)
-                                    mark(frame,((number%4)+4)%4===0 ? "#91a0b3" : "#354455",1)
+                                    mark(frame,((number%4)+4)%4===0 ? dbCol : bgCol,1)
                             }
                             if (wave.length>0) {
                                 const playPos=(track.frame-start)*length/span
@@ -159,10 +168,12 @@ ColumnLayout {
                                 }
                                 ctx.globalAlpha=1.0
                             }
-                            for (let cue of (track.cues || [])) if (cue>=0) mark(cue,"#ffc96b",2)
+                            const cueCol=String(root.tok("cueAccent", "#DFC08E"))
+                            const accentCol=String(root.tok("accent", "#9B6DFF"))
+                            for (let cue of (track.cues || [])) if (cue>=0) mark(cue,cueCol,2)
                             for (let key of ["drop","breakdown"])
-                                if (lane.profile[key]!==undefined && track.rate>0) mark(lane.profile[key]*track.rate,"#d980da",2)
-                            mark(track.frame,"white",2)
+                                if (lane.profile[key]!==undefined && track.rate>0) mark(lane.profile[key]*track.rate,accentCol,2)
+                            mark(track.frame,String(root.tok("playheadLine", "#F8FAFC")),2)
                         }
                         TapHandler {
                             enabled: root.seekUnlocked && !studio.controlsLocked && lane.track.count>0
