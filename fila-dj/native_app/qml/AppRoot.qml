@@ -24,6 +24,8 @@ ApplicationWindow {
     property int activeWorkspace: 0
     property var linkInfo: studio.linkState()
     property bool splashVisible: true
+    // Android 15 draws app content edge-to-edge; reserve the status-bar band.
+    readonly property int mobileTopInset: Qt.platform.os === "android" ? 28 : 0
 
     Shortcut { sequence: "F11"; onActivated: appWindow.visibility === Window.FullScreen ? appWindow.showNormal() : appWindow.showFullScreen() }
     Shortcut { sequence: "Ctrl+4"; onActivated: appWindow.activeWorkspace = 6 }
@@ -98,6 +100,8 @@ ApplicationWindow {
     ToolTip { id: notice; timeout: 5000; width: Math.min(420, appWindow.width); x: 8; y: 48 }
 
     header: ToolBar {
+        y: appWindow.mobileTopInset
+        width: parent ? parent.width : appWindow.width
         implicitHeight: 54
         background: Rectangle { color: "#111422"; border.color: "#252B42" }
         RowLayout {
@@ -186,6 +190,7 @@ ApplicationWindow {
 
     Item {
         anchors.fill: parent
+        anchors.topMargin: appWindow.mobileTopInset
 
         StackLayout {
             anchors.fill: parent
