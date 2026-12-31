@@ -91,6 +91,10 @@ jobs:
           ANDROID_BUILD_DIR="$BUILD_DIR/android-build"
           DEPLOY_SETTINGS="$BUILD_DIR/android-djfila_studio-deployment-settings.json"
           test -f "$DEPLOY_SETTINGS"
+          MODULE_SO="$(find "$BUILD_DIR" -type f -name "libdjfila_studio_arm64-v8a.so" | head -n 1)"
+          test -n "$MODULE_SO"
+          mkdir -p "$ANDROID_BUILD_DIR/libs/arm64-v8a"
+          cp "$MODULE_SO" "$ANDROID_BUILD_DIR/libs/arm64-v8a/libdjfila_studio_arm64-v8a.so"
           "$QT6_HOST_DIR/bin/androiddeployqt" \
             --input "$DEPLOY_SETTINGS" \
             --output "$ANDROID_BUILD_DIR" \
