@@ -195,7 +195,61 @@ try {
       throw "PHANTOM.exe --check-startup exceeded 120 seconds."
     }
     if ($startup.ExitCode -ne 0) {
-      throw "PHANTOM.exe --check-startup failed with exit code $($startup.ExitCode)."
+      $OffscreenExit = $startup.ExitCode
+      # Distinguish an offscreen-only teardown defect from the actual Windows
+      # application platform. This diagnostic never overrides the failed gate.
+      if ($env:GITHUB_ACTIONS -eq "true") {
+        try {
+          $env:QT_QPA_PLATFORM = "windows"
+          $env:PHANTOM_STARTUP_TRACE = Join-Path $DistDir "PHANTOM-startup-windows-trace.txt"
+          $normal = Start-Process -FilePath (Join-Path $StageDir "PHANTOM.exe") `
+            -ArgumentList "--check-startup" -WorkingDirectory $StageDir -PassThru `
+            -RedirectStandardOutput (Join-Path $DistDir "PHANTOM-startup-windows-stdout.txt") `
+            -RedirectStandardError (Join-Path $DistDir "PHANTOM-startup-windows-stderr.txt")
+          try {
+            if (-not $normal.WaitForExit(120000)) {
+              $normal.Kill()
+              $normal.WaitForExit()
+              Write-Warning "Normal Windows platform diagnostic timed out."
+            } else {
+              Write-Host "Normal Windows platform diagnostic exit: $($normal.ExitCode)"
+            }
+          } finally { $normal.Dispose() }
+        } catch { Write-Warning "Normal Windows platform diagnostic failed: $_" }
+        finally {
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:PHANTOM_STARTUP_TRACE = Join-Path $DistDir "PHANTOM-startup-debugger-trace.txt"
+        }
+        # Ask the Windows application event log for the actual faulting DLL and
+        # exception offset. Do not upload memory dumps or any user machine data.
+        try {
+          Get-WinEvent -FilterHashtable @{LogName="Application"; Id=1000; StartTime=(Get-Date).AddMinutes(-5)} -ErrorAction Stop |
+            Where-Object { $_.Message -match 'PHANTOM\.exe' } |
+            Select-Object -First 3 -ExpandProperty Message |
+            Tee-Object -FilePath (Join-Path $DistDir "PHANTOM-startup-fault.txt")
+        } catch { Write-Warning "Application fault event not available: $_" }
+        # If the runner includes Windows SDK Debugging Tools, capture exception
+        # and stack addresses at second chance. Preserve the exit failure.
+        $Cdb = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\Debuggers\x64\cdb.exe"
+        if (Test-Path $Cdb) {
+          try {
+            $DebugLog = Join-Path $DistDir "PHANTOM-startup-cdb.txt"
+            $exe = Join-Path $StageDir "PHANTOM.exe"
+            $commands = 'sxd av; g; .lastevent; .ecxr; kb; lm; q'
+            $debugger = Start-Process -FilePath $Cdb -WorkingDirectory $StageDir -PassThru `
+              -ArgumentList "-logo `"$DebugLog`" -c `"$commands`" `"$exe`" --check-startup"
+            try {
+              if (-not $debugger.WaitForExit(120000)) {
+                # Kill the debugger and its debuggee if the diagnostic hangs.
+                & "$env:SystemRoot\System32\taskkill.exe" /PID $debugger.Id /T /F | Out-Null
+                Write-Warning "Crash debugger timed out."
+              }
+            } finally { $debugger.Dispose() }
+            if (Test-Path $DebugLog) { Get-Content $DebugLog -Tail 100 }
+          } catch { Write-Warning "Crash debugger unavailable: $_" }
+        } else { Write-Warning "Windows SDK cdb.exe not installed on this runner." }
+      }
+      throw "PHANTOM.exe --check-startup failed with exit code $OffscreenExit."
     }
     $StartupResult = "passed"
   } finally {
