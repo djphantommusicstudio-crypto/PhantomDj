@@ -13,6 +13,16 @@ struct AudioOutputCandidate {
   std::string description;
 };
 
+// The Android Qt 6.8 OpenSL ES pull backend refills two buffers via its
+// Qt event loop. Request at least ~21 ms per buffer to tolerate UI scheduling;
+// desktop keeps its explicitly chosen latency. Internal DSP block size is
+// independent of this transport buffer.
+inline int outputTransportFrames(int requestedEngineFrames,int deviceRate,bool android) noexcept {
+  const int frames=std::clamp(requestedEngineFrames,128,2048);
+  const int engineFrames=android ? std::max(frames,1024) : frames;
+  return static_cast<int>((static_cast<long long>(engineFrames)*std::clamp(deviceRate,8000,384000)+47999)/48000);
+}
+
 enum class MobileOutputKind { Earpiece, Speaker, External, Other };
 
 inline MobileOutputKind mobileOutputKind(std::string description) {

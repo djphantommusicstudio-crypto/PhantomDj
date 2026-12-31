@@ -56,10 +56,11 @@ EngineAudioIoDevice::EngineAudioIoDevice(
   for (auto& pair:routePair_) pair.store(0,std::memory_order_relaxed);
 }
 
-void EngineAudioIoDevice::startStream(int frames,int channels,int sampleRate,DevicePcm sampleFormat) {
+void EngineAudioIoDevice::startStream(int frames,int channels,int sampleRate,DevicePcm sampleFormat,int transportFrames) {
   channels_=std::clamp(channels/2,1,4)*2;
   const int physicalChannels = channels == 1 ? 1 : channels_;
   blockFrames_=std::clamp(frames,1,512);
+  transportFrames_=std::clamp(transportFrames,0,int(kMaxTransportFrames));
   if (!outputAdapter_.configure(sampleRate,channels_,physicalChannels,sampleFormat,blockFrames_)) return;
   for (int i = 0; i < 4; ++i) {
     routePair_[i].store((std::uint64_t(i==0?1:0)<<32)|std::bit_cast<std::uint32_t>(i==0?1.f:0.f),std::memory_order_relaxed);
@@ -139,7 +140,11 @@ void EngineAudioIoDevice::pushLiveMicBlock(const float* samples, std::size_t n) 
 qint64 EngineAudioIoDevice::readData(char* data, qint64 maxlen) {
   if (!engine_ || maxlen < outputAdapter_.frameBytes()) return 0;
   const std::size_t maxFrames = static_cast<std::size_t>(maxlen) / outputAdapter_.frameBytes();
-  const std::size_t n = std::min<std::size_t>(maxFrames, blockFrames_);
+  // A QIODevice short read is not automatically topped up. Qt Android's
+  // OpenSL ES sink enqueues exactly the returned byte count; previously a
+  // 1024-frame request received only 256 frames. Fill its requested packet
+  // in bounded DSP sub-blocks via the adapter. Desktop behavior is unchanged.
+  const std::size_t n = std::min(maxFrames,transportFrames_ ? kMaxTransportFrames : std::size_t(blockFrames_));
   const auto bytes = static_cast<qint64>(n*outputAdapter_.frameBytes());
   const auto started=std::chrono::steady_clock::now();
   if (processing_.test_and_set()) {
@@ -268,7 +273,7 @@ StudioBackend::StudioBackend(QObject* parent)
   mixTimer->start(40);
   auto* protection=new QTimer(this);
   connect(protection,&QTimer::timeout,this,[this] {
-    quint64 pressure=audioIo_.slowCallbacks.load()+audioIo_.editConflicts.load()+audioIo_.inputDrops.load();
+    quint64 pressure=audioIo_.slowCallbacks.load()+audioIo_.editConflicts.load()+audioIo_.inputDrops.load()+sinkUnderruns_;
     for (auto& src:sources_) if (src) pressure+=src->stalls.load();
     const auto snapshot=audioIo_.engineSnapshot();
     if(pendingControlRecovery_ && (snapshot.rejectedHandled>=pendingControlRecovery_ || !audioSink_)) {
@@ -1141,9 +1146,11 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
   phantomStartupTrace("backend: constructing audio sink");
   audioSink_=std::make_unique<QAudioSink>(device,fmt);
   phantomStartupTrace("backend: audio sink constructed");
-  const auto deviceFrames=static_cast<int>((static_cast<qint64>(activeBufferSize_)*fmt.sampleRate()+47999)/48000);
+  const bool mobile=PlatformAudioSession::isAndroidPlatform();
+  const auto deviceFrames=outputTransportFrames(activeBufferSize_,fmt.sampleRate(),mobile);
   audioSink_->setBufferSize(deviceFrames*fmt.bytesPerFrame());
-  audioIo_.startStream(activeBufferSize_,channels,fmt.sampleRate(),devicePcm(fmt.sampleFormat()));
+  audioIo_.startStream(activeBufferSize_,channels,fmt.sampleRate(),devicePcm(fmt.sampleFormat()),
+                       mobile ? deviceFrames : 0);
   audioIo_.setSplitCueOutput(splitCue_);
   if (sameRoute) for (int i=0;i<(channels+1)/2;++i) audioIo_.setPair(i,buses[i],levels[i]);
 
@@ -1154,6 +1161,10 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
       const auto error=sink->error();
       stopOutput(QStringLiteral("Audio output stopped (error %1). Select an output to resume.").arg(int(error)));
     } else {
+      // Qt Android reports a physical queue underrun after emitting Idle.
+      // This connection is queued, so its current error is already set.
+      if (state==QtAudio::IdleState && sink->state()==QtAudio::IdleState &&
+          sink->error()==QtAudio::UnderrunError) ++sinkUnderruns_;
       // Idle/active/suspended status is read from the actual sink, not deck play flags.
       emit changed();
     }
@@ -2432,7 +2443,8 @@ QVariantMap StudioBackend::diagnosticsMap() const {
   m["decoderStalls"]=stalls;
   m["decoderErrors"]=errors;
   m[QStringLiteral("dspLoadPercent")] = d.dspLoadPercent;
-  m[QStringLiteral("underruns")] = static_cast<qint64>(d.underruns);
+  m[QStringLiteral("underruns")] = static_cast<qint64>(d.underruns+sinkUnderruns_);
+  m[QStringLiteral("sinkUnderruns")] = qulonglong(sinkUnderruns_);
   m[QStringLiteral("overruns")] = static_cast<qint64>(d.overruns);
   m[QStringLiteral("clippingEvents")] = static_cast<qint64>(d.clippingEvents);
   m[QStringLiteral("activePlugins")] = static_cast<int>(d.activePlugins);

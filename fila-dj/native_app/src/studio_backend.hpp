@@ -58,9 +58,11 @@ public:
   void setSoundboard(SoundboardEngine* sb) noexcept { soundboard_ = sb; }
 
   bool isSequential() const override { return true; }
-  qint64 bytesAvailable() const override { return QIODevice::bytesAvailable()+blockFrames_*outputAdapter_.frameBytes(); }
+  qint64 bytesAvailable() const override {
+    return QIODevice::bytesAvailable()+qint64(transportFrames_ ? transportFrames_ : blockFrames_)*outputAdapter_.frameBytes();
+  }
   void startStream(int frames=256,int channels=2,int sampleRate=48000,
-                   DevicePcm sampleFormat=DevicePcm::Float32);
+                   DevicePcm sampleFormat=DevicePcm::Float32,int transportFrames=0);
   bool setPair(int pair,int bus,float level);
   int channels() const { return outputAdapter_.channels(); }
   int routeBus(int pair) const;
@@ -113,7 +115,8 @@ private:
   RealtimeControlPlane controlPlane_;
   std::atomic_bool realtimeActive_{};
   mutable RealtimeEngineSnapshot uiSnapshot_{};
-  int blockFrames_{256}, channels_{2};
+  int blockFrames_{256}, channels_{2}, transportFrames_{};
+  static constexpr std::size_t kMaxTransportFrames=16384;
   std::array<float,512> boothL_{},boothR_{},stageL_{},stageR_{};
   std::array<std::atomic<std::uint64_t>,4> routePair_{};
   std::atomic<float> micInPeak_{0.0f}, micOutPeak_{0.0f}, micFeedbackHz_{0.0f};
@@ -391,7 +394,7 @@ private:
   RealtimeDeckSnapshot deckSnapshot(int id) const { return audioIo_.engineSnapshot().decks[std::size_t(id)]; }
   QThreadPool pool_, indexer_;
   std::atomic_bool pauseIndex_{};
-  quint64 lastPressure_{};
+  quint64 lastPressure_{}, sinkUnderruns_{};
   int cooldownTicks_{};
   std::array<unsigned,4> generation_{};
   std::array<std::shared_ptr<Media>,4> sources_;

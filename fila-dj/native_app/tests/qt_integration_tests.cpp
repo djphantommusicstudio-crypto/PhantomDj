@@ -303,6 +303,53 @@ private slots:
     QCOMPARE(muted,QByteArray(256,char(0x80)));
   }
 
+  void testAndroidSinkFullRefillsKeepTransportTime() {
+    using namespace djfila;
+    QCOMPARE(outputTransportFrames(256,48000,false),256);
+    QCOMPARE(outputTransportFrames(256,48000,true),1024);
+    QCOMPARE(outputTransportFrames(256,44100,true),941);
+    QCOMPARE(outputTransportFrames(2048,48000,true),2048);
+    for (const int rate : {48000,44100}) {
+      auto engineOwner=std::make_unique<AudioEngine>();
+      auto& engine=*engineOwner;
+      engine.prepare(48000,256);
+      std::vector<float> tone(65000),zero(tone.size(),0.f);
+      for (size_t i=0;i<tone.size();++i)
+        tone[i]=0.15f*std::sin(6.283185307179586*997*i/48000.0);
+      engine.loadDeckBuffer(0,tone,zero,120);
+      engine.deck(0).playing=true;
+      EngineAudioIoDevice io(&engine,nullptr,nullptr);
+      const int buffer=outputTransportFrames(256,rate,true);
+      io.startStream(256,2,rate,DevicePcm::Int16,buffer);
+      QVERIFY(io.bytesAvailable()>=qint64(buffer)*4);
+      // Qt Android directly enqueues the result of each read; oversize and
+      // irregular requests must not be shortened to the DSP block size.
+      constexpr int requests[]={1024,1536,257,4096,941};
+      int positiveCrossings=0,last=0,block=0;
+      for (int frames=0;frames<rate;) {
+        const int n=std::min(requests[block++%5],rate-frames);
+        const auto bytes=io.read(qint64(n)*4);
+        QCOMPARE(bytes.size(),n*4);
+        for(int j=0;j<n;++j) {
+          qint16 l{},r{};
+          std::memcpy(&l,bytes.constData()+j*4,2);
+          std::memcpy(&r,bytes.constData()+j*4+2,2);
+          QCOMPARE(r,qint16(0));
+          if (last<0 && l>=0) ++positiveCrossings;
+          last=l;
+        }
+        frames+=n;
+      }
+      QVERIFY(std::abs(engine.deck(0).playhead-48000.0)<40.0);
+      QVERIFY(std::abs(positiveCrossings-997)<3);
+      QCOMPARE(io.editConflicts.load(),quint64(0));
+      io.stopStream();
+      // Original Windows single-block pull policy remains the same.
+      io.startStream(256,2,48000,DevicePcm::Int16);
+      QCOMPARE(io.read(1024*4).size(),256*4);
+    }
+  }
+
   void testLocalMediaAndCatalog() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
