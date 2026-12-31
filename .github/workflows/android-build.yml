@@ -102,7 +102,7 @@ jobs:
             --depfile "$ANDROID_BUILD_DIR/djfila_studio.d" \
             --builddir "$BUILD_DIR" \
             --release \
-            --no-build
+            --aux-mode
           sed -i "/android.bundle.enableUncompressedNativeLibs/d" "$ANDROID_BUILD_DIR/build.gradle"
           (cd "$ANDROID_BUILD_DIR" && ./gradlew assembleRelease --no-daemon)
 
