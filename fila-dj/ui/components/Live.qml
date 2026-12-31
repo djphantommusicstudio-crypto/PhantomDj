@@ -20,6 +20,13 @@ Rectangle {
     readonly property bool mixerAllowed: ready && (!remote || !!session.allowMixer)
     readonly property bool libraryAllowed: ready && (!remote || !!session.allowLibrary)
     readonly property bool phone: Qt.platform.os === "android"
+    // Writable only to let desktop regression tests exercise the Android controls.
+    property bool touchMixer: phone
+    property int mixerGestureEpoch: 0
+    onPortraitChanged: mixerGestureEpoch++
+    onHubOpenChanged: mixerGestureEpoch++
+    onReadyChanged: mixerGestureEpoch++
+    onMixerAllowedChanged: mixerGestureEpoch++
     readonly property var emptyTrack: ({name:"", key:"", wave:"", smallWave:"", cover:"", count:0,
         frame:0, rate:48000, speed:1, bpm:0, beatFrame:0, playing:false, cues:[],
         cueMask:0, keyLock:false, pfl:false, loop:false, peak:0, syncState:0, syncLabel:"Off"})
@@ -157,13 +164,13 @@ Rectangle {
             return [t.count, frameKey, t.rate, t.speed, t.bpm, t.beatFrame,
                     t.loop, t.start, t.end, String(t.cues || ""), liveView.zoom, overview].join("|")
         }
-        onPaintKeyChanged: requestPaint()
-        onWaveSamplesChanged: requestPaint()
+        onPaintKeyChanged: if(visible) requestPaint()
+        onWaveSamplesChanged: if(visible) requestPaint()
         onVisibleChanged: if(visible) requestPaint()
-        onWidthChanged: requestPaint()
-        onHeightChanged: requestPaint()
+        onWidthChanged: if(visible) requestPaint()
+        onHeightChanged: if(visible) requestPaint()
         onPaint: {
-            if(width <= 0 || height <= 0) return
+            if(!visible || width <= 0 || height <= 0) return
             let c = getContext("2d"), t = dataNow
             c.fillStyle = overview ? "#0b1018" : "#090d14"
             c.fillRect(0, 0, width, height)
@@ -307,6 +314,7 @@ Rectangle {
     // ==================== CENTRAL STACKED WAVEFORMS (MIDDLE SECTION) ====================
     Rectangle {
         id: waveArena
+        visible: !(liveView.touchMixer && liveView.hubOpen)
         x: liveView.waveX
         y: liveView.midY
         width: liveView.waveW
@@ -356,12 +364,12 @@ Rectangle {
                             Math.floor((b.frame || 0)/256), b.count, b.rate, b.speed, b.bpm, b.beatFrame, b.syncState, b.gridConfirmed,
                             liveView.zoom].join("|")
                 }
-                onPaintKeyChanged: requestPaint()
-                onWidthChanged: requestPaint()
-                onHeightChanged: requestPaint()
+                onPaintKeyChanged: if(visible) requestPaint()
+                onWidthChanged: if(visible) requestPaint()
+                onHeightChanged: if(visible) requestPaint()
                 onVisibleChanged: if(visible) requestPaint()
                 onPaint: {
-                    if(width <= 0 || height <= 0) return
+                    if(!visible || width <= 0 || height <= 0) return
                     let c = getContext("2d")
                     c.clearRect(0, 0, width, height)
                     for(let dIdx = 0; dIdx < 2; dIdx++){
@@ -576,6 +584,7 @@ Rectangle {
 
             // ---------- MIDDLE SECTION: Outer Segmented LED Level Meter + Crate Button + 3D Platter ----------
             Item {
+                visible: !(liveView.touchMixer && liveView.hubOpen)
                 x: d.rightSide ? liveView.width - liveView.meterW - 3 : 3
                 y: liveView.wheelY
                 width: liveView.meterW
@@ -611,6 +620,7 @@ Rectangle {
 
             Platter {
                 id: wheel
+                visible: !(liveView.touchMixer && liveView.hubOpen)
                 objectName: "phantomPlatter" + d.index
                 info: d.track
                 prefs: liveView.prefs
@@ -624,6 +634,7 @@ Rectangle {
 
             // ---------- BOTTOM SECTION: Transport Row + Mode Tile + 2x4 Dynamic Pads ----------
             Item {
+                visible: !(liveView.touchMixer && liveView.hubOpen)
                 x: d.rightSide ? d.halfW + 2 : 4
                 y: liveView.height - liveView.bar - liveView.foot
                 width: d.halfW - 6
@@ -765,6 +776,310 @@ Rectangle {
         }
     }
 
+    // Mobile-only horizontal controls. One latest-value timer per active gesture;
+    // release flushes the final value and holds it until the engine snapshot
+    // acknowledges it (or a bounded timeout). No generic changed() dependency.
+    component TouchFader: Item {
+        id: fader
+        required property int deckId
+        required property string operation
+        property int mixerKey: 0
+        required property string label
+        required property color tint
+        property real from: 0
+        property real to: 1
+        property real neutral: -999
+        property real engineValue: 0
+        property real step: 0.01
+        property string unit: "percent"
+        property real baseBpm: 0
+        property bool dragging: false
+        property bool awaiting: false
+        property bool dirty: false
+        property real localValue: from
+        property real lastSent: -999
+        readonly property real shown: dragging || awaiting ? localValue : bounded(engineValue)
+        readonly property real fraction: (shown - from) / Math.max(0.001, to - from)
+        height: 48
+        opacity: enabled ? 1 : 0.48
+
+        function bounded(v) {
+            return Math.max(from, Math.min(to, Number.isFinite(v) ? v : from))
+        }
+        function quantized(v) {
+            return bounded(Math.round(bounded(v) / step) * step)
+        }
+        function display(v) {
+            if (unit === "tempo") {
+                const pct = (v - 1) * 100
+                return (baseBpm > 0 ? (baseBpm * v).toFixed(1) + " BPM  ·  " : "")
+                    + (pct > 0 ? "+" : "") + pct.toFixed(1) + "%"
+            }
+            if (unit === "eq") {
+                const db = (v - 1) * 18
+                return (db > 0 ? "+" : "") + db.toFixed(1) + " dB"
+            }
+            if (unit === "filter") return Math.abs(v) < 0.005 ? "Off" :
+                ((v < 0 ? "LP " : "HP ") + Math.round(Math.abs(v) * 100) + "%")
+            return Math.round(v * 100) + "%"
+        }
+        function stage(v) {
+            localValue = quantized(v)
+            dirty = Math.abs(localValue - lastSent) > step / 2
+        }
+        function flush() {
+            if (!enabled || !visible || !dirty) return
+            lastSent = localValue
+            dirty = false
+            liveView.send(deckId, operation, mixerKey, localValue)
+        }
+        function finish() {
+            if (!dragging) return
+            flush()
+            awaiting = Math.abs(engineValue - localValue) > step / 2
+            dragging = false
+            if (awaiting) ack.restart()
+        }
+        function nudge(v) {
+            if (!enabled || !visible) return
+            lastSent = -999
+            dragging = true
+            stage(v)
+            finish()
+        }
+        function cancelGesture() {
+            dragging = false
+            dirty = false
+            awaiting = false
+            lastSent = -999
+            ack.stop()
+        }
+        onEngineValueChanged: {
+            if (!dragging && awaiting && Math.abs(engineValue - localValue) <= step / 2) {
+                awaiting = false
+                ack.stop()
+            }
+        }
+        onEnabledChanged: if (!enabled) cancelGesture()
+        onVisibleChanged: if (!visible) cancelGesture()
+        Connections { target: liveView; function onMixerGestureEpochChanged() { fader.cancelGesture() } }
+        Timer { interval: 34; repeat: true; running: fader.dragging; onTriggered: fader.flush() }
+        Timer { id: ack; interval: 600; onTriggered: fader.awaiting = false }
+
+        // Full-height hit target. MouseArea receives a single synthesized touch
+        // on Android and keeps the gesture instead of letting Flickable steal it.
+        Text {
+            anchors.left: parent.left; anchors.right: readout.left
+            anchors.top: parent.top; anchors.topMargin: 1
+            text: fader.label; color: "#d5deeb"; font.pixelSize: 12; font.bold: true
+        }
+        Text {
+            id: readout
+            anchors.right: parent.right; anchors.top: parent.top; anchors.topMargin: 1
+            text: fader.display(fader.shown); color: fader.tint
+            font.pixelSize: 12; font.bold: true; font.family: "monospace"
+        }
+        Rectangle {
+            id: rail
+            x: 11; width: Math.max(1, parent.width - 22)
+            y: parent.height - 19; height: 5; radius: 3; color: "#2b3442"
+            Rectangle { height: parent.height; width: parent.width * fader.fraction; radius: 3; color: fader.tint; opacity: 0.7 }
+            Rectangle {
+                visible: fader.neutral >= fader.from && fader.neutral <= fader.to
+                x: parent.width * (fader.neutral - fader.from) / Math.max(0.001,fader.to-fader.from) - 1
+                width: 2; height: 11; anchors.verticalCenter: parent.verticalCenter; color: "#f1f3f7"
+            }
+            Rectangle {
+                x: parent.width * fader.fraction - width / 2
+                width: 22; height: 22; radius: 11; anchors.verticalCenter: parent.verticalCenter
+                color: fader.dragging ? fader.tint : "#151c26"
+                border.width: 2; border.color: fader.tint
+            }
+        }
+        MouseArea {
+            anchors.fill: parent
+            preventStealing: true
+            enabled: fader.enabled
+            function at(x) { return fader.from + (x - rail.x) / rail.width * (fader.to - fader.from) }
+            onPressed: m => {
+                ack.stop()
+                fader.lastSent = -999
+                fader.dragging = true
+                fader.stage(at(m.x))
+                fader.flush()
+            }
+            onPositionChanged: m => { if (pressed && fader.dragging) fader.stage(at(m.x)) }
+            onReleased: m => { if (fader.dragging) { fader.stage(at(m.x)); fader.finish() } }
+            onCanceled: fader.cancelGesture()
+        }
+    }
+
+    component TouchDeckMixer: Rectangle {
+        id: channel
+        required property int deckId
+        readonly property var trk: liveView.deckTrack(deckId)
+        readonly property color tint: liveView.prefs.colors[deckId]
+        enabled: liveView.deckAllowed(deckId)
+        radius: 9; color: "#101620"; border.color: "#2b3442"
+        height: controls.implicitHeight + 20
+        Column {
+            id: controls
+            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+            anchors.margins: 10; spacing: 4
+            Row {
+                width: parent.width; height: 44; spacing: 6
+                Text { width: parent.width - 154; anchors.verticalCenter: parent.verticalCenter
+                    text: "DECK " + (channel.deckId ? "B" : "A"); color: channel.tint; font.pixelSize: 15; font.bold: true }
+                Key { width: 72; height: 44; text: "Key Lock"; tint: channel.tint; highlighted: !!channel.trk.keyLock
+                    onClicked: liveView.send(channel.deckId,"keyLock",0,channel.trk.keyLock ? 0 : 1) }
+                Key { width: 70; height: 44; text: "PFL"; tint: "#ffb52e"; highlighted: !!channel.trk.pfl
+                    onClicked: liveView.send(channel.deckId,"pfl",0,channel.trk.pfl ? 0 : 1) }
+            }
+            TouchFader {
+                id: tempo
+                objectName: "phantomTempo" + (channel.deckId ? "B" : "A")
+                width: parent.width; deckId: channel.deckId; operation: "tempo"; label: "Tempo"; tint: channel.tint
+                from: 0.5; to: 2; neutral: 1; step: 0.001; unit: "tempo"; baseBpm: channel.trk.bpm || 0
+                engineValue: channel.trk.speed ?? 1
+                enabled: channel.enabled && channel.trk.count > 0
+            }
+            Row {
+                width: parent.width; height: 44; spacing: 6
+                Key { width: (parent.width - 12) / 3; height: parent.height; text: "− 0.1%"; tint: channel.tint; enabled: tempo.enabled
+                    onClicked: tempo.nudge(tempo.shown - 0.001) }
+                Key { width: (parent.width - 12) / 3; height: parent.height; text: "Reset"; enabled: tempo.enabled
+                    onClicked: tempo.nudge(1) }
+                Key { width: (parent.width - 12) / 3; height: parent.height; text: "+ 0.1%"; tint: channel.tint; enabled: tempo.enabled
+                    onClicked: tempo.nudge(tempo.shown + 0.001) }
+            }
+            Rectangle { width: parent.width; height: 1; color: "#2b3442" }
+            Repeater {
+                model: ["Gain", "Low", "Mid", "High", "Filter", "Volume"]
+                TouchFader {
+                    required property int index
+                    required property string modelData
+                    width: controls.width; deckId: channel.deckId; tint: channel.tint
+                    label: modelData
+                    operation: index === 0 ? "trim" : index === 4 ? "filter" : "level"
+                    mixerKey: 2 + channel.deckId * 4 + (index === 5 ? 0 : index)
+                    from: index === 4 ? -1 : 0
+                    to: index >= 4 ? 1 : 2
+                    neutral: index === 4 ? 0 : index < 4 ? 1 : -999
+                    unit: index >= 1 && index <= 3 ? "eq" : index === 4 ? "filter" : "percent"
+                    engineValue: index === 0 ? (channel.trk.trim ?? 1) :
+                        index === 4 ? (channel.trk.filter ?? 0) :
+                        (liveView.stateTick >= 0 ? liveView.value(mixerKey) : 0)
+                    enabled: channel.enabled && (index === 0 || index === 4 || liveView.mixerAllowed)
+                }
+            }
+        }
+    }
+
+    // Mobile mixer uses an opaque surface, keeping only the two track headers and
+    // the pinned crossfader visible. Desktop retains its existing rotary layout.
+    Component {
+        id: touchHubComponent
+        Item {
+            id: touchHub
+            property int selectedDeck: 0
+            Row {
+                id: touchHeader
+                width: parent.width; height: 44; spacing: 6
+                Text {
+                    width: liveView.portrait ? 64 : parent.width
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: "#f1f3f7"; text: "MIXER"; font.pixelSize: 14; font.bold: true
+                }
+                Repeater {
+                    model: 2
+                    Key {
+                        required property int index
+                        visible: liveView.portrait
+                        width: Math.max(0,(touchHeader.width - 76) / 2); height: 44
+                        text: "Deck " + (index ? "B" : "A"); tint: liveView.prefs.colors[index]
+                        highlighted: touchHub.selectedDeck === index
+                        objectName: "phantomMixerDeck" + (index ? "B" : "A")
+                        enabled: liveView.deckAllowed(index)
+                        onClicked: {
+                            liveView.mixerGestureEpoch++
+                            touchHub.selectedDeck = index
+                            touchScroll.contentY = 0
+                        }
+                    }
+                }
+            }
+            Flickable {
+                id: touchScroll
+                objectName: "phantomTouchMixerScroll"
+                anchors.top: touchHeader.bottom; anchors.topMargin: 6
+                anchors.bottom: parent.bottom; width: parent.width
+                contentWidth: width; contentHeight: touchContent.implicitHeight
+                clip: true; boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded; interactive: true }
+                Column {
+                    id: touchContent
+                    width: Math.max(1, touchScroll.width - 16); spacing: 8
+                    Row {
+                        width: parent.width; spacing: 8
+                        Repeater {
+                            model: 2
+                            TouchDeckMixer {
+                                required property int index
+                                deckId: index
+                                visible: !liveView.portrait || touchHub.selectedDeck === index
+                                width: liveView.portrait ? touchContent.width : (touchContent.width - 8) / 2
+                            }
+                        }
+                    }
+                    Rectangle {
+                        width: parent.width; height: masterControls.implicitHeight + 20
+                        radius: 9; color: "#101620"; border.color: "#2b3442"
+                        Column {
+                            id: masterControls
+                            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                            anchors.margins: 10; spacing: 5
+                            Text { text: "MASTER / MONITOR"; color: "#f1f3f7"; font.pixelSize: 14; font.bold: true }
+                            TouchFader {
+                                width: parent.width; deckId: 4; operation: "level"; mixerKey: 1
+                                label: "Master volume"; tint: "#9b6dff"; enabled: liveView.mixerAllowed
+                                engineValue: liveView.stateTick >= 0 ? liveView.value(1) : 0.45
+                            }
+                            Row {
+                                width: parent.width; height: 44; spacing: 6
+                                Key { width: (parent.width - 6) / 2; height: parent.height; text: "Split cue"; tint: "#ffb52e"
+                                    highlighted: liveView.splitCueOn; enabled: liveView.mixerAllowed
+                                    onClicked: liveView.send(4,"splitCue",0,liveView.splitCueOn ? 0 : 1) }
+                                Key { width: (parent.width - 6) / 2; height: parent.height; text: "Auto mix"; tint: "#4ae176"
+                                    highlighted: liveView.autoMixOn; enabled: liveView.mixerAllowed
+                                    onClicked: liveView.send(4,"automix",0,liveView.autoMixOn ? 0 : 1) }
+                            }
+                            TouchFader {
+                                width: parent.width; deckId: 4; operation: "cueMix"; label: "Cue / Master"
+                                tint: "#ffb52e"; enabled: liveView.mixerAllowed && liveView.splitCueOn
+                                engineValue: liveView.cueMixVal
+                            }
+                            Text { text: "Crossfader curve"; color: "#d5deeb"; font.pixelSize: 12; font.bold: true }
+                            Row {
+                                width: parent.width; height: 44; spacing: 6
+                                Repeater {
+                                    model: ["Linear","Smooth","Cut"]
+                                    Key {
+                                        required property int index
+                                        required property string modelData
+                                        width: (masterControls.width - 12) / 3; height: 44; text: modelData
+                                        highlighted: (liveView.remote ? Number(liveView.remoteState.curve || 0) : studio.curve()) === index
+                                        enabled: liveView.mixerAllowed
+                                        onClicked: liveView.send(4,"curve",index,index)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ==================== EXPANDABLE SMART MIXER & FX HUB ====================
     // Keeps both Top Track Headers AND Pinned Bottom Crossfader visible & operational!
     Rectangle {
@@ -775,11 +1090,17 @@ Rectangle {
         width: liveView.width - 8
         height: liveView.height - liveView.head - liveView.bar - 4
         radius: 8
-        color: "#f20d131c"
+        color: liveView.touchMixer ? "#0d131c" : "#f20d131c"
         border.color: "#2e3b4e"
+        Loader {
+            anchors.fill: parent; anchors.margins: 8
+            active: liveView.touchMixer && liveView.hubOpen
+            sourceComponent: touchHubComponent
+        }
 
         Flickable {
             id: hubScroll
+            visible: !liveView.touchMixer
             anchors.fill: parent; anchors.margins: 6
             contentWidth: width; contentHeight: hubContent.height
             clip: true
@@ -844,7 +1165,7 @@ Rectangle {
                                 property int kKnob: 2 + chRow.index * 4 + (index === 6 ? 0 : (index - 1))
                                 from: index === 4 ? -1 : (index === 7 ? 0.5 : 0)
                                 to: (index === 5 || index === 6 || index === 4) ? 1 : 2
-                                readonly property real engineValue: (!liveView.hubOpen || !liveView.ready) ? -999
+                                readonly property real engineValue: (liveView.touchMixer || !liveView.hubOpen || !liveView.ready) ? -999
                                     : index === 0 ? (chRow.trk.trim ?? 1)
                                     : (index >= 1 && index <= 3) ? (liveView.stateTick >= 0 ? liveView.value(2 + chRow.index * 4 + index) : 0)
                                     : index === 4 ? (chRow.trk.filter ?? 0)
@@ -875,7 +1196,7 @@ Rectangle {
                 Slider {
                     id: masterHubSlider
                     width: parent.width * 0.18; height: 26
-                    readonly property real engineValue: (!liveView.hubOpen || !liveView.ready) ? -999
+                    readonly property real engineValue: (liveView.touchMixer || !liveView.hubOpen || !liveView.ready) ? -999
                         : (liveView.stateTick >= 0 ? liveView.value(1) : 0.45)
                     onEngineValueChanged: if(engineValue > -998 && !pressed) value = engineValue
                     onPressedChanged: if(!pressed && engineValue > -998) value = engineValue
@@ -893,7 +1214,7 @@ Rectangle {
                     width: parent.width * 0.14; height: 26
                     enabled: liveView.mixerAllowed && liveView.splitCueOn
                     from: 0; to: 1
-                    readonly property real engineValue: !liveView.hubOpen ? -999 : liveView.cueMixVal
+                    readonly property real engineValue: (liveView.touchMixer || !liveView.hubOpen) ? -999 : liveView.cueMixVal
                     onEngineValueChanged: if(engineValue > -998 && !pressed) value = engineValue
                     onPressedChanged: if(!pressed && engineValue > -998) value = engineValue
                     onMoved: liveView.send(4, "cueMix", 0, value)
@@ -940,6 +1261,7 @@ Rectangle {
             }
             Key {
                 id: hubButton
+                objectName: "phantomMixerHubButton"
                 width: liveView.portrait ? 50 : 56; height: parent.height - 4; anchors.verticalCenter: parent.verticalCenter
                 text: liveView.hubOpen ? "▼ Hub" : "▲ Hub"
                 tint: "#20d8ff"; highlighted: liveView.hubOpen

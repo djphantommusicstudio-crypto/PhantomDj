@@ -1437,6 +1437,178 @@ private slots:
     }
     QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings during dual-deck streamed waveform rendering");
   }
+
+  void testHubTempoTouchWhileStreaming() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // Real, long-enough PCM WAV fixtures exercise progressive media rather
+    // than a preloaded demo buffer. No copyrighted music or actual device needed.
+    auto writeWave = [](const QString& path, double frequency) {
+      QFile f(path);
+      if (!f.open(QIODevice::WriteOnly)) return false;
+      constexpr int rate = 48000, seconds = 45, frames = rate * seconds;
+      constexpr quint32 bytes = frames * 4;
+      QDataStream s(&f);
+      s.setByteOrder(QDataStream::LittleEndian);
+      s.writeRawData("RIFF", 4);
+      s << quint32(36 + bytes);
+      s.writeRawData("WAVEfmt ", 8);
+      s << quint32(16) << quint16(1) << quint16(2) << quint32(rate)
+        << quint32(rate * 4) << quint16(4) << quint16(16);
+      s.writeRawData("data", 4);
+      s << bytes;
+      QByteArray pcm(bytes, 0);
+      for (int i = 0; i < frames; ++i) {
+        const qint16 sample = static_cast<qint16>(std::lround(12000 * std::sin(
+            6.283185307179586 * frequency * i / rate)));
+        qToLittleEndian(sample, pcm.data() + i * 4);
+        qToLittleEndian(sample, pcm.data() + i * 4 + 2);
+      }
+      return f.write(pcm) == pcm.size();
+    };
+    const auto a = dir.filePath("tempo_a.wav"), b = dir.filePath("tempo_b.wav");
+    QVERIFY(writeWave(a, 110.0));
+    QVERIFY(writeWave(b, 183.0));
+    auto storage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *storage;
+    QSignalSpy loaded(&studio, &djfila::StudioBackend::loaded);
+    QVERIFY(studio.openTrack(0, a));
+    QVERIFY(studio.openTrack(1, b));
+    QTRY_VERIFY_WITH_TIMEOUT(loaded.count() >= 2, 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0).value("smallWave").toString().isEmpty() &&
+                             !studio.state(1).value("smallWave").toString().isEmpty(), 15000);
+
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+      warnings.append(w);
+    });
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath("AppRoot.qml")));
+    QVERIFY(!engine.rootObjects().isEmpty());
+    auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+    auto findVisual = [](auto&& self, QQuickItem* item, const QString& name) -> QQuickItem* {
+      if (!item) return nullptr;
+      if (item->objectName() == name) return item;
+      for (auto* child : item->childItems())
+        if (auto* found = self(self, child, name)) return found;
+      return nullptr;
+    };
+    auto findItem = [&](const QString& name) { return findVisual(findVisual, window->contentItem(), name); };
+    auto* live = findItem("phantomOriginalLive");
+    auto* hubButton = findItem("phantomMixerHubButton");
+    auto* wave = findItem("phantomWaveA");
+    QVERIFY(live && hubButton && wave);
+    QVERIFY(live->setProperty("touchMixer", true));
+    window->resize(390, 844);
+    QTest::qWait(1100);
+    auto* touch = QTest::createTouchDevice();
+    auto tap = [&](QQuickItem* item) {
+      const auto p = item->mapToScene(item->boundingRect().center()).toPoint();
+      QTest::touchEvent(window, touch).press(0, p, window);
+      QTest::touchEvent(window, touch).release(0, p, window);
+    };
+    tap(hubButton);
+    QTRY_VERIFY_WITH_TIMEOUT(live->property("hubOpen").toBool(), 1500);
+    QTRY_VERIFY_WITH_TIMEOUT(findItem("phantomTempoA") != nullptr, 1500);
+    QVERIFY(!wave->isVisible()); // Opaque mobile hub must not draw the covered detail wave.
+
+    studio.perform({{"id",0},{"op","play"},{"value",1}});
+    studio.perform({{"id",1},{"op","play"},{"value",1}});
+    QVERIFY(studio.state(0).value("playing").toBool() && studio.state(1).value("playing").toBool());
+    auto& io = studio.audioIo();
+    io.startStream(512, 2);
+    io.setRealtimeActive(true);
+    struct StreamGuard {
+      djfila::EngineAudioIoDevice& io;
+      ~StreamGuard() { io.setRealtimeActive(false); io.stopStream(); }
+    } streamGuard{io};
+    std::atomic<int> validBlocks{0}, nonFinite{0}, silentBlocks{0};
+    std::jthread audio([&](std::stop_token stop) {
+      while (!stop.stop_requested()) {
+        const QByteArray block = io.read(512 * 2 * sizeof(float));
+        if (block.size() == 512 * 2 * sizeof(float)) {
+          const auto* samples = reinterpret_cast<const float*>(block.constData());
+          float peak = 0.0f;
+          for (int j = 0; j < 1024; ++j) {
+            if (!std::isfinite(samples[j])) ++nonFinite;
+            peak = std::max(peak, std::abs(samples[j]));
+          }
+          if (peak < 1e-4f) ++silentBlocks;
+          ++validBlocks;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(11));
+      }
+    });
+    const auto startA = studio.state(0).value("frame").toLongLong();
+    const auto startB = studio.state(1).value("frame").toLongLong();
+    const auto rejectsBefore = studio.diagnosticsMap().value("controlQueueRejected").toULongLong();
+    for (const QSize size : {QSize(390,844), QSize(844,390)}) {
+      window->resize(size);
+      QTest::qWait(120);
+      const bool portrait = size.height() > size.width();
+      for (int lockDeck : {-1, 0, 1}) {
+        for (int d : {0, 1})
+          studio.perform({{"id",d},{"op","keyLock"},{"value",d == lockDeck ? 1 : 0}});
+        for (int d : {0, 1}) {
+          const QString name = d == 0 ? "phantomTempoA" : "phantomTempoB";
+          if (portrait) {
+            auto* tab = findItem(d == 0 ? "phantomMixerDeckA" : "phantomMixerDeckB");
+            QVERIFY(tab && tab->isVisible());
+            tap(tab);
+          }
+          auto* fader = findItem(name);
+          QVERIFY(fader);
+          QTRY_VERIFY_WITH_TIMEOUT(fader->isVisible() && fader->isEnabled(), 1500);
+          const auto scene = fader->mapRectToScene(fader->boundingRect());
+          QVERIFY(QRectF(QPointF{}, QSizeF(size)).adjusted(-1,-1,1,1).contains(scene));
+          auto at = [&](double target) {
+            const double x = 11.0 + (fader->width() - 22.0) * (target - 0.5) / 1.5;
+            return fader->mapToScene(QPointF(x, fader->height() - 16)).toPoint();
+          };
+          QTest::touchEvent(window, touch).press(0, at(0.5), window);
+          for (int n = 0; n <= 40; ++n) {
+            QTest::touchEvent(window, touch).move(0, at(0.5 + 1.5 * n / 40.0), window);
+            QTest::qWait(8);
+          }
+          for (int n = 0; n <= 20; ++n) {
+            QTest::touchEvent(window, touch).move(0, at(2.0 - 0.75 * n / 20.0), window);
+            QTest::qWait(8);
+          }
+          QTest::touchEvent(window, touch).release(0, at(1.25), window);
+          QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(d).value("speed").toDouble() - 1.25) < 0.025, 2000);
+          QTRY_VERIFY_WITH_TIMEOUT(std::abs(fader->property("shown").toDouble() - 1.25) < 0.025, 2000);
+          QVERIFY(!fader->property("dragging").toBool());
+          QVERIFY(studio.state(0).value("playing").toBool() && studio.state(1).value("playing").toBool());
+        }
+      }
+    }
+    // Rotate while touching: old coordinates must not enqueue further tempo
+    // changes after cancellation. Closing re-enables detailed waveform painting.
+    auto* fader = findItem("phantomTempoA");
+    QVERIFY(fader && fader->isVisible());
+    const QPoint point = fader->mapToScene(fader->boundingRect().center()).toPoint();
+    QTest::touchEvent(window, touch).press(0, point, window);
+    QTRY_VERIFY_WITH_TIMEOUT(fader->property("dragging").toBool(), 500);
+    window->resize(390,844);
+    QTRY_VERIFY_WITH_TIMEOUT(!fader->property("dragging").toBool(), 500);
+    QTest::touchEvent(window, touch).release(0, point, window);
+    tap(hubButton);
+    QTRY_VERIFY_WITH_TIMEOUT(!live->property("hubOpen").toBool() && wave->isVisible(), 1500);
+    audio.request_stop();
+    audio.join();
+    QVERIFY(validBlocks.load() > 40);
+    QCOMPARE(nonFinite.load(), 0);
+    QVERIFY(silentBlocks.load() < validBlocks.load() / 10);
+    QCOMPARE(studio.diagnosticsMap().value("controlQueueRejected").toULongLong(), rejectsBefore);
+    QVERIFY(studio.state(0).value("frame").toLongLong() > startA + 4096);
+    QVERIFY(studio.state(1).value("frame").toLongLong() > startB + 4096);
+    for (const auto& w : warnings) qWarning() << "QML warning:" << w.toString();
+    QVERIFY2(warnings.isEmpty(), "Mobile hub must not generate QML warnings");
+  }
+
 };
 
 QTEST_MAIN(DjFilaQtIntegrationTests)
