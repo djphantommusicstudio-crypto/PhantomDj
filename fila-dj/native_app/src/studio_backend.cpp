@@ -482,6 +482,7 @@ StudioBackend::StudioBackend(QObject* parent)
 
 StudioBackend::~StudioBackend() {
   phantomStartupTrace("backend: destructor begin");
+  for (auto& generation : generation_) ++generation; // Cancel queued imports before joining the workers.
   stopTransitionPreview();
   stopMultitrackRecording();
   enableMicrophone(false);
@@ -916,8 +917,12 @@ bool StudioBackend::openTrack(int id, const QString& file) {
   if (automix_ && !mixInternalLoad_ && id<2) endAutomix("Manual track load");
   auto gen=++generation_[id];
   pool_.start([this,id,file,resolved,displayName,safImport,gen]() mutable {
+    // Superseded jobs must not allocate a Media (three ~3 MB PCM windows),
+    // copy a SAF document, or schedule an analysis callback.
+    if (gen != generation_[id].load()) return;
     QString importError;
     const QString path = safImport ? resolveMediaSourcePath(file, displayName, importError) : resolved;
+    if (gen != generation_[id].load()) return;
     if (path.isEmpty()) {
       QMetaObject::invokeMethod(this,[this,id,gen,importError] {
         if (gen!=generation_[id]) return;
@@ -928,12 +933,14 @@ bool StudioBackend::openTrack(int id, const QString& file) {
     }
     auto src=std::make_shared<Media>(path);
     bool ok=src->prepare();
+    if (gen != generation_[id].load()) return;
     SmartAnalysisResult analysis;
     if (ok) {
       QFileInfo fi(path);
       auto sig=QString("preview8-%1-%2").arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch());
       analysis=smart_.analyzeSync(src->left,src->right,48000,path.toStdString(),displayName.toStdString(),sig.toStdString(),false,src->frames()/48000.);
     }
+    if (gen != generation_[id].load()) return;
     QMetaObject::invokeMethod(this,[this,id,src,gen,ok,analysis,path,displayName,safImport,file] {
       if (gen!=generation_[id] || linkClientRequested_ || link_.status().value("role") == QLatin1String("client")) return;
       if (!ok && mixLoading_==id) endAutomix("Queued track unavailable");
@@ -993,7 +1000,9 @@ bool StudioBackend::openTrack(int id, const QString& file) {
       meta.profile.clear();
       meta.cover.clear();
       if (!pauseIndex_) indexer_.start([this,path,id,gen,frames=src->frames()] {
+        if (gen != generation_[id].load()) return;
         auto wave=Overview::compute(path,frames,pauseIndex_);
+        if (gen != generation_[id].load()) return;
         wave.profile=trackProfile(wave.detail,frames/48000.);
         QMetaObject::invokeMethod(this,[this,path,id,gen,wave] {
           if (generation_[id]!=gen) return;

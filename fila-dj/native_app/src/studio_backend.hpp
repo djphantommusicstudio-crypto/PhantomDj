@@ -33,6 +33,8 @@
 #include <memory>
 #include <mutex>
 
+class DjFilaQtIntegrationTests;
+
 namespace djfila {
 
 // Pull-mode QIODevice bridging QAudioSink directly to authoritative djfila::AudioEngine.
@@ -408,7 +410,9 @@ private:
   std::atomic_bool pauseIndex_{};
   quint64 lastPressure_{}, sinkUnderruns_{};
   int cooldownTicks_{};
-  std::array<unsigned,4> generation_{};
+  // Used by the control thread and background import/index jobs to discard superseded requests.
+  std::array<std::atomic_uint,4> generation_{};
+  friend class ::DjFilaQtIntegrationTests;
   std::array<std::shared_ptr<Media>,4> sources_;
 
   QStringList mixQueue_;

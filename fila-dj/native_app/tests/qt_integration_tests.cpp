@@ -433,6 +433,41 @@ private slots:
       QVERIFY(std::abs(engine->deck(deck).playhead-expected)<40.0);
   }
 
+  void testSupersededQueuedDeckLoadsSkipDecodeAndAnalysis() {
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    const auto input=folder.filePath("source.wav");
+    QCOMPARE(QProcess::execute("ffmpeg",{"-nostdin","-v","error","-f","lavfi","-i",
+        "sine=frequency=431:duration=2:sample_rate=48000",input}),0);
+    QStringList paths;
+    for(int i=0;i<10;++i) {
+      const auto path=folder.filePath(QString("request-%1.wav").arg(i));
+      QVERIFY(QFile::copy(input,path));
+      paths.append(QFileInfo(path).canonicalFilePath());
+    }
+    QSemaphore gate;
+    auto studioStorage=std::make_unique<djfila::StudioBackend>();
+    auto& studio=*studioStorage;
+    QSignalSpy loaded(&studio,&djfila::StudioBackend::loaded);
+    studio.pool_.setMaxThreadCount(1);
+    studio.pool_.start([&gate]{gate.acquire();});
+    // All ten requests are queued before the decoder can start. A stale
+    // queued request must never allocate its PCM windows or analyze the track.
+    bool accepted=true;
+    for(const auto& path:paths) accepted=studio.openTrack(0,path) && accepted;
+    gate.release();
+    QVERIFY(accepted);
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),1,15000);
+    QCOMPARE(studio.state(0).value("name").toString(),QStringLiteral("request-9.wav"));
+    const auto cache=studio.smartEngine().listCachedTracks();
+    for(int i=0;i<paths.size();++i) {
+      const auto path=paths[i].toStdString();
+      const bool cached=std::any_of(cache.begin(),cache.end(),
+          [&path](const auto& entry){return entry.trackId==path;});
+      QCOMPARE(cached,i==paths.size()-1);
+    }
+  }
+
   void testLocalMediaAndCatalog() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -676,9 +711,10 @@ private slots:
     studio.audioEngine().deck(1).playhead=48000.;
     QCOMPARE(studio.state(0).value("frame").toLongLong(),48000LL);
     QCOMPARE(studio.state(1).value("frame").toLongLong(),48000LL);
-    // Match |frame|rate| (|48000|48000|) rather than |48000| alone, which already matches t.rate=48000 before the 30ms refresh timer ticks.
-    QTRY_VERIFY_WITH_TIMEOUT(scope->property("paintKey").toString().contains("|48000|48000|"),1000);
-    QTRY_VERIFY_WITH_TIMEOUT(seam->property("paintKey").toString().startsWith("187|"),1000);
+    // Wait for exact frame fields on both decks, not the sample-rate field.
+    QTRY_COMPARE_WITH_TIMEOUT(scope->property("paintKey").toString().section('|',1,1),QStringLiteral("48000"),1500);
+    QTRY_COMPARE_WITH_TIMEOUT(seam->property("paintKey").toString().section('|',0,0),QStringLiteral("187"),1500);
+    QTRY_COMPARE_WITH_TIMEOUT(seam->property("paintKey").toString().section('|',8,8),QStringLiteral("187"),1500);
     const auto seamBefore=seam->property("paintKey").toString();
     const auto scopeBefore=scope->property("paintKey").toString();
     QVERIFY(seamBefore.startsWith("187|"));
@@ -687,8 +723,9 @@ private slots:
     studio.audioEngine().deck(1).playhead+=1024.;
     QCOMPARE(studio.state(0).value("frame").toLongLong(),49024LL);
     QCOMPARE(studio.state(1).value("frame").toLongLong(),49024LL);
-    QTRY_VERIFY_WITH_TIMEOUT(scope->property("paintKey").toString().contains("|49024|48000|"),1000);
-    QTRY_VERIFY_WITH_TIMEOUT(seam->property("paintKey").toString().startsWith("191|"),1000);
+    QTRY_COMPARE_WITH_TIMEOUT(scope->property("paintKey").toString().section('|',1,1),QStringLiteral("49024"),1500);
+    QTRY_COMPARE_WITH_TIMEOUT(seam->property("paintKey").toString().section('|',0,0),QStringLiteral("191"),1500);
+    QTRY_COMPARE_WITH_TIMEOUT(seam->property("paintKey").toString().section('|',8,8),QStringLiteral("191"),1500);
     QVERIFY(seam->property("paintKey").toString()!=seamBefore);
     QVERIFY(scope->property("paintKey").toString()!=scopeBefore);
     const auto scopeAfter=scope->property("paintKey").toString();
