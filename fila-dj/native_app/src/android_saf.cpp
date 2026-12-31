@@ -230,6 +230,16 @@ QString PlatformAudioSession::previousExitReason(qint64 pid,qint64 started) {
 #endif
 }
 
+QString PlatformAudioSession::previousAnrSummary() {
+#ifdef Q_OS_ANDROID
+  const auto summary=QJniObject::callStaticObjectMethod(
+      "org/filadj/studio/PhantomBridge","previousAnrSummary","()Ljava/lang/String;");
+  return summary.isValid() ? summary.toString() : QString();
+#else
+  return {};
+#endif
+}
+
 bool PlatformAudioSession::isAndroidPlatform() noexcept {
 #ifdef Q_OS_ANDROID
   return true;

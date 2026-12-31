@@ -455,6 +455,8 @@ private:
   SessionRecovery* recovery_{nullptr};
   bool recoveryRestoring_{}, recoveryOpening_{}, recoveryFailed_{};
   QString recoveryStatus_;
+  QString recoveryAnrSummary_;
+  bool recoveryAnrPending_{};
   QElapsedTimer recoveryClock_, recoveryCheckpointClock_;
   std::array<unsigned,4> recoveryGeneration_{};
   std::array<bool,4> recoveryWaiting_{}, recoveryApplied_{};

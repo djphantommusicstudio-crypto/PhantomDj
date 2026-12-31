@@ -22,6 +22,7 @@ public:
   static int takeInterruptionEvents();
   static QVariantMap windowInsets();
   static QString previousExitReason(qint64 pid,qint64 started);
+  static QString previousAnrSummary();
   static bool isAndroidPlatform() noexcept;
 };
 
