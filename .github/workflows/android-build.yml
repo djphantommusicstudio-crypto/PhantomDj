@@ -108,7 +108,7 @@ jobs:
           qtAndroidDir=$QT6_ANDROID_ARM64_DIR/src/android/java
           qt5AndroidDir=$QT6_ANDROID_ARM64_DIR/src/android/java
           androidPackageName=org.filadj.studio
-          androidCompileSdkVersion=35
+          androidCompileSdkVersion=android-35
           androidBuildToolsVersion=34.0.0
           qtMinSdkVersion=28
           qtTargetSdkVersion=35
