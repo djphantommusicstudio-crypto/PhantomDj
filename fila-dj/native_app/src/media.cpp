@@ -127,9 +127,24 @@ bool Media::fill(size_t index) {
   return true;
 }
 
+Media::~Media() {
+#if defined(Q_OS_ANDROID)
+  stopWorker.store(true, std::memory_order_relaxed);
+  if (worker.joinable()) worker.join();
+#else
+  if (worker.joinable()) worker.request_stop();
+#endif
+}
+
 void Media::start() {
+#if defined(Q_OS_ANDROID)
+  stopWorker.store(false, std::memory_order_relaxed);
+  worker=std::thread([this]{
+    while (!stopWorker.load(std::memory_order_relaxed)) {
+#else
   worker=std::jthread([this](std::stop_token stop){
     while (!stop.stop_requested()) {
+#endif
       auto i=requested.load();
       if (!fill(i) || !fill(i+1) || (i && !fill(i-1))) {
         ++failures;
