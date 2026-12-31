@@ -103,6 +103,7 @@ jobs:
             --builddir "$BUILD_DIR" \
             --release \
             --aux-mode
+          printf "\nqtGradlePluginType=com.android.application\n" >> "$ANDROID_BUILD_DIR/gradle.properties"
           sed -i "/android.bundle.enableUncompressedNativeLibs/d" "$ANDROID_BUILD_DIR/build.gradle"
           (cd "$ANDROID_BUILD_DIR" && ./gradlew assembleRelease --no-daemon)
 
