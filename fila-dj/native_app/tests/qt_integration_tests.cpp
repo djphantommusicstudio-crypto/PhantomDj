@@ -43,6 +43,7 @@ class DjFilaQtIntegrationTests : public QObject {
   const QString runId_=QUuid::createUuid().toString(QUuid::WithoutBraces);
 private slots:
   void initTestCase() {
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
     QStandardPaths::setTestModeEnabled(true);
     QCoreApplication::setApplicationName("DjFilaTest-"+runId_);
   }
@@ -499,7 +500,6 @@ private slots:
   }
 
   void testNativeQmlLoadsZeroErrorsAndModeSwitchPreservesPlayback() {
-    QQuickStyle::setStyle(QStringLiteral("Basic"));
     auto studioStorage = std::make_unique<djfila::StudioBackend>();
     auto& studio = *studioStorage;
     QVERIFY(studio.loadDemoTracks());
@@ -676,7 +676,9 @@ private slots:
     studio.audioEngine().deck(1).playhead=48000.;
     QCOMPARE(studio.state(0).value("frame").toLongLong(),48000LL);
     QCOMPARE(studio.state(1).value("frame").toLongLong(),48000LL);
-    QTRY_VERIFY_WITH_TIMEOUT(scope->property("paintKey").toString().contains("|48000|"),1000);
+    // Match |frame|rate| (|48000|48000|) rather than |48000| alone, which already matches t.rate=48000 before the 30ms refresh timer ticks.
+    QTRY_VERIFY_WITH_TIMEOUT(scope->property("paintKey").toString().contains("|48000|48000|"),1000);
+    QTRY_VERIFY_WITH_TIMEOUT(seam->property("paintKey").toString().startsWith("187|"),1000);
     const auto seamBefore=seam->property("paintKey").toString();
     const auto scopeBefore=scope->property("paintKey").toString();
     QVERIFY(seamBefore.startsWith("187|"));
@@ -685,7 +687,7 @@ private slots:
     studio.audioEngine().deck(1).playhead+=1024.;
     QCOMPARE(studio.state(0).value("frame").toLongLong(),49024LL);
     QCOMPARE(studio.state(1).value("frame").toLongLong(),49024LL);
-    QTRY_VERIFY_WITH_TIMEOUT(scope->property("paintKey").toString().contains("|49024|"),1000);
+    QTRY_VERIFY_WITH_TIMEOUT(scope->property("paintKey").toString().contains("|49024|48000|"),1000);
     QTRY_VERIFY_WITH_TIMEOUT(seam->property("paintKey").toString().startsWith("191|"),1000);
     QVERIFY(seam->property("paintKey").toString()!=seamBefore);
     QVERIFY(scope->property("paintKey").toString()!=scopeBefore);
@@ -1216,7 +1218,6 @@ private slots:
     QVERIFY2(maxAmpOf(media.waveform()) >= 8, "Progressive Media waveform collapsed on anti-phase stereo");
 
     // 4. Dual-deck streamed playback remains stable while portrait/landscape QML waveforms render.
-    QQuickStyle::setStyle(QStringLiteral("Basic"));
     auto studioStorage = std::make_unique<djfila::StudioBackend>();
     auto& studio = *studioStorage;
     QSignalSpy loaded(&studio, &djfila::StudioBackend::loaded);
