@@ -11,6 +11,9 @@ namespace djfila {
 void SoundcheckEngine::prepare(double sampleRate) noexcept {
   sampleRate_ = std::max(8000.0, sampleRate);
   phase_ = 0.0f;
+  toneEnv_ = 0.0f;
+  toneRampStep_ = 1.0f / std::max(1.0f, static_cast<float>(0.002 * sampleRate_));
+  activeTarget_ = TestToneTarget::None;
 }
 
 void SoundcheckEngine::activateTestTone(TestToneTarget target, float freqHz, float levelDb) noexcept {
@@ -31,45 +34,63 @@ void SoundcheckEngine::stopTestTone() noexcept {
 }
 
 void SoundcheckEngine::renderTestTone(EngineOutputs& out, const HardwareCapabilities& caps, std::size_t n) noexcept {
-  if (!toneActive_.load(std::memory_order_acquire) || !n) return;
-  const TestToneTarget tgt = target_.load(std::memory_order_relaxed);
+  const bool active = toneActive_.load(std::memory_order_acquire);
+  if ((!active && toneEnv_ <= 0.0f) || !n) return;
+  if (active) {
+    const TestToneTarget requested = target_.load(std::memory_order_relaxed);
+    if (requested != TestToneTarget::None) activeTarget_ = requested;
+  }
+  const TestToneTarget tgt = activeTarget_;
+  if (tgt == TestToneTarget::None) {
+    toneEnv_ = 0.0f;
+    return;
+  }
   const float amp = dbToLinear(std::clamp(levelDb_.load(std::memory_order_relaxed), -48.0f, -12.0f));
   const float inc = kTwoPi * freqHz_.load(std::memory_order_relaxed) / static_cast<float>(sampleRate_);
+  auto mixSafe = [](float* buf, std::size_t i, float s) noexcept {
+    if (buf) buf[i] = std::clamp(buf[i] + s, -0.995f, 0.995f);
+  };
 
   for (std::size_t i = 0; i < n; ++i) {
-    const float s = amp * std::sin(phase_);
+    if (active) toneEnv_ = std::min(1.0f, toneEnv_ + toneRampStep_);
+    else toneEnv_ = std::max(0.0f, toneEnv_ - toneRampStep_);
+    const float s = amp * toneEnv_ * std::sin(phase_);
     phase_ += inc;
     if (phase_ >= kTwoPi) phase_ -= kTwoPi;
 
     switch (tgt) {
       case TestToneTarget::Left:
-        if (out.masterL) out.masterL[i] += s;
+        mixSafe(out.masterL, i, s);
         break;
       case TestToneTarget::Right:
-        if (out.masterR) out.masterR[i] += s;
+        mixSafe(out.masterR, i, s);
         break;
       case TestToneTarget::Both:
-        if (out.masterL) out.masterL[i] += s;
-        if (out.masterR) out.masterR[i] += s;
+        mixSafe(out.masterL, i, s);
+        mixSafe(out.masterR, i, s);
         break;
       case TestToneTarget::Headphone:
-        if (out.headphoneL) out.headphoneL[i] += s;
-        if (out.headphoneR) out.headphoneR[i] += s;
+        mixSafe(out.headphoneL, i, s);
+        mixSafe(out.headphoneR, i, s);
         break;
       case TestToneTarget::Booth:
         if (caps.supportsIndependentBoothBus()) {
-          if (out.boothL) out.boothL[i] += s;
-          if (out.boothR) out.boothR[i] += s;
+          mixSafe(out.boothL, i, s);
+          mixSafe(out.boothR, i, s);
         }
         break;
       case TestToneTarget::StageMonitor:
         if (caps.supportsStageMonitorBus()) {
-          if (out.stageL) out.stageL[i] += s;
-          if (out.stageR) out.stageR[i] += s;
+          mixSafe(out.stageL, i, s);
+          mixSafe(out.stageR, i, s);
         }
         break;
       case TestToneTarget::None:
         break;
+    }
+    if (!active && toneEnv_ <= 0.0f) {
+      activeTarget_ = TestToneTarget::None;
+      break;
     }
   }
 }

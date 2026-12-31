@@ -58,17 +58,22 @@ public:
   void publish(const T& value) noexcept {
     std::array<std::uint64_t,words> raw{};
     std::memcpy(raw.data(),&value,sizeof(T));
-    sequence_.fetch_add(1,std::memory_order_seq_cst);
-    for(std::size_t i=0;i<words;++i) data_[i].store(raw[i],std::memory_order_seq_cst);
-    sequence_.fetch_add(1,std::memory_order_seq_cst);
+    // C++20 [atomics.fences]: release fence before relaxed atomic word writes
+    // synchronizes with reader's acquire fence after relaxed word loads.
+    const auto seq=sequence_.load(std::memory_order_relaxed);
+    sequence_.store(seq+1,std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    for(std::size_t i=0;i<words;++i) data_[i].store(raw[i],std::memory_order_relaxed);
+    sequence_.store(seq+2,std::memory_order_release);
   }
   bool read(T& value) const noexcept {
     for (int attempt=0;attempt<4;++attempt) {
-      const auto seq=sequence_.load(std::memory_order_seq_cst);
+      const auto seq=sequence_.load(std::memory_order_acquire);
       if (!seq || (seq&1)) continue;
       std::array<std::uint64_t,words> raw{};
-      for(std::size_t i=0;i<words;++i) raw[i]=data_[i].load(std::memory_order_seq_cst);
-      if (seq==sequence_.load(std::memory_order_seq_cst)) {
+      for(std::size_t i=0;i<words;++i) raw[i]=data_[i].load(std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (seq==sequence_.load(std::memory_order_relaxed)) {
         std::memcpy(static_cast<void*>(&value),raw.data(),sizeof(T)); return true;
       }
     }

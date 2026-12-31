@@ -247,6 +247,7 @@ private:
 
   double sampleRate_{48000.0};
   std::size_t maxBlockSize_{512};
+  std::size_t lastBlockFrames_{256};
   HardwareCapabilities caps_{};
   PerformanceProfile profile_{PerformanceProfile::Balanced};
 
@@ -268,6 +269,8 @@ private:
   bool masterMono_{false};
   bool multibandOn_{false};
   float limiterCeiling_{0.98f};
+  float limiterGain_{1.0f};
+  float limiterRelCoeff_{0.00032f};
   bool splitCue_{false};
   float cueBlend_{0.25f};
   BiquadFilter mstLowL_, mstLowR_, mstMidL_, mstMidR_, mstHighL_, mstHighR_;
