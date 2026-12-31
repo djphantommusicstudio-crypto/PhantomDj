@@ -81,7 +81,7 @@ jobs:
       # The original packaging route remains unchanged. Run automated regression checks
       # after uploading the artifact so a failing test never erases packaging evidence.
       - name: Verify compatibility branch native tests
-        if: github.ref_name == 'compatibility-stabilization' || github.ref_name == 'audio-engine-stability'
+        if: github.ref_name == 'compatibility-stabilization' || github.ref_name == 'audio-engine-stability' || github.event_name == 'workflow_dispatch'
         shell: pwsh
         working-directory: fila-dj
         run: |
