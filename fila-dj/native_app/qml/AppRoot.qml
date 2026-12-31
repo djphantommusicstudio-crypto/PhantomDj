@@ -186,7 +186,8 @@ ApplicationWindow {
         }
         FolderDialog {
             id: importFolder
-            onAccepted: studio.scanFolder(selectedFolder)
+            onAccepted: { studio.scanFolder(selectedFolder); studio.setPlatformPickerActive(false) }
+            onRejected: studio.setPlatformPickerActive(false)
         }
         ColumnLayout {
             anchors.fill: parent; anchors.margins: 6; spacing: 4
@@ -196,14 +197,29 @@ ApplicationWindow {
                 Item { Layout.fillWidth: true }
                 ComboBox { id: deckSelect; model:["Deck A","Deck B"]; Layout.preferredWidth: 88 }
                 Button { text:"Import"; onClicked:{ studio.setPlatformPickerActive(true); importFile.open() } }
-                Button { text:"Scan folder"; visible: !appWindow.phone && panel.width >= 760; enabled: !studio.concertMode; onClicked:importFolder.open() }
+                Button { text:"Scan folder"; visible: !appWindow.phone && panel.width >= 760; enabled: !studio.concertMode; onClicked:{ studio.setPlatformPickerActive(true); importFolder.open() } }
                 Button { text:"Close"; onClicked:panel.closeRequested() }
             }
-            TextField {
-                id: filter
+            RowLayout {
                 Layout.fillWidth: true
-                placeholderText: "Search tracks, artists, folders, playlists, BPM, key"
-                Accessible.name: "Search music library"
+                spacing: 4
+                TextField {
+                    id: filter
+                    Layout.fillWidth: true
+                    placeholderText: "Search tracks, artists, folders, playlists, BPM, key"
+                    Accessible.name: "Search music library"
+                    Keys.onDownPressed: if(tracks.count > 0) tracks.forceActiveFocus()
+                    Keys.onEscapePressed: if(text.length > 0) text = ""; else panel.closeRequested()
+                    Keys.onReturnPressed: if(tracks.currentItem && tracks.currentItem.modelData.exists !== false)
+                        studio.openTrack(deckSelect.currentIndex, tracks.currentItem.modelData.path)
+                }
+                Button {
+                    visible: filter.text.length > 0
+                    text: "✕"
+                    Layout.preferredWidth: 34
+                    Accessible.name: "Clear search"
+                    onClicked: filter.text = ""
+                }
             }
             RowLayout {
                 visible: !panel.docked || panel.height > 150
@@ -217,13 +233,29 @@ ApplicationWindow {
                 id: tracks
                 objectName: "phantomPrepareTracks"
                 Layout.fillWidth:true; Layout.fillHeight:true; clip:true
-                model: panel.rows.filter(t => (!favorite.checked || t.favorite) &&
-                    [t.name,t.artist,t.album,t.genre,t.key,t.playlist,t.path,t.bpm].join(" ").toLowerCase().includes(filter.text.toLowerCase()))
-                    .sort((a,b) => sortBy.currentIndex === 2 ? Number(a.bpm||0)-Number(b.bpm||0) :
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                model: {
+                    const tokens = filter.text.trim().toLowerCase().split(/\s+/).filter(Boolean)
+                    return panel.rows.filter(t => {
+                        if(favorite.checked && !t.favorite) return false
+                        if(!tokens.length) return true
+                        const hay = [t.name,t.artist,t.album,t.genre,t.key,t.playlist,t.path,t.bpm,t.bpm ? Math.round(t.bpm) : ""].join(" ").toLowerCase()
+                        return tokens.every(tok => hay.includes(tok))
+                    }).sort((a,b) => sortBy.currentIndex === 2 ? Number(a.bpm||0)-Number(b.bpm||0) :
                         String(a[["name","artist","bpm","key","playlist"][sortBy.currentIndex]]||"").localeCompare(String(b[["name","artist","bpm","key","playlist"][sortBy.currentIndex]]||"")))
+                }
                 keyNavigationEnabled: true
                 focus: true
                 currentIndex: count>0 ? 0 : -1
+                Label {
+                    anchors.centerIn: parent
+                    visible: tracks.count === 0
+                    width: Math.min(parent.width - 24, 360)
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    color: "#8899ad"
+                    text: panel.rows.length === 0 ? "No tracks in library — click Import or Scan folder." : "No tracks match your search."
+                }
                 delegate: ItemDelegate {
                     id: trackRow
                     required property var modelData
@@ -234,14 +266,14 @@ ApplicationWindow {
                     onClicked: tracks.currentIndex = index
                     onDoubleClicked: if(modelData.exists !== false) studio.openTrack(deckSelect.currentIndex,modelData.path)
                     RowLayout {
-                        anchors.fill:parent; anchors.leftMargin: 6; anchors.rightMargin: 6
-                        Label { text:modelData.name||""; color:"#F1F3F7"; elide:Text.ElideRight; Layout.fillWidth:true }
+                        anchors.fill:parent; anchors.leftMargin: 6; anchors.rightMargin: 6; spacing: 6
+                        Label { text:(modelData.favorite ? "★ " : "") + (modelData.name||""); color:"#F1F3F7"; elide:Text.ElideRight; Layout.fillWidth:true }
                         Label { text:modelData.artist||""; color:"#99acc4"; elide:Text.ElideRight; visible: panel.width >= 580; Layout.preferredWidth:panel.width*0.17 }
                         Label { text:modelData.bpm ? Number(modelData.bpm).toFixed(1)+" BPM" : "—"; color:"#99acc4"; visible:panel.width>=580; Layout.preferredWidth:70 }
                         Label { text:modelData.key||"—"; color:"#99acc4"; visible:panel.width>=700; Layout.preferredWidth:42 }
                         Label { text:modelData.playlist||""; color:"#99acc4"; visible:panel.width>=900; elide:Text.ElideRight; Layout.preferredWidth:110 }
-                        Button { text: "A"; enabled:modelData.exists!==false; onClicked:studio.openTrack(0,modelData.path); Accessible.name:"Load Deck A" }
-                        Button { text: "B"; enabled:modelData.exists!==false; onClicked:studio.openTrack(1,modelData.path); Accessible.name:"Load Deck B" }
+                        Button { text: "A"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:modelData.exists!==false; onClicked:studio.openTrack(0,modelData.path); Accessible.name:"Load Deck A" }
+                        Button { text: "B"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:modelData.exists!==false; onClicked:studio.openTrack(1,modelData.path); Accessible.name:"Load Deck B" }
                     }
                 }
                 Keys.onReturnPressed: if(currentItem && currentItem.modelData.exists!==false) studio.openTrack(deckSelect.currentIndex,currentItem.modelData.path)
@@ -253,7 +285,8 @@ ApplicationWindow {
         id: aboutDialog
         modal: true
         anchors.centerIn: Overlay.overlay
-        width: Math.min(440, appWindow.width - 32)
+        width: Math.min(440, Math.max(240, appWindow.safeWidth - 32))
+        height: Math.min(implicitHeight, Math.max(180, appWindow.safeHeight - 24))
         title: "About PHANTOM"
         standardButtons: Dialog.Close
         background: Rectangle {
@@ -264,11 +297,11 @@ ApplicationWindow {
 
         ColumnLayout {
             width: parent.width
-            spacing: 10
+            spacing: 8
             Image {
                 Layout.alignment: Qt.AlignHCenter
-                Layout.preferredWidth: 168
-                Layout.preferredHeight: 168
+                Layout.preferredWidth: Math.min(156, Math.max(64, appWindow.safeHeight * 0.30))
+                Layout.preferredHeight: Layout.preferredWidth
                 source: "assets/Phantom_Logo.png"
                 fillMode: Image.PreserveAspectFit
                 smooth: true
@@ -347,7 +380,7 @@ ApplicationWindow {
                 popup.bottomMargin: appWindow.mobileBottomInset + 6
                 popup.leftMargin: appWindow.mobileLeftInset + 6
                 popup.rightMargin: appWindow.mobileRightInset + 6
-                visible: appWindow.width < 1140 && !appWindow.remoteController
+                visible: appWindow.safeWidth < 1140 && !appWindow.remoteController
                 Layout.fillWidth: true
                 model: ["DJ","Concert","Stage","Soundcheck","Smart","Diagnostics","Four decks","Phantom Link","Prepare"]
                 currentIndex: appWindow.activeWorkspace
@@ -357,7 +390,7 @@ ApplicationWindow {
                 }
             }
             ToolButton {
-                visible: appWindow.width < 1140
+                visible: appWindow.safeWidth < 1140
                 implicitWidth: 42
                 text: appWindow.linkInfo.state === 4 ? "●" : "↗"
                 highlighted: appWindow.linkInfo.state === 4
@@ -366,7 +399,7 @@ ApplicationWindow {
                 onClicked: appWindow.activeWorkspace = 7
             }
             RowLayout {
-                visible: appWindow.width >= 1140
+                visible: appWindow.safeWidth >= 1140
                 spacing: 6
                 Image {
                     source: "assets/Phantom_Emblem.png"
@@ -382,15 +415,15 @@ ApplicationWindow {
                     font.letterSpacing: 1.8
                 }
             }
-            Button { visible: appWindow.width >= 1140 && !appWindow.remoteController; text: "DJ"; highlighted: appWindow.activeWorkspace === 0; onClicked: { appWindow.activeWorkspace = 0; studio.concertMode = false; studio.stageView = false } }
-            Button { visible: appWindow.width >= 1140 && !appWindow.remoteController; text: "Concert"; highlighted: appWindow.activeWorkspace === 1; onClicked: { appWindow.activeWorkspace = 1; studio.concertMode = true; studio.stageView = false } }
-            Button { visible: appWindow.width >= 1140 && !appWindow.remoteController; text: "Stage"; highlighted: appWindow.activeWorkspace === 2; onClicked: { appWindow.activeWorkspace = 2; studio.concertMode = true; studio.stageView = true } }
-            Button { visible: appWindow.width >= 1140 && !appWindow.remoteController; text: "Soundcheck"; highlighted: appWindow.activeWorkspace === 3; onClicked: appWindow.activeWorkspace = 3 }
-            Button { visible: appWindow.width >= 1140 && !appWindow.remoteController; text: "Smart"; highlighted: appWindow.activeWorkspace === 4; onClicked: appWindow.activeWorkspace = 4 }
-            Button { visible: appWindow.width >= 1140 && !appWindow.remoteController; text: "Diag"; highlighted: appWindow.activeWorkspace === 5; onClicked: appWindow.activeWorkspace = 5 }
-            Button { visible: appWindow.width >= 1140 && !appWindow.remoteController; text: "4 Decks"; highlighted: appWindow.activeWorkspace === 6; onClicked: appWindow.activeWorkspace = 6 }
+            Button { visible: appWindow.safeWidth >= 1140 && !appWindow.remoteController; text: "DJ"; highlighted: appWindow.activeWorkspace === 0; onClicked: { appWindow.activeWorkspace = 0; studio.concertMode = false; studio.stageView = false } }
+            Button { visible: appWindow.safeWidth >= 1140 && !appWindow.remoteController; text: "Concert"; highlighted: appWindow.activeWorkspace === 1; onClicked: { appWindow.activeWorkspace = 1; studio.concertMode = true; studio.stageView = false } }
+            Button { visible: appWindow.safeWidth >= 1140 && !appWindow.remoteController; text: "Stage"; highlighted: appWindow.activeWorkspace === 2; onClicked: { appWindow.activeWorkspace = 2; studio.concertMode = true; studio.stageView = true } }
+            Button { visible: appWindow.safeWidth >= 1140 && !appWindow.remoteController; text: "Soundcheck"; highlighted: appWindow.activeWorkspace === 3; onClicked: appWindow.activeWorkspace = 3 }
+            Button { visible: appWindow.safeWidth >= 1140 && !appWindow.remoteController; text: "Smart"; highlighted: appWindow.activeWorkspace === 4; onClicked: appWindow.activeWorkspace = 4 }
+            Button { visible: appWindow.safeWidth >= 1140 && !appWindow.remoteController; text: "Diag"; highlighted: appWindow.activeWorkspace === 5; onClicked: appWindow.activeWorkspace = 5 }
+            Button { visible: appWindow.safeWidth >= 1140 && !appWindow.remoteController; text: "4 Decks"; highlighted: appWindow.activeWorkspace === 6; onClicked: appWindow.activeWorkspace = 6 }
             Button {
-                visible: appWindow.width >= 1140
+                visible: appWindow.safeWidth >= 1140
                 text: appWindow.linkInfo.state === 4 ? "Link ●" : "Phantom Link"
                 highlighted: appWindow.activeWorkspace === 7 || appWindow.linkInfo.state === 4
                 onClicked: appWindow.activeWorkspace = 7
@@ -398,13 +431,13 @@ ApplicationWindow {
             Item { Layout.fillWidth: true }
 
             Button {
-                visible: appWindow.width >= 680 && !appWindow.remoteController
+                visible: appWindow.safeWidth >= 680 && !appWindow.remoteController
                 text: "MIDI"
                 highlighted: midiPanel.visible
                 onClicked: midiPanel.visible ? midiPanel.close() : midiPanel.open()
             }
             Button {
-                visible: appWindow.width >= 680
+                visible: appWindow.safeWidth >= 680
                 text: "About"
                 onClicked: aboutDialog.open()
             }
@@ -415,7 +448,7 @@ ApplicationWindow {
                 onClicked: studio.emergencyMicMute = !studio.emergencyMicMute
             }
             Button {
-                visible: appWindow.width >= 550 && !appWindow.remoteController
+                visible: appWindow.safeWidth >= 550 && !appWindow.remoteController
                 text: studio.safeMode ? "SAFE: ON" : "SAFE MODE"
                 highlighted: studio.safeMode
                 onClicked: studio.safeMode = !studio.safeMode

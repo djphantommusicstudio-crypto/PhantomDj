@@ -88,7 +88,24 @@ Drawer {
             Button { text: "Scan folder"; visible: Qt.platform.os !== "android"; enabled: !studio.concertMode; onClicked: { studio.setPlatformPickerActive(true); folder.open() } }
             Button { text: "Close"; onClicked: drawer.close() }
         }
-        TextField { id: query; Layout.fillWidth: true; placeholderText: "Title, artist, album, genre or key" }
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 4
+            TextField {
+                id: query
+                Layout.fillWidth: true
+                placeholderText: "Title, artist, album, genre, BPM or key"
+                Accessible.name: "Search library"
+                Keys.onEscapePressed: if(text.length > 0) text = ""; else drawer.close()
+            }
+            Button {
+                visible: query.text.length > 0
+                text: "✕"
+                Layout.preferredWidth: 34
+                Accessible.name: "Clear search"
+                onClicked: query.text = ""
+            }
+        }
         RowLayout {
             CheckBox { id: stars; text: "★"; palette.windowText: "#ffd270" }
             TextField { id: bpm; placeholderText: "Min BPM"; Layout.fillWidth: true; validator: IntValidator { bottom: 0; top: 400 } }
@@ -106,9 +123,10 @@ Drawer {
                 displayText: currentIndex < 0 ? "Smart playlists" : currentText
                 currentIndex: -1
                 onActivated: {
+                    if (currentIndex < 0 || currentIndex >= drawer.rules.length || !drawer.rules[currentIndex].filters) return
                     let r=drawer.rules[currentIndex].filters
-                    query.text=r.query; bpm.text=r.bpm ? String(r.bpm) : ""; energy.text=r.energy ? String(r.energy) : ""
-                    sort.currentIndex=r.sort; stars.checked=r.favorite
+                    query.text=r.query || ""; bpm.text=r.bpm ? String(r.bpm) : ""; energy.text=r.energy ? String(r.energy) : ""
+                    sort.currentIndex=r.sort || 0; stars.checked=!!r.favorite
                 }
             }
             Button { text: "Save filters"; onClicked: saveRule.open() }
@@ -133,16 +151,20 @@ Drawer {
             Layout.fillHeight: true
             Layout.fillWidth: true
             clip: true
-            model: drawer.rows.filter(t => (!stars.checked || t.favorite) &&
-                (!bpm.text || t.bpm >= Number(bpm.text)) &&
-                (!energy.text || t.energy >= Number(energy.text)) &&
-                (sort.currentIndex === 0 || (sort.currentIndex === 1 ? !!t.lastPlayed : t.rating >= 4)) &&
-                [t.name,t.artist,t.album,t.genre,t.key,t.playlist].join(" ").toLowerCase().includes(query.text.toLowerCase()))
-                .sort((a,b) => sort.currentIndex === 1 ? b.lastPlayed-a.lastPlayed : 0)
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            model: {
+                const tokens = query.text.trim().toLowerCase().split(/\s+/).filter(Boolean)
+                return drawer.rows.filter(t => (!stars.checked || t.favorite) &&
+                    (!bpm.text || t.bpm >= Number(bpm.text)) &&
+                    (!energy.text || t.energy >= Number(energy.text)) &&
+                    (sort.currentIndex === 0 || (sort.currentIndex === 1 ? !!t.lastPlayed : t.rating >= 4)) &&
+                    (!tokens.length || tokens.every(tok => [t.name,t.artist,t.album,t.genre,t.key,t.playlist,t.bpm,t.bpm ? Math.round(t.bpm) : ""].join(" ").toLowerCase().includes(tok))))
+                    .sort((a,b) => sort.currentIndex === 1 ? b.lastPlayed-a.lastPlayed : 0)
+            }
             delegate: RowLayout {
                 required property var modelData
                 width: ListView.view.width
-                height: 66
+                height: Qt.platform.os === "android" ? 58 : 54
                 Button {
                     text: modelData.favorite ? "★" : "☆"
                     onClicked: { studio.toggleFavorite(modelData.path); drawer.rows = studio.libraryEntries() }

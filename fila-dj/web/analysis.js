@@ -56,7 +56,7 @@ function computeEnvelopes(channels, mono) {
 
     const s = mono[i]
     sqSum += s * s
-    const a = Math.abs(s)
+    const a = Math.abs(lpSlow[i])
     l += alphaL * (a - l)
     const hp = Math.abs(s - lpFast[i])
     h += alphaH * (hp - h)

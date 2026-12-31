@@ -559,31 +559,101 @@ $('#sample-file').onchange=async e=>{
  }catch(err){notice('Sample failed: '+err.message)}
 }
 
-/* Real 3-Band Spectral Waveform Renderer (Blue Low / Amber Mid / White High) */
+function hexRgb(hex){
+ const n=parseInt(String(hex||'#ffffff').replace('#',''),16)
+ return [(n>>16)&255,(n>>8)&255,n&255]
+}
+const themeRgbCache={}
+function themeRgb(name){
+ if(!themeRgbCache[name]){
+  const p=THEMES[name]||THEMES.electric
+  themeRgbCache[name]={low:hexRgb(p.low),mid:hexRgb(p.mid),high:hexRgb(p.high)}
+ }
+ return themeRgbCache[name]
+}
+
+/* Real 3-Band Spectral Waveform Renderer (Blended Low / Mid / High + HiDPI) */
 function plot(canvas,d,pos,scroll){
  const w=canvas.clientWidth,h=canvas.clientHeight
- if(!w||!d.peaks)return
- if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
- const c=canvas.getContext('2d');c.clearRect(0,0,w,h)
- const len=d.peaks.length,span=scroll?Math.min(1,(12*d.rate/waveZoom)/d.duration):1,start=scroll?pos-span/2:0
- const hasBands=d.low&&d.mid&&d.high
- for(let x=0;x<w;x++){
-  const j=Math.floor((start+x*span/w)*len)
-  if(j<0||j>=len)continue
-  const end=Math.min(len,j+Math.max(1,Math.ceil(len*span/w)))
+ if(!w||!h||!d.peaks||!(d.duration>0))return
+ const dpr=Math.min(2,(typeof window!=='undefined'&&window.devicePixelRatio)||1)
+ const bw=Math.max(1,Math.round(w*dpr)),bh=Math.max(1,Math.round(h*dpr))
+ if(canvas.width!==bw||canvas.height!==bh){canvas.width=bw;canvas.height=bh}
+ const c=canvas.getContext('2d')
+ if(typeof c.setTransform==='function')c.setTransform(dpr,0,0,dpr,0,0)
+ c.clearRect(0,0,w,h)
+ // Keep scrolling seconds-per-pixel consistent across short & long tracks for phase alignment
+ const zoom=Math.max(1,waveZoom),rate=d.rate>0?d.rate:1
+ const span=scroll?((12*rate/zoom)/d.duration):1,start=scroll?pos-span/2:0
+ if(!(span>0))return
+ const len=d.peaks.length,hasBands=Boolean(d.low&&d.mid&&d.high)
+
+ c.globalAlpha=1
+ c.fillStyle='rgba(255,255,255,0.06)'
+ c.fillRect(0,Math.floor(h/2),w,1)
+
+ if(d.loop){
+  const lx1=((d.loop[0]/d.duration-start)/span)*w
+  const lx2=((d.loop[1]/d.duration-start)/span)*w
+  const lw=Math.max(2,lx2-lx1)
+  c.globalAlpha=.18;c.fillStyle='#1685f8';c.fillRect(lx1,0,lw,h)
+  c.globalAlpha=.75;c.fillStyle='#20d8ff';c.fillRect(lx1,0,1.5,h);c.fillRect(lx1+lw-1.5,0,1.5,h)
+ }
+
+ const pal=THEMES[activeTheme]||THEMES.electric
+ const rgb=themeRgb(activeTheme)
+ const playX=scroll?w*0.5:w*pos
+ const binsPerPx=(len*span)/w
+ const cols=Math.ceil(w)
+ for(let x=0;x<cols;x++){
+  const f0=(start+x*span/w)*len
+  const j=Math.floor(f0)
+  if(j>=len)break
+  const end=Math.min(len,Math.max(j+1,Math.ceil(f0+binsPerPx)))
+  if(end<=0)continue
+  const s0=Math.max(0,j)
+  const step=Math.max(1,Math.floor((end-s0)/16))
   let pk=0,lo=0,md=0,hi=0
-  for(let k=j;k<end;k++){
+  for(let k=s0;k<end;k+=step){
    if(d.peaks[k]>pk)pk=d.peaks[k]
    if(hasBands){if(d.low[k]>lo)lo=d.low[k];if(d.mid[k]>md)md=d.mid[k];if(d.high[k]>hi)hi=d.high[k]}
   }
-  c.globalAlpha=scroll||x>=w*pos?1:.4
+  const past=x<playX
+  const baseAlpha=scroll?(past?0.74:0.98):(past?0.38:0.96)
   if(hasBands){
-   const pal=THEMES[activeTheme]
-   if(lo>0.01){const bh=lo*h*0.92;c.fillStyle=pal.low;c.fillRect(x,(h-bh)/2,1,bh)}
-   if(md>0.01){const mh=md*h*0.72;c.fillStyle=pal.mid;c.fillRect(x,(h-mh)/2,1,mh)}
-   if(hi>0.02){const hh=hi*h*0.5;c.fillStyle=pal.high;c.fillRect(x,(h-hh)/2,1,hh)}
-  }else{
-   c.fillStyle=DECK_COLORS[d.id];c.fillRect(x,h*(1-pk)/2,1,pk*h)
+   // Boost mid/high weights slightly to compensate for natural pink-noise spectral roll-off
+   const wLo=lo,wMd=md*1.35,wHi=hi*1.75
+   const sum=wLo+wMd+wHi
+   const env=Math.min(1,Math.max(pk,lo*0.95,md*0.9,hi*0.85))
+   if(env>0.008){
+    let r=rgb.low[0],g=rgb.low[1],b=rgb.low[2]
+    if(sum>0.001){
+     r=Math.round((rgb.low[0]*wLo+rgb.mid[0]*wMd+rgb.high[0]*wHi)/sum)
+     g=Math.round((rgb.low[1]*wLo+rgb.mid[1]*wMd+rgb.high[1]*wHi)/sum)
+     b=Math.round((rgb.low[2]*wLo+rgb.mid[2]*wMd+rgb.high[2]*wHi)/sum)
+    }
+    const bh=Math.max(1.5,env*(h-2)*0.94)
+    c.globalAlpha=baseAlpha
+    c.fillStyle=`rgb(${r},${g},${b})`
+    c.fillRect(x,(h-bh)/2,1,bh)
+    if(md>0.025){
+     const mh=Math.max(1,Math.min(bh*0.82,md*h*0.72))
+     c.globalAlpha=baseAlpha*0.42
+     c.fillStyle=pal.mid
+     c.fillRect(x,(h-mh)/2,1,mh)
+    }
+    if(hi>0.025){
+     const hh=Math.max(1,Math.min(bh*0.58,hi*h*0.52))
+     c.globalAlpha=baseAlpha*0.55
+     c.fillStyle=pal.high
+     c.fillRect(x,(h-hh)/2,1,hh)
+    }
+   }
+  }else if(pk>0.008){
+   const bh=Math.max(1.5,pk*(h-2))
+   c.globalAlpha=baseAlpha
+   c.fillStyle=DECK_COLORS[d.id]
+   c.fillRect(x,(h-bh)/2,1,bh)
   }
  }
  if(d.bpm>0){
@@ -616,12 +686,7 @@ function plot(canvas,d,pos,scroll){
    if(cx>=0&&cx<=w){c.fillStyle=PAD_COLORS[idx%8];c.fillRect(cx,0,2,h*.4)}
   })
  }
- if(d.loop){
-  const lx1=((d.loop[0]/d.duration-start)/span)*w
-  const lx2=((d.loop[1]/d.duration-start)/span)*w
-  c.globalAlpha=.18;c.fillStyle='#1685f8';c.fillRect(lx1,0,Math.max(2,lx2-lx1),h)
- }
- c.globalAlpha=1;c.fillStyle=THEMES[activeTheme].playhead;c.fillRect(scroll?w/2:pos*w,0,2,h)
+ c.globalAlpha=1;c.fillStyle=pal.playhead;c.fillRect(playX-(scroll?1:0),0,2,h)
 }
 
 function graph(d){
@@ -889,7 +954,7 @@ function deck(id,slotSelector,isRight=false){
  overview.onpointerdown=e=>{overview.setPointerCapture(e.pointerId);dragSeek(overview,e)}
  overview.onpointermove=e=>{if(overview.hasPointerCapture(e.pointerId))dragSeek(overview,e)}
  wave.onpointerdown=e=>{if(!d.buffer)return;wave.setPointerCapture(e.pointerId);wave._x=e.clientX;wave._pos=position()}
- wave.onpointermove=e=>{if(wave.hasPointerCapture(e.pointerId)&&d.buffer){const dx=(e.clientX-wave._x)/wave.clientWidth;seek(wave._pos-dx*(12*d.rate/waveZoom))}}
+ wave.onpointermove=e=>{if(wave.hasPointerCapture(e.pointerId)&&d.buffer&&wave.clientWidth>0){const dx=(e.clientX-wave._x)/wave.clientWidth;seek(wave._pos-dx*(12*d.rate/Math.max(1,waveZoom)))}}
 
  const angle=e=>{const r=jog.getBoundingClientRect();return Math.atan2(e.clientY-r.top-r.height/2,e.clientX-r.left-r.width/2)}
  function pitch(v){
@@ -950,6 +1015,10 @@ function deck(id,slotSelector,isRight=false){
  d.draw=()=>{
   if(!d.buffer||(!fourMode&&id>1))return
   const t=position(),frac=t/d.duration
+  if(typeof window!=='undefined'){
+   if(!window.__phantomWaveState)window.__phantomWaveState=[]
+   window.__phantomWaveState[id]={pos:t,duration:d.duration,rate:d.rate,bpm:d.bpm,beatOffset:d.beatOffset||0,playing:!!source,zoom:waveZoom}
+  }
   btn('match').disabled=!d.bpm||!decks[id^1].bpm
   btn('back').disabled=btn('next').disabled=!d.bpm
   btn('loop').disabled=!d.loop&&!d.bpm
