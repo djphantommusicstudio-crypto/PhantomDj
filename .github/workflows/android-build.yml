@@ -56,11 +56,7 @@ jobs:
           python3 -m pip install --upgrade aqtinstall
           python3 -m aqt install-qt linux desktop 6.8.3 linux_gcc_64             --outputdir "$RUNNER_TEMP/Qt"             -m qtmultimedia
           python3 -m aqt install-qt linux android 6.8.3 android_arm64_v8a             --outputdir "$RUNNER_TEMP/Qt"             -m qtmultimedia
-          HOST_QT_CONFIG="$(find "$RUNNER_TEMP/Qt/6.8.3" -type f -path "*/lib/cmake/Qt6/Qt6Config.cmake" ! -path "*/android_*/*" | head -n 1)"
-          test -n "$HOST_QT_CONFIG"
-          HOST_QT_DIR="${HOST_QT_CONFIG%/lib/cmake/Qt6/Qt6Config.cmake}"
-          test -x "$HOST_QT_DIR/bin/moc"
-          echo "QT6_HOST_DIR=$HOST_QT_DIR" >> "$GITHUB_ENV"
+          echo "QT6_HOST_DIR=$RUNNER_TEMP/Qt/6.8.3/gcc_64" >> "$GITHUB_ENV"
           echo "QT6_ANDROID_ARM64_DIR=$RUNNER_TEMP/Qt/6.8.3/android_arm64_v8a" >> "$GITHUB_ENV"
 
       - name: Build arm64-v8a native dependencies
