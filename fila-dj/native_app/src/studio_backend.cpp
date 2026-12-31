@@ -1578,6 +1578,17 @@ double StudioBackend::value(int channelKey) const {
   return mixerValues_[static_cast<std::size_t>(channelKey)];
 }
 
+QString StudioBackend::deckTempoState(int deckIdx,std::size_t frames) const {
+  if(!frames)return QStringLiteral("empty");
+  const auto& meta=deckMeta_[deckIdx];
+  if(hasKnownTempo(meta.smart))return QStringLiteral("known");
+  if(meta.tempoRefinementPending)return QStringLiteral("pending");
+  if(sources_[deckIdx] && frames>Media::chunk && !meta.tempoRefinementDone &&
+      !meta.smart.manualOverride && meta.tempoGeneration==generation_[deckIdx].load())
+    return QStringLiteral("queued");
+  return QStringLiteral("unknown");
+}
+
 QVariantMap StudioBackend::state(int deckIdx) const {
   QVariantMap m;
   if (deckIdx < 0 || deckIdx >= 4) return m;
@@ -1597,6 +1608,7 @@ QVariantMap StudioBackend::state(int deckIdx) const {
   m[QStringLiteral("beatFrame")] = knownBpm ? static_cast<qint64>(meta.smart.beatOffsetSec * 48000.0) : qint64(0);
   m["bpmPending"]=meta.tempoRefinementPending;
   m["bpmKnown"]=knownBpm;
+  m["bpmState"]=deckTempoState(deckIdx,d.frames());
   const bool isReady = d.frames() > 0;
   const auto syncInfo = deckSyncState(deckIdx);
   m[QStringLiteral("ready")] = isReady;
@@ -1666,6 +1678,7 @@ QVariantMap StudioBackend::deckTransportState(int deckIdx) const {
   m[QStringLiteral("beatFrame")] = knownBpm ? static_cast<qint64>(meta.smart.beatOffsetSec * 48000.0) : qint64(0);
   m[QStringLiteral("bpmPending")] = meta.tempoRefinementPending;
   m[QStringLiteral("bpmKnown")] = knownBpm;
+  m[QStringLiteral("bpmState")] = deckTempoState(deckIdx,d.frames());
   m[QStringLiteral("ready")] = isReady;
   m[QStringLiteral("playing")] = isReady && d.playing;
   m[QStringLiteral("decodeStatus")] = int(d.decodeStatus);
@@ -1893,6 +1906,8 @@ QVariantMap StudioBackend::buildLinkDelta() const {
       {"count", static_cast<qint64>(d.frames())},
       {"speed", static_cast<double>(d.rate)},
       {"bpm", knownBpm ? meta.smart.bpm : 0.},
+      {"bpmKnown",knownBpm},{"bpmPending",meta.tempoRefinementPending},
+      {"bpmState",deckTempoState(i,d.frames())},
       {"beatFrame", knownBpm ? static_cast<qint64>(meta.smart.beatOffsetSec * 48000.0) : qint64(0)},
       {"ready", d.frames() > 0},
       {"playing", d.frames() > 0 && d.playing},

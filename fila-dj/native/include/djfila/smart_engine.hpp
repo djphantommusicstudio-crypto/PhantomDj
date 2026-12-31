@@ -32,7 +32,7 @@ struct SmartAnalysisResult {
   std::string trackId;
   std::string name;
   std::string signature;
-  int cacheVersion{4};
+  int cacheVersion{5};
   bool fromCache{false};
   bool manualOverride{false};
 

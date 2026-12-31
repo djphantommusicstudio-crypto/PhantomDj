@@ -380,6 +380,7 @@ private:
   bool ensurePlatformAudioForPlayback();
   void beginBackgroundDeckPlayback();
   void rebuildWaveSummary(int deckIdx);
+  QString deckTempoState(int deckIdx,std::size_t frames) const;
   QVariantMap buildLinkSnapshot() const;
   QVariantMap buildLinkDelta() const;
 

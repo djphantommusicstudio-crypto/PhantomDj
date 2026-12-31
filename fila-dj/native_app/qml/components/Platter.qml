@@ -60,7 +60,7 @@ Item {
 
     readonly property string bpmText: (info && info.bpm > 0)
         ? Number(info.bpm * (info.speed || 1.0)).toFixed(1)
-        : "—.—"
+        : (info && (info.bpmState === "pending" || info.bpmPending) ? "…" : "—.—")
 
     // Outer smooth black touch-vinyl housing
     Item {
@@ -253,7 +253,7 @@ Item {
                 Text {
                     visible: centerLabel.width >= 86
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: "BPM"
+                    text: root.info && root.info.bpmState === "queued" ? "QUEUED" : root.info && (root.info.bpmState === "pending" || root.info.bpmPending) ? "ANALYZING" : "BPM"
                     color: root.labelMuted
                     font.pixelSize: Math.max(6, Math.round(centerLabel.width * 0.095))
                     font.bold: true

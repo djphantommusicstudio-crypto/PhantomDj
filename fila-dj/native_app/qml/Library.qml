@@ -331,7 +331,7 @@ Drawer {
                     Label { Layout.fillWidth: true; elide: Text.ElideRight; color: drawer.tok("textPrimary", "#F1F3F7"); text: (modelData && modelData.name) || "" }
                     Label {
                         Layout.fillWidth: true; elide: Text.ElideRight; color: drawer.tok("textMuted", "#8793A8")
-                        text: modelData ? [modelData.playlist,modelData.artist,modelData.key,modelData.bpm > 0 ? Math.round(modelData.bpm)+" BPM" : "— BPM",modelData.status].filter(Boolean).join(" · ") : ""
+                        text: modelData ? [modelData.playlist,modelData.artist,modelData.key,modelData.bpm > 0 ? Math.round(modelData.bpm)+" BPM" : modelData.bpm !== undefined ? "BPM unknown" : "BPM not analyzed",modelData.status].filter(Boolean).join(" · ") : ""
                     }
                 }
                 ToolButton {

@@ -512,16 +512,23 @@ void testSmartEngineStability() {
     SmartEngine old(legacyPath);
     old.analyzeSync(pulse,pulse,sr,"legacy","Legacy","preview8-legacy",false,180.);
     old.applyManualOverride("legacy",126,"8A",.02);
+    old.analyzeSync(pulse,pulse,sr,"legacy4","Legacy4","preview8-legacy4",false,180.);
+    old.applyManualOverride("legacy4",127,"8A",.02);
+    old.analyzeSync(pulse,pulse,sr,"oldUnknown","OldUnknown","preview8-oldUnknown",false,180.);
   }
   sqlite3* db=nullptr;
   assert(sqlite3_open(legacyPath.c_str(),&db)==SQLITE_OK);
-  assert(sqlite3_exec(db,"UPDATE smart_analysis SET cache_version=2,duration_sec=8;",nullptr,nullptr,nullptr)==SQLITE_OK);
+  assert(sqlite3_exec(db,"UPDATE smart_analysis SET cache_version=2,duration_sec=8 WHERE track_id='legacy'; UPDATE smart_analysis SET cache_version=4 WHERE track_id IN ('legacy4','oldUnknown'); UPDATE smart_analysis SET bpm=0,bpm_conf=0 WHERE track_id='oldUnknown';",nullptr,nullptr,nullptr)==SQLITE_OK);
   assert(sqlite3_close(db)==SQLITE_OK);
   {
     SmartEngine migrated(legacyPath);
     auto old=migrated.analyzeSync(pulse,pulse,sr,"legacy","Legacy","preview8-legacy",false,180.);
     assert(!old.fromCache && old.manualOverride && old.bpm==126. && old.beatOffsetSec==.02);
-    assert(old.durationSec==180. && old.camelot=="8A" && old.cacheVersion==4);
+    assert(old.durationSec==180. && old.camelot=="8A" && old.cacheVersion==5);
+    auto old4=migrated.analyzeSync(pulse,pulse,sr,"legacy4","Legacy4","preview8-legacy4",false,180.);
+    assert(!old4.fromCache && old4.manualOverride && old4.bpm==127.);
+    auto unknown=migrated.analyzeSync(pulse,pulse,sr,"oldUnknown","OldUnknown","preview8-oldUnknown",false,180.);
+    assert(!unknown.fromCache && hasKnownTempo(unknown) && std::abs(unknown.bpm-120.)<1.);
   }
   std::filesystem::remove(legacyPath,ec);
   std::cout<<"[PASS] Smart Engine truthful preview, noise rejection, stereo, and cache parity\n";
@@ -579,6 +586,39 @@ void testOpeningTempoRefinement() {
     for (size_t i=0;i<sustained.size();++i) sustained[i]=float(.3*std::sin(kTwoPi*hz*i/sr));
     assert(SmartEngine::estimateTempo(sustained,sustained,sr).bpm==0.);
   }
+  auto denseRhythm=[](double bpm,double beat,int variant) {
+    constexpr double rate=48000.;
+    std::vector<float> mix(size_t(rate*8));
+    std::mt19937 rng(29);
+    for(size_t i=0;i<mix.size();++i) {
+      const double t=i/rate,period=60./bpm,p=std::fmod(t+.137,period);
+      const double off=std::fmod(t+.137+period*.5,period);
+      const double backing=.26*std::sin(kTwoPi*392*t)+.18*std::sin(kTwoPi*523.25*t)+.13*std::sin(kTwoPi*659.25*t);
+      mix[i]=float(backing+beat*std::exp(-p*32)*std::sin(kTwoPi*65*p));
+      if(variant==1)mix[i]+=float(.06*std::exp(-off*90)*std::sin(kTwoPi*1600*off));
+      if(variant==2)mix[i]+=.025f*(float(rng()>>8)/16777215.f-.5f);
+    }
+    return mix;
+  };
+  // Broadband-only 86e35a7 rejected all fifteen quiet/medium kick mixes.
+  for(double bpm:{65.,92.,105.,128.,174.})for(double amp:{.06,.12,.20})
+    for(int variant=0;variant<3;++variant) {
+      const auto mix=denseRhythm(bpm,amp,variant);
+      const auto estimate=SmartEngine::estimateTempo(mix,mix,sr);
+      assert(std::abs(estimate.bpm-bpm)<1. && estimate.confidence>=.55);
+    }
+  const auto pad=denseRhythm(128.,0.,0);
+  assert(SmartEngine::estimateTempo(pad,pad,sr).bpm==0.);
+  std::vector<float> irregular=pad;
+  const std::array<double,10> hits{.13,.39,.98,1.21,2.82,3.55,4.11,5.78,6.02,7.65};
+  for(size_t i=0;i<irregular.size();++i)for(double start:hits) {
+    const double age=i/sr-start;
+    if(age>=0. && age<.12)irregular[i]+=float(.15*std::exp(-age*32)*std::sin(kTwoPi*65*age));
+  }
+  assert(SmartEngine::estimateTempo(irregular,irregular,sr).bpm==0.);
+  const auto dense=denseRhythm(128.,.12,0);
+  auto denseAnalysis=smart.analyzeSync(dense,dense,sr,"dense","Dense track","preview8-dense",false,20.);
+  assert(hasKnownTempo(denseAnalysis) && std::abs(denseAnalysis.bpm-128.)<1. && !denseAnalysis.manualOverride);
   std::cout<<"[PASS] Tempo octave resistance, real 120, unknown intro, cached refinement and manual precedence\n";
 }
 

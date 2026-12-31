@@ -122,7 +122,7 @@ Rectangle {
         }
     }
     readonly property var emptyTrack: ({mediaRev:0, waveProvisional:false, count:0,
-        frame:0, rate:48000, speed:1, bpm:0, beatFrame:0, playing:false, cues:[],
+        frame:0, rate:48000, speed:1, bpm:0, bpmState:"empty", beatFrame:0, playing:false, cues:[],
         cueMask:0, keyLock:false, pfl:false, loop:false, peak:0, syncState:0, syncLabel:"Off"})
     readonly property var emptyMedia: ({mediaRev:0, name:"", key:"", camelot:"", energy:0,
         wave:"", smallWave:"", cover:"", suggestedCues:[]})
@@ -318,6 +318,17 @@ Rectangle {
         if(i >= 0 && i < 2 && deckAllowed(i)) studio.perform({op:"wheel",id:i,value:frame,bend:bend,drag:drag})
     }
     function deckTrack(i){ return deckSnapshots[i] || emptyTrack }
+    function deckBpmText(t) {
+        if (t && Number(t.bpm) > 0) return (Number(t.bpm) * Number(t.speed || 1)).toFixed(1) + " BPM"
+        if (!t || !t.count) return "— BPM"
+        if (t.bpmState === "pending" || t.bpmPending) return "Analyzing…"
+        if (t.bpmState === "queued") return "BPM queued"
+        return "BPM unknown"
+    }
+    function libraryBpmText(t) {
+        if (t && Number(t.bpm) > 0) return Number(t.bpm).toFixed(1) + " BPM"
+        return t && t.bpm !== undefined ? "BPM unknown" : "BPM not analyzed"
+    }
     function deckMediaFor(i){ return deckMedia[i] || emptyMedia }
     function isSynced(i){ return Number(deckTrack(i).syncState || 0) >= 2 }
     function syncLabel(i){ const st=Number(deckTrack(i).syncState||0); return st===3 ? "PHRASE" : st===2 ? "BEAT" : st===1 ? "BPM" : "SYNC" }
@@ -873,7 +884,8 @@ Rectangle {
                     }
                     Text {
                         anchors.right: d.rightSide ? undefined : parent.right
-                        text: d.track.bpm > 0 ? ((d.track.bpm * d.track.speed).toFixed(1) + " BPM") : "— BPM"
+                        objectName: "phantomDeckBpm" + d.index
+                        text: liveView.deckBpmText(d.track)
                         color: d.ink; font.bold: true; font.pixelSize: 10; font.family: "monospace"
                     }
                 }
@@ -1976,7 +1988,7 @@ Rectangle {
                 delegate: Key {
                     required property var modelData
                     readonly property string itemMeta: modelData ? ("  ·  " +
-                        (modelData.bpm > 0 ? Number(modelData.bpm).toFixed(1) + " BPM" : "— BPM") +
+                        liveView.libraryBpmText(modelData) +
                         (modelData.key ? " · " + liveView.camelotCode(modelData.key) : "")) : ""
                     width: list.width; height: liveView.phone ? 48 : 38
                     text: modelData ? ((modelData.favorite ? "★ " : "") + (modelData.name || "") + itemMeta) : ""

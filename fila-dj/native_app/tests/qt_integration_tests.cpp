@@ -765,7 +765,7 @@ private slots:
     QVERIFY(dir.isValid());
     // Actual file/decoder/SmartEngine/StudioBackend loading, including
     // 44.1 kHz source normalization to the 48 kHz transport clock.
-    auto writeFile=[&](const QString& name,int seconds,double bpm,double intro)->QString {
+    auto writeFile=[&](const QString& name,int seconds,double bpm,double intro,bool dense=false)->QString {
       const auto path=dir.filePath(name);
       QFile file(path);
       if (!file.open(QIODevice::WriteOnly)) return {};
@@ -782,7 +782,9 @@ private slots:
         const double t=double(i)/rate;
         if (!(bpm>0.) || t<intro) continue;
         const double phase=std::fmod(t-intro+.137,60./bpm);
-        const qint16 v=qint16(std::lround(18000.*std::exp(-phase*30)*std::sin(6.283185307179586*60*phase)));
+        const double sample=dense ? .26*std::sin(6.283185307179586*392*t)+.18*std::sin(6.283185307179586*523.25*t)+.13*std::sin(6.283185307179586*659.25*t)+.12*std::exp(-phase*32)*std::sin(6.283185307179586*65*phase)
+            : 18000./32767.*std::exp(-phase*30)*std::sin(6.283185307179586*60*phase);
+        const qint16 v=qint16(std::lround(32767.*sample));
         qToLittleEndian(v,pcm.data()+4*i);qToLittleEndian(v,pcm.data()+4*i+2);
       }
       return file.write(pcm)==pcm.size() ? path : QString();
@@ -790,6 +792,8 @@ private slots:
     const auto longIntro=writeFile("later128.wav",30,128.,11.);
     const auto silent=writeFile("silent.wav",3,0.,0.);
     const auto actual120=writeFile("actual120.wav",8,120.,0.);
+    const auto dense=writeFile("dense128.wav",8,128.,0.,true);
+    QVERIFY(!dense.isEmpty());
     QVERIFY(!longIntro.isEmpty() && !silent.isEmpty() && !actual120.isEmpty());
     auto storage=std::make_unique<djfila::StudioBackend>();
     auto& studio=*storage;
@@ -809,6 +813,24 @@ private slots:
     QCOMPARE(studio.state(1).value("bpm").toDouble(),0.);
     QVERIFY(studio.state(0).value("bpmPending").toBool());
     QVERIFY(!studio.state(0).value("bpmKnown").toBool());
+    QCOMPARE(studio.deckTransportState(0).value("bpmState").toString(),QString("pending"));
+    QCOMPARE(studio.deckTransportState(1).value("bpmState").toString(),QString("unknown"));
+    QQmlApplicationEngine qml;qml.rootContext()->setContextProperty(QStringLiteral("studio"),&studio);
+    qml.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    qml.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+    QVERIFY(!qml.rootObjects().isEmpty());
+    auto* win=qobject_cast<QQuickWindow*>(qml.rootObjects().first());QVERIFY(win);
+    win->setProperty("splashVisible",false);win->setProperty("activeWorkspace",0);win->resize(390,844);win->show();
+    auto findVisual=[](auto&& self,QQuickItem* item,const QString& name)->QQuickItem* {
+      if(!item)return nullptr;if(item->objectName()==name)return item;
+      for(auto* child:item->childItems())if(auto* found=self(self,child,name))return found;
+      return nullptr;
+    };
+    auto* bpmA=findVisual(findVisual,win->contentItem(),QStringLiteral("phantomDeckBpm0"));
+    auto* bpmB=findVisual(findVisual,win->contentItem(),QStringLiteral("phantomDeckBpm1"));
+    QVERIFY(bpmA&&bpmB);
+    QTRY_COMPARE_WITH_TIMEOUT(bpmA->property("text").toString(),QStringLiteral("Analyzing…"),1500);
+    QTRY_COMPARE_WITH_TIMEOUT(bpmB->property("text").toString(),QStringLiteral("BPM unknown"),1500);
     QVERIFY(!studio.halfBpm(0));
     studio.perform({{"id",0},{"op","loop"},{"k",4}});
     QVERIFY(!studio.state(0).value("loop").toBool());
@@ -824,6 +846,7 @@ private slots:
     unblock.release();
     QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("bpmKnown").toBool(),15000);
     QVERIFY(std::abs(studio.state(0).value("bpm").toDouble()-128.)<1.);
+    QCOMPARE(studio.deckTransportState(0).value("bpmState").toString(),QString("known"));
     QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
     QVERIFY(studio.state(0).value("frame").toLongLong()>before);
     QVERIFY(studio.state(0).value("playing").toBool());
@@ -842,6 +865,23 @@ private slots:
     QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),4,15000);
     QVERIFY(studio.state(1).value("bpmKnown").toBool());
     QVERIFY(std::abs(studio.state(1).value("bpm").toDouble()-120.)<1.);
+    QVERIFY(studio.openTrack(1,dense));
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),5,15000);
+    QCOMPARE(studio.deckTransportState(1).value("bpmState").toString(),QString("known"));
+    QVERIFY(std::abs(studio.deckTransportState(1).value("bpm").toDouble()-128.)<1.);
+    QVERIFY(!studio.deckTransportState(1).value("gridConfirmed").toBool());
+    bool found=false;
+    for(const auto& item:studio.libraryEntries()) {
+      const auto row=item.toMap();
+      if(row["path"].toString()==dense){found=true;QVERIFY(std::abs(row["bpm"].toDouble()-128.)<1.);}
+    }
+    QVERIFY(found);
+    QTRY_VERIFY_WITH_TIMEOUT(bpmB->property("text").toString().endsWith(" BPM") &&
+      std::abs(bpmB->property("text").toString().section(' ',0,0).toDouble()-128.)<1.,2000);
+    auto* live=findVisual(findVisual,win->contentItem(),QStringLiteral("phantomOriginalLive"));QVERIFY(live);
+    QVariant label;QVariant unscanned=QVariantMap{{"name","Metadata only"}};
+    QVERIFY(QMetaObject::invokeMethod(live,"libraryBpmText",Q_RETURN_ARG(QVariant,label),Q_ARG(QVariant,unscanned)));
+    QCOMPARE(label.toString(),QStringLiteral("BPM not analyzed"));
   }
 
   void testMusicDiscoveryRescanCancelAndDirectLoad() {

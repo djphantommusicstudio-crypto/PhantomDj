@@ -12,7 +12,7 @@ namespace djfila {
 
 namespace {
 
-constexpr int kSmartCacheVersion = 4;
+constexpr int kSmartCacheVersion = 5;
 
 const std::array<const char*, 12> kNoteNames = {
   "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
@@ -37,7 +37,7 @@ bool parseCamelotCode(const std::string& s, int& num, char& letter) {
   return num >= 1 && num <= 12;
 }
 
-double detectBpmSlice(const float* mono, std::size_t n, double sr, double& beatOffsetOut, double& confidenceOut) {
+double detectBpmEnvelope(const float* mono, std::size_t n, double sr, double& beatOffsetOut, double& confidenceOut) {
   beatOffsetOut = confidenceOut = 0.0;
   if (n < static_cast<std::size_t>(sr * 1.5)) return 0.0;
   const std::size_t hop = std::max<std::size_t>(64, static_cast<std::size_t>(std::round(sr * 0.0125)));
@@ -153,6 +153,30 @@ double detectBpmSlice(const float* mono, std::size_t n, double sr, double& beatO
     }
   }
   return bpm;
+}
+
+// A full-band RMS envelope can hide a regular kick beneath a louder
+// sustained synth/chord. Only when full-band detection is unknown, inspect a
+// low-frequency transient envelope with the same onset, repetition and
+// octave guards. This is analysis-worker work, never the render path.
+double detectBpmSlice(const float* mono,std::size_t n,double sr,double& offset,double& confidence) {
+  const double broadband=detectBpmEnvelope(mono,n,sr,offset,confidence);
+  if(broadband>0.)return broadband;
+  BiquadFilter high,low1,low2;
+  high.setParams(BiquadFilter::Type::HighPass,sr,30.f,.707f);
+  low1.setParams(BiquadFilter::Type::LowPass,sr,150.f,.707f);
+  low2.setParams(BiquadFilter::Type::LowPass,sr,150.f,.707f);
+  std::vector<float> band(n);
+  for(std::size_t i=0;i<n;++i)band[i]=low2.process(low1.process(high.process(mono[i])));
+  double bassOffset=0.,bassConfidence=0.;
+  const double bass=detectBpmEnvelope(band.data(),n,sr,bassOffset,bassConfidence);
+  // A single band is weaker evidence: preserve unknown unless it supplies
+  // a strong periodic rhythm, and never label it as a confirmed beat grid.
+  if(bass>0. && bassConfidence>=0.55) {
+    offset=bassOffset;confidence=std::min(0.72,bassConfidence);return bass;
+  }
+  offset=confidence=0.;
+  return 0.;
 }
 
 double detectKeyMono(const float* mono, std::size_t n, double sr, std::string& keyOut, std::string& camelotOut) {
@@ -298,7 +322,7 @@ bool SmartEngine::loadCached(const std::string& trackId, const std::string& sign
     const int ver = sqlite3_column_int(st, 2);
     const char* sigPtr = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
     const std::string cachedSig = sigPtr ? sigPtr : "";
-    if ((ver == kSmartCacheVersion || (allowLegacyManual && (ver == 2 || ver == 3) && sqlite3_column_int(st,3)!=0)) &&
+    if ((ver == kSmartCacheVersion || (allowLegacyManual && (ver == 2 || ver == 3 || ver == 4) && sqlite3_column_int(st,3)!=0)) &&
         (signature.empty() || cachedSig == signature)) {
       out = SmartAnalysisResult{};
       out.trackId = trackId;
