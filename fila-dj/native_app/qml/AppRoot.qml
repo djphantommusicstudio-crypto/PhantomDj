@@ -11,6 +11,15 @@ ApplicationWindow {
     title: "PHANTOM 0.7.0 — Command the Sound"
     color: "#090B13"
 
+    // Keep disabled controls readable on dark hardware screens; no white-on-white Qt fallback.
+    palette.button: "#1A2030"
+    palette.buttonText: "#E8F0FA"
+    palette.highlight: "#20D8FF"
+    palette.highlightedText: "#090B13"
+    palette.base: "#10151E"
+    palette.text: "#F1F3F7"
+    palette.window: "#090B13"
+
     // Mode: 0 = DJ Mode, 1 = Concert, 2 = Stage, 3 = Soundcheck, 4 = Smart, 5 = Diagnostics, 6 = Four decks, 7 = Phantom Link
     property int activeWorkspace: 0
     property var linkInfo: studio.linkState()
@@ -89,6 +98,7 @@ ApplicationWindow {
     ToolTip { id: notice; timeout: 5000; width: Math.min(420, appWindow.width); x: 8; y: 48 }
 
     header: ToolBar {
+        implicitHeight: 54
         background: Rectangle { color: "#111422"; border.color: "#252B42" }
         RowLayout {
             anchors.fill: parent
@@ -107,6 +117,15 @@ ApplicationWindow {
                     studio.concertMode = currentIndex === 1 || currentIndex === 2
                     studio.stageView = currentIndex === 2
                 }
+            }
+            ToolButton {
+                visible: appWindow.width < 1140
+                implicitWidth: 42
+                text: appWindow.linkInfo.state === 4 ? "●" : "↗"
+                highlighted: appWindow.linkInfo.state === 4
+                ToolTip.visible: hovered
+                ToolTip.text: appWindow.linkInfo.state === 4 ? "Phantom Link connected" : "Open Phantom Link"
+                onClicked: appWindow.activeWorkspace = 7
             }
             RowLayout {
                 visible: appWindow.width >= 1140
