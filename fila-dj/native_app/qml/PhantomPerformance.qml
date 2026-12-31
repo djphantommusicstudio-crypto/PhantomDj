@@ -211,8 +211,8 @@ Item {
 
         ColumnLayout {
             anchors.fill: parent
-            anchors.margins: pane.compact ? 6 : 8
-            spacing: pane.compact ? 5 : 7
+            anchors.margins: pane.compact ? 4 : 8
+            spacing: pane.compact ? 4 : 7
 
             // Track Info Header: Deck Badge + Title + BPM + Key + Elapsed/Remaining
             RowLayout {
@@ -322,6 +322,7 @@ Item {
 
                 Button {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     implicitHeight: 36
                     text: (pane.info && pane.info.playing) ? "PAUSE" : "PLAY"
                     enabled: !!(pane.info && pane.info.ready)
@@ -330,6 +331,7 @@ Item {
                 }
                 Button {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     implicitHeight: 36
                     text: "CUE"
                     enabled: !!(pane.info && pane.info.ready)
@@ -337,6 +339,7 @@ Item {
                 }
                 Button {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     implicitHeight: 36
                     text: root.syncButtonText(pane.info)
                     enabled: !!(pane.info && pane.info.ready)
@@ -345,6 +348,7 @@ Item {
                 }
                 Button {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     implicitHeight: 36
                     text: (pane.info && pane.info.loop) ? "EXIT" : "LOOP 4"
                     enabled: !!(pane.info && pane.info.ready)
@@ -415,6 +419,7 @@ Item {
                     Button {
                         required property int index
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 0
                         implicitHeight: pane.compact ? 30 : 34
                         readonly property bool isSavedCue: pane.padMode === 0 && !!(pane.info && (pane.info.cueMask & (1 << index)))
                         readonly property bool hasSuggestedCue: pane.padMode === 0 && !isSavedCue && !!(pane.info && pane.info.suggestedCues && index < pane.info.suggestedCues.length)
@@ -597,7 +602,8 @@ Item {
             DeckPane {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.preferredWidth: 36
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 40
                 deckId: 0
                 info: root.deckA
                 accent: root.colorA
@@ -607,7 +613,8 @@ Item {
             Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.preferredWidth: 28
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 20
                 radius: 8
                 color: "#080A12"
                 border.color: "#252B42"
@@ -630,7 +637,8 @@ Item {
             DeckPane {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.preferredWidth: 36
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 40
                 deckId: 1
                 info: root.deckB
                 accent: root.colorB
