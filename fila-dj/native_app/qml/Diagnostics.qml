@@ -12,10 +12,11 @@ ScrollView {
     readonly property bool android: Qt.platform.os === "android"
     property var recordingChoices: []
     property string pendingPrivateExport: ""
+    property string deferredPrivateExport: ""
 
     function refreshRecordings() {
         if (!android || !recordingPicker) return
-        var prior = recordingPicker.currentValue
+        var prior = root.deferredPrivateExport || recordingPicker.currentValue
         var choices = [{label: "Browse another WAV…", path: ""}]
         var paths = studio.privateRecordings()
         for (var i = 0; i < paths.length; ++i)
@@ -24,6 +25,7 @@ ScrollView {
         var match = choices.findIndex(function (item) { return item.path === prior })
         // Prefer the newest private stem if no prior valid record exists.
         recordingPicker.currentIndex = match > 0 ? match : (paths.length ? 1 : 0)
+        if (match > 0 && root.deferredPrivateExport === prior) root.deferredPrivateExport = ""
     }
     function processRecording(normalize) {
         if (android && recordingPicker.currentValue) {
@@ -36,8 +38,15 @@ ScrollView {
             source.open()
         }
     }
+    readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
     Component.onCompleted: refreshRecordings()
-    onVisibleChanged: if (visible) refreshRecordings()
+    function refreshView() {
+        root.diag = studio.diagnosticsMap()
+        root.rec = studio.recorderStatus()
+        refreshRecordings()
+    }
+    onVisibleChanged: if (visible && appForeground) refreshView()
+    onAppForegroundChanged: if (appForeground && visible) refreshView()
 
     FileDialog {
         id: source
@@ -76,15 +85,19 @@ ScrollView {
         function onExportResult(message) {
             root.exporting=false
             result.text=message
-            root.refreshRecordings()
+            if (root.visible && root.appForeground) root.refreshRecordings()
         }
         function onRecordingExportReady(path) {
-            root.refreshRecordings()
-            if (!root.visible) {
+            // A long export can finish after leaving Diagnostics/the app.
+            // Keep the durable private result and select it on re-entry; never
+            // surprise the user with an Android picker from the background.
+            if (!root.visible || !root.appForeground) {
+                root.deferredPrivateExport=path
                 root.exporting=false
-                result.text="Private recording retained. Select it to export."
+                result.text="Private recording retained. Select Save WAV copy to export."
                 return
             }
+            root.refreshRecordings()
             root.pendingPrivateExport=path
             root.exporting=true
             studio.setPlatformPickerActive(true)
@@ -93,7 +106,7 @@ ScrollView {
     }
 
     Timer {
-        interval: 250; running: root.visible; repeat: true
+        interval: 250; running: root.visible && root.appForeground; repeat: true
         onTriggered: {
             root.diag = studio.diagnosticsMap()
             var wasRecording = root.rec.active

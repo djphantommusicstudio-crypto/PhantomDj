@@ -15,6 +15,8 @@ ScrollView {
     property var lat: studio.linkLatencyMetrics()
     property var remoteLib: studio.linkRemoteLibrary()
 
+    readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+
     function refreshAll() {
         root.st = studio.linkState()
         root.pairing = studio.linkPairingInfo()
@@ -24,17 +26,20 @@ ScrollView {
         root.pending = studio.linkPendingApprovals()
         root.lat = studio.linkLatencyMetrics()
         root.remoteLib = studio.linkRemoteLibrary()
-        qrCanvas.requestPaint()
+        qrCanvas.safeRequestPaint()
     }
+
+    onVisibleChanged: if (visible && appForeground) refreshAll()
+    onAppForegroundChanged: if (visible && appForeground) refreshAll()
 
     Connections {
         target: studio
-        function onLinkUpdated() { root.refreshAll() }
+        function onLinkUpdated() { if (root.visible && root.appForeground) root.refreshAll() }
     }
 
     Timer {
         interval: 1000
-        running: root.visible && (root.st.role === "host" || root.st.role === "client")
+        running: root.visible && root.appForeground && (root.st.role === "host" || root.st.role === "client")
         repeat: true
         onTriggered: root.refreshAll()
     }
@@ -183,8 +188,17 @@ ScrollView {
                             id: qrCanvas
                             anchors.fill: parent
                             anchors.margins: 6
+                            function safeRequestPaint() {
+                                if (root.visible && visible && available && width >= 1 && height >= 1 && root.appForeground) requestPaint()
+                            }
+                            onWidthChanged: safeRequestPaint()
+                            onHeightChanged: safeRequestPaint()
+                            onVisibleChanged: if (visible) safeRequestPaint()
+                            onAvailableChanged: if (available) safeRequestPaint()
                             onPaint: {
+                                if (!root.appForeground || !visible || width < 1 || height < 1) return
                                 var ctx = getContext("2d")
+                                if (!ctx) return
                                 ctx.fillStyle = "#ffffff"
                                 ctx.fillRect(0, 0, width, height)
                                 var sz = root.pairing.qrSize || 0

@@ -34,7 +34,7 @@
         android:extractNativeLibs="true">
         <activity
             android:name="org.filadj.studio.PhantomActivity"
-            android:configChanges="orientation|uiMode|screenLayout|screenSize|smallestScreenSize|layoutDirection|locale|fontScale|keyboard|keyboardHidden|navigation|mcc|mnc|density"
+            android:configChanges="orientation|uiMode|screenLayout|screenSize|smallestScreenSize|layoutDirection|locale|fontScale|fontWeightAdjustment|colorMode|touchscreen|keyboard|keyboardHidden|navigation|mcc|mnc|density"
             android:launchMode="singleTop"
             android:screenOrientation="unspecified"
             android:exported="true">

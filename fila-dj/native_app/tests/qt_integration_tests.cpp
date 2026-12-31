@@ -932,6 +932,120 @@ private slots:
     QVERIFY2(warnings.isEmpty(), "Expected zero QML load warnings/errors");
   }
 
+  void testTempoNotificationsCoalesceWithoutLosingRate() {
+    auto studioStorage=std::make_unique<djfila::StudioBackend>();
+    auto& studio=*studioStorage;
+    QVERIFY(studio.loadDemoTracks());
+    studio.perform({{"id",0},{"op","play"},{"value",1}});
+    QVERIFY(studio.state(0).value("playing").toBool());
+
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"),&studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine,&QQmlApplicationEngine::warnings,this,[&](const QList<QQmlError>& w) { warnings.append(w); });
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+    QVERIFY(!engine.rootObjects().isEmpty());
+    auto* window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+    window->resize(844,390);
+    QTest::qWait(1100);
+    const auto findVisual=[](auto&& self,QQuickItem* item,const QString& name)->QQuickItem* {
+      if (!item) return nullptr;
+      if (item->objectName()==name) return item;
+      for (auto* child:item->childItems()) if (auto* found=self(self,child,name)) return found;
+      return nullptr;
+    };
+    auto* concert=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomConcertMode"));
+    auto* matrix=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomOutputMatrix"));
+    QVERIFY(concert && matrix);
+    auto* input=findVisual(findVisual,concert,QStringLiteral("phantomConcertInputSelector"));
+    auto* output=findVisual(findVisual,matrix,QStringLiteral("phantomOutputSelector"));
+    QVERIFY(input && output);
+    QVERIFY(!concert->isVisible());
+    QVERIFY(!matrix->isVisible());
+    QSignalSpy changed(&studio,&djfila::StudioBackend::changed);
+    QSignalSpy concertCaps(concert,SIGNAL(hwCapsChanged()));
+    QSignalSpy matrixCaps(matrix,SIGNAL(hardwareChanged()));
+    QSignalSpy inputModels(input,SIGNAL(modelChanged()));
+    QSignalSpy outputModels(output,SIGNAL(modelChanged()));
+    QVERIFY(changed.isValid() && concertCaps.isValid() && matrixCaps.isValid() &&
+            inputModels.isValid() && outputModels.isValid());
+
+    // Old path performed 2,048 synchronous changed() deliveries here, one
+    // for each raw drag event, including hidden audio-device ComboBox churn.
+    // This path must notify once at the tail, without delaying engine controls.
+    for (int i=0;i<2048;++i)
+      studio.perform({{"id",0},{"op","tempo"},{"value",0.5+(i%151)*0.01}});
+    studio.perform({{"id",0},{"op","tempo"},{"value",1.291}});
+    QCOMPARE(changed.count(),0);
+    QVERIFY(std::abs(studio.state(0).value("speed").toDouble()-1.291)<1e-5);
+    QTRY_COMPARE_WITH_TIMEOUT(changed.count(),1,1000);
+    QCOMPARE(concertCaps.count(),0);
+    QCOMPARE(matrixCaps.count(),0);
+    QCOMPARE(inputModels.count(),0);
+    QCOMPARE(outputModels.count(),0);
+
+    // Discrete edits retain their synchronous signal semantics even during a burst.
+    studio.perform({{"id",0},{"op","tempo"},{"value",0.8}});
+    studio.perform({{"id",0},{"op","filter"},{"value",0.2}});
+    QCOMPARE(changed.count(),2);
+    QTRY_COMPARE_WITH_TIMEOUT(changed.count(),3,1000);
+
+    // Verify the same coalescing when actual transport ownership is active,
+    // not merely when performing a cold control edit.
+    auto& io=studio.audioIo();
+    io.startStream(256,2,48000,djfila::DevicePcm::Int16,2048);
+    io.setRealtimeActive(true);
+    changed.clear();
+    studio.perform({{"id",1},{"op","play"},{"value",1}});
+    changed.clear();
+    QByteArray packet(2048*4,0);
+    const qint64 start=studio.state(0).value("frame").toLongLong();
+    for (int burst=0;burst<6;++burst) {
+      for (int i=0;i<256;++i)
+        studio.perform({{"id",0},{"op","tempo"},{"value",0.5+(i%151)*0.01}});
+      studio.perform({{"id",0},{"op","tempo"},{"value",1.291}});
+      QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
+      QTRY_VERIFY_WITH_TIMEOUT(changed.count()>=burst+1,1000);
+    }
+    QVERIFY(changed.count()<=6);
+    QCOMPARE(io.rejectedControls(),quint64(0));
+    QVERIFY(std::abs(studio.state(0).value("speed").toDouble()-1.291)<1e-5);
+    QVERIFY(studio.state(0).value("playing").toBool());
+    QVERIFY(studio.state(1).value("playing").toBool());
+    QVERIFY(studio.state(0).value("frame").toLongLong()>start);
+    io.setRealtimeActive(false);
+    io.stopStream();
+
+    // Hidden workspaces receive no unrelated hardware/model refreshes.
+    QCOMPARE(concertCaps.count(),0);
+    QCOMPARE(matrixCaps.count(),0);
+    QCOMPARE(inputModels.count(),0);
+    QCOMPARE(outputModels.count(),0);
+
+    // Re-entering a workspace refreshes current state, but does not rebuild
+    // its unchanged device model on each subsequent changed() notification.
+    window->setProperty("activeWorkspace",1);
+    QTRY_VERIFY_WITH_TIMEOUT(concert->isVisible() && concertCaps.count()>0,1000);
+    const auto concertBefore=concertCaps.count();
+    studio.perform({{"id",0},{"op","tempo"},{"value",1.0}});
+    QTRY_VERIFY_WITH_TIMEOUT(concertCaps.count()>concertBefore,1000);
+    QCOMPARE(inputModels.count(),0);
+    window->setProperty("activeWorkspace",5);
+    QTRY_VERIFY_WITH_TIMEOUT(matrix->isVisible() && matrixCaps.count()>0,1000);
+    const auto matrixBefore=matrixCaps.count();
+    const auto hiddenConcertBefore=concertCaps.count();
+    studio.perform({{"id",0},{"op","tempo"},{"value",1.1}});
+    QTRY_VERIFY_WITH_TIMEOUT(matrixCaps.count()>matrixBefore,1000);
+    QCOMPARE(concertCaps.count(),hiddenConcertBefore);
+    QCOMPARE(outputModels.count(),0);
+    if (!warnings.isEmpty()) for (const auto& w:warnings) qWarning() << "QML warning:" << w.toString();
+    QVERIFY2(warnings.isEmpty(),"Unexpected QML warnings during tempo notification test");
+    qInfo() << "Tempo notification pressure: 2049 raw edits -> 1 changed delivery;"
+                " 6 transport bursts -> at most 6 deliveries; hidden hardware/model refreshes -> 0";
+  }
+
   void testLockFreeLiveEditsAndSoundboardAndScenes() {
     {
       auto studioStorage = std::make_unique<djfila::StudioBackend>();
@@ -1437,6 +1551,512 @@ private slots:
     }
     QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings during dual-deck streamed waveform rendering");
   }
+
+  void testHubTempoTouchWhileStreaming() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // Real, long-enough PCM WAV fixtures exercise progressive media rather
+    // than a preloaded demo buffer. No copyrighted music or actual device needed.
+    auto writeWave = [](const QString& path, double frequency) {
+      QFile f(path);
+      if (!f.open(QIODevice::WriteOnly)) return false;
+      constexpr int rate = 48000, seconds = 45, frames = rate * seconds;
+      constexpr quint32 bytes = frames * 4;
+      QDataStream s(&f);
+      s.setByteOrder(QDataStream::LittleEndian);
+      s.writeRawData("RIFF", 4);
+      s << quint32(36 + bytes);
+      s.writeRawData("WAVEfmt ", 8);
+      s << quint32(16) << quint16(1) << quint16(2) << quint32(rate)
+        << quint32(rate * 4) << quint16(4) << quint16(16);
+      s.writeRawData("data", 4);
+      s << bytes;
+      QByteArray pcm(bytes, 0);
+      for (int i = 0; i < frames; ++i) {
+        const qint16 sample = static_cast<qint16>(std::lround(12000 * std::sin(
+            6.283185307179586 * frequency * i / rate)));
+        qToLittleEndian(sample, pcm.data() + i * 4);
+        qToLittleEndian(sample, pcm.data() + i * 4 + 2);
+      }
+      return f.write(pcm) == pcm.size();
+    };
+    const auto a = dir.filePath("tempo_a.wav"), b = dir.filePath("tempo_b.wav");
+    QVERIFY(writeWave(a, 110.0));
+    QVERIFY(writeWave(b, 183.0));
+    auto storage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *storage;
+    QSignalSpy loaded(&studio, &djfila::StudioBackend::loaded);
+    QVERIFY(studio.openTrack(0, a));
+    QVERIFY(studio.openTrack(1, b));
+    QTRY_VERIFY_WITH_TIMEOUT(loaded.count() >= 2, 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0).value("smallWave").toString().isEmpty() &&
+                             !studio.state(1).value("smallWave").toString().isEmpty(), 15000);
+
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+      warnings.append(w);
+    });
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath("AppRoot.qml")));
+    QVERIFY(!engine.rootObjects().isEmpty());
+    auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+    auto findVisual = [](auto&& self, QQuickItem* item, const QString& name) -> QQuickItem* {
+      if (!item) return nullptr;
+      if (item->objectName() == name) return item;
+      for (auto* child : item->childItems())
+        if (auto* found = self(self, child, name)) return found;
+      return nullptr;
+    };
+    auto findItem = [&](const QString& name) { return findVisual(findVisual, window->contentItem(), name); };
+    auto* live = findItem("phantomOriginalLive");
+    auto* hubButton = findItem("phantomMixerHubButton");
+    auto* wave = findItem("phantomWaveA");
+    QVERIFY(live && hubButton && wave);
+    QVERIFY(live->setProperty("touchMixer", true));
+    window->resize(390, 844);
+    QTest::qWait(1100);
+    auto* touch = QTest::createTouchDevice();
+    auto tap = [&](QQuickItem* item) {
+      const auto p = item->mapToScene(item->boundingRect().center()).toPoint();
+      QTest::touchEvent(window, touch).press(0, p, window);
+      QTest::touchEvent(window, touch).release(0, p, window);
+    };
+    tap(hubButton);
+    QTRY_VERIFY_WITH_TIMEOUT(live->property("hubOpen").toBool(), 1500);
+    QTRY_VERIFY_WITH_TIMEOUT(findItem("phantomTempoA") != nullptr, 1500);
+    QVERIFY(!wave->isVisible()); // Opaque mobile hub must not draw the covered detail wave.
+
+    // Seek near a progressive Media chunk boundary before starting the render owner.
+    for (int d : {0, 1}) studio.perform({{"id",d},{"op","seek"},{"value",7.5 / 45.0}});
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("frame").toLongLong() > 7 * 48000 &&
+                             studio.state(1).value("frame").toLongLong() > 7 * 48000, 1500);
+    QTest::qWait(200);
+    studio.perform({{"id",0},{"op","play"},{"value",1}});
+    studio.perform({{"id",1},{"op","play"},{"value",1}});
+    QVERIFY(studio.state(0).value("playing").toBool() && studio.state(1).value("playing").toBool());
+    auto& io = studio.audioIo();
+    io.startStream(256, 2, 48000, djfila::DevicePcm::Int16, 2048);
+    io.setRealtimeActive(true);
+    struct StreamGuard {
+      djfila::EngineAudioIoDevice& io;
+      ~StreamGuard() { io.setRealtimeActive(false); io.stopStream(); }
+    } streamGuard{io};
+    std::atomic<int> validBlocks{0}, shortBlocks{0}, silentBlocks{0};
+    std::jthread audio([&](std::stop_token stop) {
+      QByteArray block(2048 * 2 * sizeof(qint16), 0);
+      while (!stop.stop_requested()) {
+        if (io.pullTransport(block.data(), block.size()) == block.size()) {
+          int peak = 0;
+          for (int j = 0; j < 4096; ++j) {
+            const int sample = qFromLittleEndian<qint16>(block.constData() + j * 2);
+            peak = std::max(peak, std::abs(sample));
+          }
+          if (peak < 4) ++silentBlocks;
+          ++validBlocks;
+        } else ++shortBlocks;
+        std::this_thread::sleep_for(std::chrono::milliseconds(42));
+      }
+    });
+    const auto startA = studio.state(0).value("frame").toLongLong();
+    const auto startB = studio.state(1).value("frame").toLongLong();
+    const auto rejectsBefore = studio.diagnosticsMap().value("controlQueueRejected").toULongLong();
+    for (const QSize size : {QSize(390,844), QSize(844,390)}) {
+      window->resize(size);
+      QTest::qWait(120);
+      const bool portrait = size.height() > size.width();
+      // Vertical swipe beginning on the fader itself must scroll without
+      // changing its value. Release and return to the top for horizontal tests.
+      auto* scroll = findItem("phantomTouchMixerScroll");
+      auto* scrollFader = findItem(portrait ? "phantomTempoB" : "phantomTempoA");
+      if (portrait) {
+        auto* tab = findItem("phantomMixerDeckB");
+        QVERIFY(tab && tab->isVisible());
+        tap(tab);
+      }
+      QVERIFY(scroll && scrollFader && scrollFader->isVisible());
+      const int scrollDeck = portrait ? 1 : 0;
+      const double previousRate = studio.state(scrollDeck).value("speed").toDouble();
+      const QPoint swipeStart = scrollFader->mapToScene(scrollFader->boundingRect().center()).toPoint();
+      QTest::touchEvent(window, touch).press(0, swipeStart, window);
+      for (int n = 1; n <= 10; ++n) {
+        QTest::touchEvent(window, touch).move(0, swipeStart - QPoint(0, n * 9), window);
+        QTest::qWait(10);
+      }
+      QTest::touchEvent(window, touch).release(0, swipeStart - QPoint(0,90), window);
+      QTRY_VERIFY_WITH_TIMEOUT(scroll->property("contentY").toDouble() > 15.0, 1500);
+      QVERIFY(std::abs(studio.state(scrollDeck).value("speed").toDouble() - previousRate) < 0.015);
+      QVERIFY(QMetaObject::invokeMethod(scroll, "cancelFlick"));
+      scroll->setProperty("contentY", 0);
+      QTest::qWait(100);
+      for (int lockDeck : {-1, 0, 1}) {
+        for (int d : {0, 1})
+          studio.perform({{"id",d},{"op","keyLock"},{"value",d == lockDeck ? 1 : 0}});
+        for (int d : {0, 1}) {
+          const QString name = d == 0 ? "phantomTempoA" : "phantomTempoB";
+          if (portrait) {
+            auto* tab = findItem(d == 0 ? "phantomMixerDeckA" : "phantomMixerDeckB");
+            QVERIFY(tab && tab->isVisible());
+            tap(tab);
+          }
+          auto* fader = findItem(name);
+          QVERIFY(fader);
+          QTRY_VERIFY_WITH_TIMEOUT(fader->isVisible() && fader->isEnabled(), 1500);
+          const auto scene = fader->mapRectToScene(fader->boundingRect());
+          QVERIFY(QRectF(QPointF{}, QSizeF(size)).adjusted(-1,-1,1,1).contains(scene));
+          auto at = [&](double target) {
+            const double x = 11.0 + (fader->width() - 22.0) * (target - 0.5) / 1.5;
+            return fader->mapToScene(QPointF(x, fader->height() - 16)).toPoint();
+          };
+          QTest::touchEvent(window, touch).press(0, at(0.5), window);
+          QTest::touchEvent(window, touch).release(0, at(0.5), window);
+          QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(d).value("speed").toDouble() - 0.5) < 0.025, 2000);
+          QTest::touchEvent(window, touch).press(0, at(0.5), window);
+          for (int n = 0; n <= 40; ++n) {
+            QTest::touchEvent(window, touch).move(0, at(0.5 + 1.5 * n / 40.0), window);
+            QTest::qWait(8);
+          }
+          for (int n = 0; n <= 20; ++n) {
+            QTest::touchEvent(window, touch).move(0, at(2.0 - 0.75 * n / 20.0), window);
+            QTest::qWait(8);
+          }
+          QTest::touchEvent(window, touch).release(0, at(1.25), window);
+          QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(d).value("speed").toDouble() - 1.25) < 0.025, 2000);
+          QTRY_VERIFY_WITH_TIMEOUT(std::abs(fader->property("shown").toDouble() - 1.25) < 0.025, 2000);
+          QTRY_VERIFY_WITH_TIMEOUT(!fader->property("awaiting").toBool(), 1000);
+          QVERIFY(!fader->property("dragging").toBool());
+          QVERIFY(studio.state(0).value("playing").toBool() && studio.state(1).value("playing").toBool());
+        }
+      }
+    }
+    // Rotate while touching: old coordinates must not enqueue further tempo
+    // changes after cancellation. Closing re-enables detailed waveform painting.
+    auto* fader = findItem("phantomTempoA");
+    QVERIFY(fader && fader->isVisible());
+    const QPoint point = fader->mapToScene(fader->boundingRect().center()).toPoint();
+    QTest::touchEvent(window, touch).press(0, point, window);
+    QTest::touchEvent(window, touch).move(0, point + QPoint(30,0), window);
+    QTRY_VERIFY_WITH_TIMEOUT(fader->property("dragging").toBool(), 500);
+    window->resize(390,844);
+    QTRY_VERIFY_WITH_TIMEOUT(!fader->property("dragging").toBool(), 500);
+    QTest::touchEvent(window, touch).release(0, point, window);
+    tap(hubButton);
+    QTRY_VERIFY_WITH_TIMEOUT(!live->property("hubOpen").toBool() && wave->isVisible(), 1500);
+    audio.request_stop();
+    audio.join();
+    QVERIFY(validBlocks.load() > 40);
+    QCOMPARE(shortBlocks.load(), 0);
+    QVERIFY(silentBlocks.load() < validBlocks.load() / 10);
+    QCOMPARE(studio.diagnosticsMap().value("controlQueueRejected").toULongLong(), rejectsBefore);
+    QVERIFY(studio.state(0).value("frame").toLongLong() > startA + 4096);
+    QVERIFY(studio.state(1).value("frame").toLongLong() > startB + 4096);
+    for (const auto& w : warnings) qWarning() << "QML warning:" << w.toString();
+    QVERIFY2(warnings.isEmpty(), "Mobile hub must not generate QML warnings");
+  }
+
+  void testUiStabilityStressRotationReloadDialogs() {
+    // Deterministic stress test reproducing P0 UI/lifecycle crash surfaces:
+    // two decks playing while rapidly rotating with changing insets, rapidly replacing tracks
+    // (including superseded async loads), searching/scrolling libraries, switching across all
+    // workspaces, opening/closing dialogs/drawers/popups/hub, triggering Back navigation, and
+    // hiding/showing the window before clean teardown.
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    auto writeToneWav = [&](const QString& name, double freqHz) {
+      const QString path = temp.filePath(name);
+      const uint32_t sampleRate = 48000;
+      // Keep the source alive throughout UI animations and CI scheduler delays.
+      // A 4s fixture could reach natural EOF before the hide/show assertion.
+      const uint32_t frames = sampleRate * 45;
+      const uint32_t dataBytes = frames * 4;
+      QFile f(path);
+      if (!f.open(QIODevice::WriteOnly)) return QString();
+      auto u16 = [&](uint16_t v) {
+        char b[2] = {char(v & 0xff), char((v >> 8) & 0xff)};
+        f.write(b, 2);
+      };
+      auto u32 = [&](uint32_t v) {
+        char b[4] = {char(v & 0xff), char((v >> 8) & 0xff), char((v >> 16) & 0xff), char((v >> 24) & 0xff)};
+        f.write(b, 4);
+      };
+      f.write("RIFF", 4); u32(36 + dataBytes); f.write("WAVEfmt ", 8);
+      u32(16); u16(1); u16(2); u32(sampleRate); u32(sampleRate * 4); u16(4); u16(16);
+      f.write("data", 4); u32(dataBytes);
+      QByteArray pcm;
+      pcm.resize(static_cast<qsizetype>(dataBytes));
+      auto* dst = reinterpret_cast<int16_t*>(pcm.data());
+      for (uint32_t i = 0; i < frames; ++i) {
+        const double t = double(i) / double(sampleRate);
+        const int16_t s = static_cast<int16_t>(std::lround(std::sin(2.0 * 3.14159265358979323846 * freqHz * t) * 18000.0));
+        dst[2 * i] = s;
+        dst[2 * i + 1] = s;
+      }
+      if (f.write(pcm) != pcm.size()) return QString();
+      f.close();
+      return path;
+    };
+
+    const QString trackA1 = writeToneWav(QStringLiteral("Alpha_House_124.wav"), 220.0);
+    const QString trackA2 = writeToneWav(QStringLiteral("Beta_Techno_128.wav"), 277.18);
+    const QString trackB1 = writeToneWav(QStringLiteral("Gamma_Groove_124.wav"), 329.63);
+    const QString trackB2 = writeToneWav(QStringLiteral("Delta_Break_126.wav"), 440.0);
+    QVERIFY(!trackA1.isEmpty() && !trackA2.isEmpty() && !trackB1.isEmpty() && !trackB2.isEmpty());
+
+    auto studioStorage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *studioStorage;
+    // Negative plugin slot indices must fail cleanly without unsigned wrap-around.
+    QVERIFY(!studio.micMovePlugin(0, -1, 0));
+    QVERIFY(!studio.micMovePlugin(0, 0, -1));
+    QVERIFY(!studio.micRemovePlugin(0, -1));
+    studio.micSetPluginBypass(0, -1, true);
+
+    QSignalSpy loadedSpy(&studio, &djfila::StudioBackend::loaded);
+    QVERIFY(studio.openTrack(0, trackA1));
+    QVERIFY(studio.openTrack(1, trackB1));
+    QTRY_VERIFY_WITH_TIMEOUT(loadedSpy.count() >= 2, 15000);
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 1}});
+    QVERIFY(studio.state(0).value(QStringLiteral("playing")).toBool());
+    QVERIFY(studio.state(1).value(QStringLiteral("playing")).toBool());
+
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+      warnings.append(w);
+    });
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+    QVERIFY(!engine.rootObjects().isEmpty());
+    auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+    window->setProperty("splashVisible", false);
+
+    auto findVisual = [](auto&& self, QQuickItem* root, const QString& name) -> QQuickItem* {
+      if (!root) return nullptr;
+      if (root->objectName() == name) return root;
+      for (auto* child : root->childItems()) {
+        if (auto* found = self(self, child, name)) return found;
+      }
+      return nullptr;
+    };
+    auto* live = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomOriginalLive"));
+    auto* studioMenu = window->findChild<QObject*>(QStringLiteral("phantomStudioMenu"));
+    auto* libraryDrawer = window->findChild<QObject*>(QStringLiteral("phantomLibraryDrawer"));
+    auto* midiDrawer = window->findChild<QObject*>(QStringLiteral("phantomMidiDrawer"));
+    auto* aboutDialog = window->findChild<QObject*>(QStringLiteral("phantomAboutDialog"));
+    auto* expandedPlatter = window->findChild<QObject*>(QStringLiteral("phantomExpandedPlatter"));
+    auto* liveLibraryPopup = window->findChild<QObject*>(QStringLiteral("phantomLiveLibraryPopup"));
+    QVERIFY(live && studioMenu && libraryDrawer && midiDrawer && aboutDialog && expandedPlatter && liveLibraryPopup);
+
+    // Continuous realtime audio-pull thread running throughout the entire UI stress sequence.
+    auto& io = studio.audioIo();
+    io.startStream(256, 2);
+    io.setRealtimeActive(true);
+    std::atomic<bool> stopAudio{false};
+    std::atomic<int> blocksPulled{0};
+    std::atomic<int> nonFinite{0};
+    std::thread audioPull([&] {
+      while (!stopAudio.load(std::memory_order_relaxed)) {
+        const QByteArray blk = io.read(256 * 2 * sizeof(float));
+        if (blk.size() == static_cast<qsizetype>(256 * 2 * sizeof(float))) {
+          const auto* f = reinterpret_cast<const float*>(blk.constData());
+          for (int i = 0; i < 512; ++i) {
+            if (!std::isfinite(f[i])) ++nonFinite;
+          }
+          ++blocksPulled;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      }
+    });
+    // Always stop the render owner before the backend on assertion failure.
+    struct PullGuard {
+      djfila::EngineAudioIoDevice& io;
+      std::atomic<bool>& stop;
+      std::thread& worker;
+      bool done = false;
+      void finish() {
+        if (done) return;
+        done = true;
+        stop.store(true, std::memory_order_relaxed);
+        if (worker.joinable()) worker.join();
+        io.setRealtimeActive(false);
+        io.stopStream();
+      }
+      ~PullGuard() { finish(); }
+    } pullGuard{io, stopAudio, audioPull};
+
+    // 1. Rapid portrait/landscape/short-wide rotations with changing insets while both decks play.
+    const QList<QSize> sizes = {
+      QSize(390, 844), QSize(844, 390), QSize(360, 640), QSize(920, 420), QSize(1200, 780),
+      QSize(390, 844), QSize(844, 390), QSize(1200, 780)
+    };
+    const QList<QVariantMap> insetsList = {
+      {{"top", 38}, {"bottom", 24}, {"left", 0}, {"right", 0}},
+      {{"top", 0}, {"bottom", 20}, {"left", 42}, {"right", 24}},
+      {{"top", 28}, {"bottom", 18}, {"left", 0}, {"right", 0}},
+      {{"top", 0}, {"bottom", 0}, {"left", 0}, {"right", 0}}
+    };
+    for (int i = 0; i < sizes.size(); ++i) {
+      window->setProperty("platformInsets", insetsList[i % insetsList.size()]);
+      window->resize(sizes[i]);
+      live->setProperty("zoom", (i % 4) == 0 ? 1 : (1 << (i % 4)));
+      QTest::qWait(35);
+    }
+    window->setProperty("platformInsets", QVariantMap{{"top", 0}, {"bottom", 0}, {"left", 0}, {"right", 0}});
+    live->setProperty("zoom", 1);
+
+    // 2. Rapid superseded track replacements on Deck A while Deck B keeps playing, then Deck B while A plays.
+    const int beforeReloads = loadedSpy.count();
+    QVERIFY(studio.openTrack(0, trackA2));
+    QVERIFY(studio.openTrack(0, trackA1));
+    QVERIFY(studio.openTrack(0, trackA2)); // Supersedes earlier queued loads via atomic generation_[0]
+    QTRY_VERIFY_WITH_TIMEOUT(loadedSpy.count() > beforeReloads, 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value(QStringLiteral("name")).toString().contains(QStringLiteral("Beta_Techno")), 15000);
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value(QStringLiteral("playing")).toBool() &&
+                             studio.state(1).value(QStringLiteral("playing")).toBool(), 1500);
+
+    const int beforeReloadB = loadedSpy.count();
+    QVERIFY(studio.openTrack(1, trackB2));
+    QVERIFY(studio.openTrack(1, trackB1));
+    QVERIFY(studio.openTrack(1, trackB2));
+    QTRY_VERIFY_WITH_TIMEOUT(loadedSpy.count() > beforeReloadB, 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(1).value(QStringLiteral("name")).toString().contains(QStringLiteral("Delta_Break")), 15000);
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 1}});
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value(QStringLiteral("playing")).toBool() &&
+                             studio.state(1).value(QStringLiteral("playing")).toBool(), 1500);
+
+    // 3. Rapid workspace switching (0..8) with live playback and rotation.
+    for (int ws : {1, 2, 3, 4, 5, 6, 7, 8, 0, 5, 6, 8, 0}) {
+      window->setProperty("activeWorkspace", ws);
+      if (ws == 6 || ws == 8) window->resize(ws == 6 ? QSize(390, 844) : QSize(1200, 780));
+      QTest::qWait(35);
+    }
+    QVERIFY(studio.state(0).value(QStringLiteral("playing")).toBool());
+    QVERIFY(studio.state(1).value(QStringLiteral("playing")).toBool());
+
+    // 4. Rapid search & scroll churn in Library drawer and docked PrepareLibrary.
+    window->resize(1200, 780);
+    window->setProperty("activeWorkspace", 0);
+    window->setProperty("desktopLibraryOpen", true);
+    QTest::qWait(60);
+    auto* prepareTracks = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomPrepareTracks"));
+    auto* prepareSearch = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomPrepareSearch"));
+    QVERIFY(prepareTracks && prepareSearch);
+    for (const QString& q : {QStringLiteral("Beta"), QStringLiteral("124"), QStringLiteral("Delta"), QStringLiteral("zzz_nomatch"), QString()}) {
+      prepareSearch->setProperty("text", q);
+      QTest::qWait(20);
+      prepareTracks->setProperty("contentY", q.isEmpty() ? 0.0 : 24.0);
+    }
+    for (int iter = 0; iter < 4; ++iter) {
+      QVERIFY(QMetaObject::invokeMethod(libraryDrawer, "open"));
+      QTRY_VERIFY_WITH_TIMEOUT(libraryDrawer->property("opened").toBool(), 1500);
+      QTest::qWait(25);
+      QVERIFY(QMetaObject::invokeMethod(libraryDrawer, "close"));
+      QTRY_VERIFY_WITH_TIMEOUT(!libraryDrawer->property("visible").toBool(), 1500);
+    }
+    window->setProperty("desktopLibraryOpen", false);
+
+    // 5. Repeated dialog/popup/hub open/close churn + deterministic Back navigation dismissal.
+    for (int round = 0; round < 3; ++round) {
+      live->setProperty("hubOpen", true);
+      live->setProperty("big", round % 2);
+      QVERIFY(QMetaObject::invokeMethod(expandedPlatter, "open"));
+      QVERIFY(QMetaObject::invokeMethod(liveLibraryPopup, "open"));
+      QVERIFY(QMetaObject::invokeMethod(studioMenu, "open"));
+      QVERIFY(QMetaObject::invokeMethod(midiDrawer, "open"));
+      QVERIFY(QMetaObject::invokeMethod(aboutDialog, "open"));
+      QTRY_VERIFY_WITH_TIMEOUT(midiDrawer->property("opened").toBool(), 1500);
+      QTest::qWait(20);
+
+      // Dismiss stack in order via AppRoot.handleBackNavigation().
+      bool handled = false;
+      int steps = 0;
+      do {
+        QVariant ret;
+        QVERIFY(QMetaObject::invokeMethod(window, "handleBackNavigation", Q_RETURN_ARG(QVariant, ret)));
+        handled = ret.toBool();
+        if (handled) {
+          ++steps;
+          if (!midiDrawer->property("opened").toBool() && midiDrawer->property("visible").toBool()) {
+            QTRY_VERIFY_WITH_TIMEOUT(!midiDrawer->property("visible").toBool(), 1500);
+          }
+          QTest::qWait(15);
+        }
+      } while (handled && steps < 12);
+      QVERIFY(!handled);
+      QVERIFY(steps >= 6 && steps <= 8);
+      QVERIFY(!aboutDialog->property("visible").toBool());
+      QVERIFY(!studioMenu->property("visible").toBool());
+      QVERIFY(!midiDrawer->property("visible").toBool());
+      QVERIFY(!liveLibraryPopup->property("visible").toBool());
+      QVERIFY(!expandedPlatter->property("visible").toBool());
+      QVERIFY(!live->property("hubOpen").toBool());
+    }
+
+    // Back from non-DJ workspace returns cleanly to workspace 0.
+    window->setProperty("activeWorkspace", 5);
+    QTest::qWait(40);
+    QVariant backFromWs;
+    QVERIFY(QMetaObject::invokeMethod(window, "handleBackNavigation", Q_RETURN_ARG(QVariant, backFromWs)));
+    QVERIFY(backFromWs.toBool());
+    QCOMPARE(window->property("activeWorkspace").toInt(), 0);
+
+    // 6. Window hide/show lifecycle while audio continues playing. Assert
+    // preconditions independently, then advancement in BOTH phases.
+    auto frameNow = [&](int d) { return studio.state(d).value(QStringLiteral("frame")).toLongLong(); };
+    auto playingNow = [&](int d) { return studio.state(d).value(QStringLiteral("playing")).toBool(); };
+    auto hasHeadroom = [&](int d) {
+      const auto s = studio.state(d);
+      return s.value(QStringLiteral("count")).toLongLong() - s.value(QStringLiteral("frame")).toLongLong()
+          > 2 * s.value(QStringLiteral("rate")).toLongLong();
+    };
+    auto transportSummary = [&] {
+      QStringList fields;
+      for (int d : {0, 1}) {
+        const auto s = studio.state(d);
+        fields << QStringLiteral("%1 frame=%2/%3 playing=%4 buffering=%5 decodeFailed=%6")
+            .arg(d).arg(s.value("frame").toLongLong()).arg(s.value("count").toLongLong())
+            .arg(s.value("playing").toBool()).arg(s.value("buffering").toBool())
+            .arg(s.value("decodeFailed").toBool());
+      }
+      return fields.join(QStringLiteral("; "));
+    };
+    qInfo().noquote() << "UI lifecycle before hide:" << transportSummary();
+    QVERIFY2(playingNow(0) && playingNow(1), qPrintable(transportSummary()));
+    QVERIFY2(hasHeadroom(0) && hasHeadroom(1), qPrintable(transportSummary()));
+    const qint64 frameBeforeA = frameNow(0), frameBeforeB = frameNow(1);
+    QTRY_VERIFY_WITH_TIMEOUT(frameNow(0) > frameBeforeA && frameNow(1) > frameBeforeB, 1500);
+    const qint64 frameA0 = frameNow(0), frameB0 = frameNow(1);
+
+    window->hide();
+    QTRY_VERIFY_WITH_TIMEOUT(!window->isVisible(), 500);
+    QTRY_VERIFY_WITH_TIMEOUT(playingNow(0) && playingNow(1) &&
+                             frameNow(0) > frameA0 && frameNow(1) > frameB0, 1500);
+    const qint64 hiddenA = frameNow(0), hiddenB = frameNow(1);
+    qInfo().noquote() << "UI lifecycle while hidden:" << transportSummary();
+
+    window->show();
+    QTRY_VERIFY_WITH_TIMEOUT(window->isVisible(), 500);
+    QTRY_VERIFY_WITH_TIMEOUT(playingNow(0) && playingNow(1) &&
+                             frameNow(0) > hiddenA && frameNow(1) > hiddenB, 1500);
+    const qint64 frameA1 = frameNow(0), frameB1 = frameNow(1);
+    qInfo().noquote() << "UI lifecycle after show:" << transportSummary();
+    pullGuard.finish();
+
+    QVERIFY(blocksPulled.load() > 20);
+    QCOMPARE(nonFinite.load(), 0);
+    QVERIFY(frameA1 > frameA0);
+    QVERIFY(frameB1 > frameB0);
+    if (!warnings.isEmpty()) {
+      for (const auto& w : warnings) qWarning() << "QML warning:" << w.toString();
+    }
+    QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings during UI crash & stability stress test");
+  }
+
 };
 
 QTEST_MAIN(DjFilaQtIntegrationTests)

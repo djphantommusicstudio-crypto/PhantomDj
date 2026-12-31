@@ -4,6 +4,7 @@ import QtQuick.Layouts
 
 ScrollView {
     id: root
+    objectName: "phantomConcertMode"
     contentWidth: availableWidth
     property int activeMic: 0
     property bool liveInput: false
@@ -18,8 +19,23 @@ ScrollView {
     }
     PluginEditor { id: editor }
     property var meters: ({})
+    readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+    function refreshView() {
+        root.liveInput = studio.micConnected()
+        root.rackModel = studio.micRackSlots(root.activeMic)
+        root.sceneList = studio.concertScenes()
+        root.refreshHardware()
+    }
+    onVisibleChanged: {
+        if (visible && appForeground) refreshView()
+        else if (!visible) {
+            if (confirmInput && confirmInput.visible) confirmInput.close()
+            if (editor && editor.visible) editor.close()
+        }
+    }
+    onAppForegroundChanged: if (appForeground && visible) refreshView()
     Timer {
-        interval: 80; running: root.visible; repeat: true
+        interval: 80; running: root.visible && root.appForeground; repeat: true
         onTriggered: {
             let m = studio.micMeters()
             if (m.input !== undefined) root.meters = m
@@ -28,14 +44,20 @@ ScrollView {
     property var rackModel: studio.micRackSlots(activeMic)
     property var sceneList: studio.concertScenes()
     property var hwCaps: studio.hardwareCapsMap()
+    function refreshHardware() {
+        root.hwCaps = studio.hardwareCapsMap()
+        if (!root.liveInput && input) {
+            const names = studio.inputDevices()
+            // Deck gestures and re-entry must not rebuild an unchanged model.
+            if (!input.model || names.join("\u001f") !== input.model.join("\u001f"))
+                input.model = names
+        }
+    }
 
     Connections {
         target: studio
-        function onConcertUpdated() { root.liveInput=studio.micConnected(); root.rackModel = studio.micRackSlots(root.activeMic); root.sceneList = studio.concertScenes() }
-        function onChanged() {
-            root.hwCaps = studio.hardwareCapsMap()
-            if (!root.liveInput) input.model = studio.inputDevices()
-        }
+        function onConcertUpdated() { if (root.visible && root.appForeground) { root.liveInput=studio.micConnected(); root.rackModel = studio.micRackSlots(root.activeMic); root.sceneList = studio.concertScenes() } }
+        function onChanged() { if (root.visible && root.appForeground) root.refreshHardware() }
     }
 
     GridLayout {
@@ -56,7 +78,7 @@ ScrollView {
                 anchors.fill: parent; anchors.margins: 12; spacing: 8
                 Label { text: "NATIVE MICROPHONE MIXER"; color: "#7dd3fc"; font.bold: true }
                 RowLayout {
-                    ComboBox { id: input; Layout.fillWidth: true; enabled: !root.liveInput; model: studio.inputDevices() }
+                    ComboBox { id: input; objectName: "phantomConcertInputSelector"; Layout.fillWidth: true; enabled: !root.liveInput; model: studio.inputDevices() }
                     Button {
                         enabled: root.liveInput || input.count > 0
                         text: root.liveInput ? "Disconnect" : "Mic → Master"
@@ -89,7 +111,10 @@ ScrollView {
                     enabled: !root.liveInput
                     Layout.fillWidth: true
                     model: studio.micPresets()
-                    onActivated: studio.applyMicPreset(root.activeMic, currentText)
+                    onActivated: {
+                        if (editor.visible) editor.close()
+                        if (currentText) studio.applyMicPreset(root.activeMic, currentText)
+                    }
                 }
                 RowLayout {
                     Label { text: "Gain"; color: "#9ba8bc" }
@@ -137,7 +162,7 @@ ScrollView {
                     }
                     Button {
                         text: "+ Add"
-                        onClicked: studio.micAddPlugin(root.activeMic, pluginPicker.currentValue)
+                        onClicked: if (pluginPicker.currentValue) studio.micAddPlugin(root.activeMic, pluginPicker.currentValue)
                     }
                 }
                 Repeater {
@@ -152,10 +177,10 @@ ScrollView {
                             text: modelData.name + " · " + modelData.latency + " smp"
                             onClicked: editor.show(root.activeMic,index,modelData.name)
                         }
-                        Button { text: "▲"; enabled: !root.liveInput && index > 0; onClicked: studio.micMovePlugin(root.activeMic, index, index - 1) }
-                        Button { text: "▼"; enabled: !root.liveInput && index + 1 < root.rackModel.length; onClicked: studio.micMovePlugin(root.activeMic, index, index + 1) }
+                        Button { text: "▲"; enabled: !root.liveInput && index > 0; onClicked: { if (editor.visible) editor.close(); studio.micMovePlugin(root.activeMic, index, index - 1) } }
+                        Button { text: "▼"; enabled: !root.liveInput && index + 1 < root.rackModel.length; onClicked: { if (editor.visible) editor.close(); studio.micMovePlugin(root.activeMic, index, index + 1) } }
                         Button { text: modelData.bypass ? "Off" : "On"; highlighted: !modelData.bypass; onClicked: studio.micSetPluginBypass(root.activeMic, index, !modelData.bypass) }
-                        Button { enabled: !root.liveInput; text: "✕"; onClicked: studio.micRemovePlugin(root.activeMic, index) }
+                        Button { enabled: !root.liveInput; text: "✕"; onClicked: { if (editor.visible) editor.close(); studio.micRemovePlugin(root.activeMic, index) } }
                     }
                 }
             }
@@ -215,8 +240,8 @@ ScrollView {
                 RowLayout {
                     visible: root.sceneList.length > 0
                     ComboBox { id: sceneBox; Layout.fillWidth: true; model: root.sceneList }
-                    Button { text: "Recall"; onClicked: studio.recallConcertScene(sceneBox.currentText) }
-                    Button { text: "✕"; onClicked: studio.deleteConcertScene(sceneBox.currentText) }
+                    Button { text: "Recall"; onClicked: if (sceneBox.currentText) studio.recallConcertScene(sceneBox.currentText) }
+                    Button { text: "✕"; onClicked: if (sceneBox.currentText) studio.deleteConcertScene(sceneBox.currentText) }
                 }
             }
         }

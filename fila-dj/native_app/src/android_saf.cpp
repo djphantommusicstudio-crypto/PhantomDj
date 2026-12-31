@@ -206,27 +206,14 @@ QVariantMap PlatformAudioSession::windowInsets() {
       "org/filadj/studio/PhantomBridge", "windowInsets", "()J");
   const auto packed = static_cast<quint64>(insets);
   const auto windows = QGuiApplication::topLevelWindows();
-  const qreal dpr = windows.isEmpty() ? 1.0 : qMax(qreal(1.0), windows.first()->devicePixelRatio());
+  const QWindow* firstWindow = windows.isEmpty() ? nullptr : windows.first();
+  const qreal dpr = firstWindow ? qMax(qreal(1.0), firstWindow->devicePixelRatio()) : 1.0;
   result["left"] = qCeil(qreal((packed >> 48) & 0xffff) / dpr);
   result["top"] = qCeil(qreal((packed >> 32) & 0xffff) / dpr);
   result["right"] = qCeil(qreal((packed >> 16) & 0xffff) / dpr);
   result["bottom"] = qCeil(qreal(packed & 0xffff) / dpr);
 #endif
   return result;
-}
-
-QString PlatformAudioSession::previousExitReason(qint64 pid,qint64 started) {
-#ifdef Q_OS_ANDROID
-  if (pid<=0 || pid>2147483647 || started<=0) return {};
-  const auto reason=QJniObject::callStaticObjectMethod(
-      "org/filadj/studio/PhantomBridge","previousExitReason","(IJ)Ljava/lang/String;",
-      static_cast<jint>(pid),static_cast<jlong>(started));
-  return reason.isValid() ? reason.toString() : QString();
-#else
-  Q_UNUSED(pid);
-  Q_UNUSED(started);
-  return {};
-#endif
 }
 
 bool PlatformAudioSession::isAndroidPlatform() noexcept {

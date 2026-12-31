@@ -7,7 +7,12 @@ Drawer {
     property var rows: []
     property var rules: []
     property var plays: []
-    onOpened: { rows=studio.libraryEntries(); rules=studio.smartPlaylists() }
+    onOpened: { rows=studio.libraryEntries(); rules=studio.smartPlaylists(); mixButton.text=studio.automix() ? "Take over mix" : "Automix this list on A / B" }
+    onClosed: {
+        if (history.visible) history.close()
+        if (saveRule.visible) saveRule.close()
+        if (edit.visible) edit.close()
+    }
     Dialog {
         id: saveRule
         title: "Save current filters"
@@ -36,16 +41,16 @@ Drawer {
                 Layout.fillWidth: true; Layout.fillHeight: true; clip: true; model: drawer.plays
                 delegate: ItemDelegate {
                     required property var modelData
-                    width: ListView.view.width
-                    text: new Date(modelData.time).toLocaleString()+"  ·  "+modelData.name
-                    onClicked: if (studio.openTrack(deck.currentIndex,modelData.path)) { history.close(); drawer.close() }
+                    width: ListView.view ? ListView.view.width : 0
+                    text: modelData ? (new Date(modelData.time || 0).toLocaleString()+"  ·  "+(modelData.name || "")) : ""
+                    onClicked: if (modelData && modelData.path && deck.currentIndex >= 0 && deck.currentIndex < deck.count && studio.openTrack(deck.currentIndex,modelData.path)) { history.close(); drawer.close() }
                 }
             }
         }
     }
     Connections {
         target: studio
-        function onCatalogChanged() { drawer.rows = studio.libraryEntries() }
+        function onCatalogChanged() { if (drawer.opened) drawer.rows = studio.libraryEntries() }
     }
     Dialog {
         id: edit
@@ -143,7 +148,7 @@ Drawer {
             }
             Connections {
                 target: studio
-                function onChanged() { mixButton.text=studio.automix() ? "Take over mix" : "Automix this list on A / B" }
+                function onChanged() { if (drawer.opened) mixButton.text=studio.automix() ? "Take over mix" : "Automix this list on A / B" }
             }
         }
         ListView {
@@ -154,38 +159,41 @@ Drawer {
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
             model: {
                 const tokens = query.text.trim().toLowerCase().split(/\s+/).filter(Boolean)
-                return drawer.rows.filter(t => (!stars.checked || t.favorite) &&
-                    (!bpm.text || t.bpm >= Number(bpm.text)) &&
-                    (!energy.text || t.energy >= Number(energy.text)) &&
-                    (sort.currentIndex === 0 || (sort.currentIndex === 1 ? !!t.lastPlayed : t.rating >= 4)) &&
+                const minBpm = bpm.text.trim().length > 0 ? Number(bpm.text) : NaN
+                const minEnergy = energy.text.trim().length > 0 ? Number(energy.text) : NaN
+                return (drawer.rows || []).filter(t => t && (!stars.checked || t.favorite) &&
+                    (!Number.isFinite(minBpm) || Number(t.bpm || 0) >= minBpm) &&
+                    (!Number.isFinite(minEnergy) || Number(t.energy || 0) >= minEnergy) &&
+                    (sort.currentIndex <= 0 || (sort.currentIndex === 1 ? !!t.lastPlayed : Number(t.rating || 0) >= 4)) &&
                     (!tokens.length || tokens.every(tok => [t.name,t.artist,t.album,t.genre,t.key,t.playlist,t.bpm,t.bpm ? Math.round(t.bpm) : ""].join(" ").toLowerCase().includes(tok))))
-                    .sort((a,b) => sort.currentIndex === 1 ? b.lastPlayed-a.lastPlayed : 0)
+                    .sort((a,b) => sort.currentIndex === 1 ? ((Number(b.lastPlayed) || 0) - (Number(a.lastPlayed) || 0)) : 0)
             }
             delegate: RowLayout {
                 required property var modelData
-                width: ListView.view.width
+                width: ListView.view ? ListView.view.width : 0
                 height: Qt.platform.os === "android" ? 58 : 54
                 Button {
-                    text: modelData.favorite ? "★" : "☆"
-                    onClicked: { studio.toggleFavorite(modelData.path); drawer.rows = studio.libraryEntries() }
+                    text: modelData && modelData.favorite ? "★" : "☆"
+                    onClicked: if (modelData && modelData.path) { studio.toggleFavorite(modelData.path); drawer.rows = studio.libraryEntries() }
                 }
                 Image {
-                    source: modelData.cover || ""
+                    source: (modelData && modelData.cover) || ""
                     visible: status === Image.Ready && drawer.width > 420
                     Layout.preferredWidth: 44; Layout.preferredHeight: 44
+                    sourceSize.width: 96; sourceSize.height: 96
                     fillMode: Image.PreserveAspectCrop; asynchronous: true
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
-                    Label { Layout.fillWidth: true; elide: Text.ElideRight; color: "white"; text: modelData.name }
+                    Label { Layout.fillWidth: true; elide: Text.ElideRight; color: "white"; text: (modelData && modelData.name) || "" }
                     Label {
                         Layout.fillWidth: true; elide: Text.ElideRight; color: "#99acc4"
-                        text: [modelData.playlist,modelData.artist,modelData.key,modelData.bpm ? Math.round(modelData.bpm)+" BPM" : "",modelData.status].filter(Boolean).join(" · ")
+                        text: modelData ? [modelData.playlist,modelData.artist,modelData.key,modelData.bpm ? Math.round(modelData.bpm)+" BPM" : "",modelData.status].filter(Boolean).join(" · ") : ""
                     }
                 }
                 ToolButton {
                     text: "⋯"; palette.buttonText: "#20d8ff"
-                    onClicked: {
+                    onClicked: if (modelData && modelData.path) {
                         edit.path = modelData.path
                         playlist.text = modelData.playlist || ""
                         rating.value = modelData.rating || 0
@@ -193,13 +201,13 @@ Drawer {
                     }
                 }
                 Button {
-                    text: modelData.exists ? "Load" : "Locate"
-                    onClicked: {
+                    text: modelData && modelData.exists ? "Load" : "Locate"
+                    onClicked: if (modelData && modelData.path) {
                         if (!modelData.exists) {
                             replacement.oldPath=modelData.path
                             studio.setPlatformPickerActive(true)
                             replacement.open()
-                        } else if (studio.openTrack(deck.currentIndex,modelData.path)) drawer.close()
+                        } else if (deck.currentIndex >= 0 && deck.currentIndex < deck.count && studio.openTrack(deck.currentIndex,modelData.path)) drawer.close()
                     }
                 }
             }

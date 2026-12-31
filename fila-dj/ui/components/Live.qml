@@ -12,7 +12,8 @@ Rectangle {
 
     objectName: "phantomOriginalLive"
     property var audioHardware: studio.hardwareCapsMap()
-    Connections { target: studio; function onChanged() { liveView.audioHardware = studio.hardwareCapsMap() } }
+    readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+    Connections { target: studio; function onChanged() { if (liveView.visible && liveView.appForeground) liveView.audioHardware = studio.hardwareCapsMap() } }
     property var session: studio.linkState()
     property var remoteState: ({})
     property bool remote: session.role === "client"
@@ -20,6 +21,13 @@ Rectangle {
     readonly property bool mixerAllowed: ready && (!remote || !!session.allowMixer)
     readonly property bool libraryAllowed: ready && (!remote || !!session.allowLibrary)
     readonly property bool phone: Qt.platform.os === "android"
+    // Writable only to let desktop regression tests exercise the Android controls.
+    property bool touchMixer: phone
+    property int mixerGestureEpoch: 0
+    onPortraitChanged: mixerGestureEpoch++
+    onHubOpenChanged: mixerGestureEpoch++
+    onReadyChanged: mixerGestureEpoch++
+    onMixerAllowedChanged: mixerGestureEpoch++
     readonly property var emptyTrack: ({name:"", key:"", wave:"", smallWave:"", cover:"", count:0,
         frame:0, rate:48000, speed:1, bpm:0, beatFrame:0, playing:false, cues:[],
         cueMask:0, keyLock:false, pfl:false, loop:false, peak:0, syncState:0, syncLabel:"Off"})
@@ -29,7 +37,20 @@ Rectangle {
     property var deckSnapshots: [emptyTrack, emptyTrack]
     property int stateTick: 0
     // Match the native engine's deck ownership, not the obsolete assignment=19 constant.
-    function deckAllowed(i){ return ready && (!remote || !!(Number(session.deckMask) & (1 << i))) }
+    function deckAllowed(i){ return i >= 0 && i < 4 && ready && (!remote || !!(Number(session.deckMask) & (1 << i))) }
+    function closeTopOverlay() {
+        if (rename.visible) { rename.close(); return true }
+        if (library.visible) { library.close(); return true }
+        if (expanded.visible) { expanded.close(); return true }
+        if (hubOpen) { hubOpen = false; return true }
+        return false
+    }
+    function closeAllPopups() {
+        if (rename.visible) rename.close()
+        if (library.visible) library.close()
+        if (expanded.visible) expanded.close()
+        hubOpen = false
+    }
     function refreshState(){
         if(!strips || !cross || !library) return
         liveView.session = studio.linkState()
@@ -61,7 +82,7 @@ Rectangle {
     readonly property int platterSize: portrait ? Math.round(Math.min(width * 0.42, midH * 0.55))
         : Math.round(Math.min(midH - 4, width * 0.232))
     readonly property int waveX: portrait ? 6 : meterW + platterSize + 14
-    readonly property int waveW: portrait ? width - 12 : Math.max(80, width - 2 * waveX)
+    readonly property int waveW: portrait ? Math.max(1, width - 12) : Math.max(80, width - 2 * waveX)
     readonly property int waveH: portrait ? Math.max(44, midH - platterSize - 8) : midH
     readonly property int wheelY: portrait ? midY + waveH + 5 : midY
     readonly property int wheelH: portrait ? platterSize : midH
@@ -81,7 +102,7 @@ Rectangle {
         studio.perform({id:i,op:op,k:k,value:v})
     }
     function sendWheel(i,frame,bend,drag){
-        if(deckAllowed(i)) studio.perform({op:"wheel",id:i,value:frame,bend:bend,drag:drag})
+        if(i >= 0 && i < 2 && deckAllowed(i)) studio.perform({op:"wheel",id:i,value:frame,bend:bend,drag:drag})
     }
     function deckTrack(i){ return deckSnapshots[i] || emptyTrack }
     function isSynced(i){ return Number(deckTrack(i).syncState || 0) >= 2 }
@@ -100,14 +121,21 @@ Rectangle {
     }
 
     Timer {
-        interval: 30; running: liveView.visible; repeat: true
+        interval: 30; running: liveView.visible && liveView.appForeground; repeat: true
         onTriggered: liveView.refreshState()
     }
     Component.onCompleted: refreshState()
-    onVisibleChanged: if (visible) refreshState()
+    onVisibleChanged: {
+        if (visible && appForeground) { liveView.audioHardware = studio.hardwareCapsMap(); refreshState() }
+        else mixerGestureEpoch++
+    }
+    onAppForegroundChanged: {
+        if (appForeground && visible) { liveView.audioHardware = studio.hardwareCapsMap(); refreshState() }
+        else mixerGestureEpoch++
+    }
     Connections {
         target: studio
-        function onLinkUpdated() { if(liveView.visible) liveView.refreshState() }
+        function onLinkUpdated() { if(liveView.visible && liveView.appForeground) liveView.refreshState() }
         function onLinkRemoteLibraryUpdated() {
             if(library.opened && liveView.remote && liveView.libraryAllowed) library.rows = studio.linkRemoteLibrary()
         }
@@ -157,14 +185,20 @@ Rectangle {
             return [t.count, frameKey, t.rate, t.speed, t.bpm, t.beatFrame,
                     t.loop, t.start, t.end, String(t.cues || ""), liveView.zoom, overview].join("|")
         }
-        onPaintKeyChanged: requestPaint()
-        onWaveSamplesChanged: requestPaint()
-        onVisibleChanged: if(visible) requestPaint()
-        onWidthChanged: requestPaint()
-        onHeightChanged: requestPaint()
+        function safeRequestPaint() {
+            if (liveView.visible && visible && available && width >= 1 && height >= 1 && liveView.appForeground) requestPaint()
+        }
+        onPaintKeyChanged: safeRequestPaint()
+        onWaveSamplesChanged: safeRequestPaint()
+        onVisibleChanged: if(visible) safeRequestPaint()
+        onAvailableChanged: if(available) safeRequestPaint()
+        onWidthChanged: safeRequestPaint()
+        onHeightChanged: safeRequestPaint()
         onPaint: {
-            if(width <= 0 || height <= 0) return
-            let c = getContext("2d"), t = dataNow
+            if(!liveView.appForeground || !visible || width < 1 || height < 1) return
+            let c = getContext("2d")
+            if(!c) return
+            let t = dataNow
             c.fillStyle = overview ? "#0b1018" : "#090d14"
             c.fillRect(0, 0, width, height)
             if(!t || !t.count || !waveSamples || !t.rate || !(t.speed > 0)) {
@@ -192,19 +226,21 @@ Rectangle {
 
             if(!overview && t.bpm > 0){
                 let beat = t.rate * 60 / t.bpm
-                let bf = t.beatFrame || 0
-                let first = Math.ceil((start - bf) / beat)
-                c.font = "bold 9px monospace"
-                for(let n = first; bf + n * beat < start + span; n++){
-                    let pos = bf + n * beat
-                    if(pos < 0) continue
-                    let x = px(pos)
-                    let downbeat = ((n % 4) + 4) % 4 === 0
-                    c.fillStyle = downbeat ? "#4b5d75" : "#1f2937"
-                    c.fillRect(x, 0, downbeat ? 1.5 : 1, height)
-                    if(downbeat && height >= 48){
-                        c.fillStyle = "#8ca0ba"
-                        c.fillText(String(Math.floor(n/4) + 1), x + 3, 10)
+                if(beat >= 100 && isFinite(beat)){
+                    let bf = t.beatFrame || 0
+                    let first = Math.ceil((start - bf) / beat)
+                    c.font = "bold 9px monospace"
+                    for(let n = first, drawn = 0; bf + n * beat < start + span && drawn < 512; n++, drawn++){
+                        let pos = bf + n * beat
+                        if(pos < 0) continue
+                        let x = px(pos)
+                        let downbeat = ((n % 4) + 4) % 4 === 0
+                        c.fillStyle = downbeat ? "#4b5d75" : "#1f2937"
+                        c.fillRect(x, 0, downbeat ? 1.5 : 1, height)
+                        if(downbeat && height >= 48){
+                            c.fillStyle = "#8ca0ba"
+                            c.fillText(String(Math.floor(n/4) + 1), x + 3, 10)
+                        }
                     }
                 }
             }
@@ -307,6 +343,7 @@ Rectangle {
     // ==================== CENTRAL STACKED WAVEFORMS (MIDDLE SECTION) ====================
     Rectangle {
         id: waveArena
+        visible: !(liveView.touchMixer && liveView.hubOpen)
         x: liveView.waveX
         y: liveView.midY
         width: liveView.waveW
@@ -319,7 +356,7 @@ Rectangle {
         Scope {
             id: waveA
             objectName: "phantomWaveA"
-            x: 0; y: 0; width: parent.width; height: (parent.height - 8) / 2
+            x: 0; y: 0; width: parent.width; height: Math.max(1, (parent.height - 8) / 2)
             deckId: 0
             dataNow: liveView.deckSnapshots[0]
             MouseArea {
@@ -327,10 +364,10 @@ Rectangle {
                 enabled: liveView.deckAllowed(0)
                 property real startX: 0
                 property real startFrac: 0
-                onPressed: m => { startX = m.x; let t = waveA.dataNow; startFrac = t.count ? t.frame / t.count : 0 }
+                onPressed: m => { startX = m.x; let t = waveA.dataNow; startFrac = (t && t.count > 0) ? t.frame / t.count : 0 }
                 onPositionChanged: m => {
                     let t = waveA.dataNow
-                    if(pressed && width > 0 && t.count > 0 && t.rate > 0 && t.speed > 0){
+                    if(pressed && width > 0 && t && t.count > 0 && t.rate > 0 && t.speed > 0){
                         let spanFrac = (10 * t.rate * t.speed / Math.max(1, liveView.zoom)) / t.count
                         liveView.send(0, "seek", 0, Math.max(0, Math.min(1, startFrac - ((m.x - startX) / width) * spanFrac)))
                     }
@@ -340,7 +377,7 @@ Rectangle {
 
         // Beat-phase visual comparison seam between Deck A and Deck B
         Rectangle {
-            x: 0; y: (parent.height - 8) / 2; width: parent.width; height: 8
+            x: 0; y: Math.max(0, (parent.height - 8) / 2); width: parent.width; height: 8
             color: "#111824"
             Canvas {
                 id: phaseSeam
@@ -356,13 +393,18 @@ Rectangle {
                             Math.floor((b.frame || 0)/256), b.count, b.rate, b.speed, b.bpm, b.beatFrame, b.syncState, b.gridConfirmed,
                             liveView.zoom].join("|")
                 }
-                onPaintKeyChanged: requestPaint()
-                onWidthChanged: requestPaint()
-                onHeightChanged: requestPaint()
-                onVisibleChanged: if(visible) requestPaint()
+                function safeRequestPaint() {
+                    if (liveView.visible && visible && available && width >= 1 && height >= 1 && liveView.appForeground) requestPaint()
+                }
+                onPaintKeyChanged: safeRequestPaint()
+                onWidthChanged: safeRequestPaint()
+                onHeightChanged: safeRequestPaint()
+                onVisibleChanged: if(visible) safeRequestPaint()
+                onAvailableChanged: if(available) safeRequestPaint()
                 onPaint: {
-                    if(width <= 0 || height <= 0) return
+                    if(!liveView.appForeground || !visible || width < 1 || height < 1) return
                     let c = getContext("2d")
+                    if(!c) return
                     c.clearRect(0, 0, width, height)
                     for(let dIdx = 0; dIdx < 2; dIdx++){
                         let t = liveView.deckSnapshots[dIdx]
@@ -370,9 +412,10 @@ Rectangle {
                         let span = 10 * t.rate * t.speed / Math.max(1, liveView.zoom)
                         let start = t.frame - span / 2
                         let beat = t.rate * 60 / t.bpm
+                        if(!(beat >= 100 && isFinite(beat))) continue
                         let bf = t.beatFrame || 0
                         c.fillStyle = liveView.prefs.colors[dIdx]
-                        for(let n = Math.ceil((start - bf) / beat); bf + n * beat < start + span; n++){
+                        for(let n = Math.ceil((start - bf) / beat), drawn = 0; bf + n * beat < start + span && drawn < 512; n++, drawn++){
                             let pos = bf + n * beat
                             if(pos < 0) continue
                             let x = (pos - start) * width / span
@@ -402,7 +445,7 @@ Rectangle {
 
         Scope {
             id: waveB
-            x: 0; y: (parent.height + 8) / 2; width: parent.width; height: (parent.height - 8) / 2
+            x: 0; y: (parent.height + 8) / 2; width: parent.width; height: Math.max(1, (parent.height - 8) / 2)
             deckId: 1
             dataNow: liveView.deckSnapshots[1]
             MouseArea {
@@ -410,10 +453,10 @@ Rectangle {
                 enabled: liveView.deckAllowed(1)
                 property real startX: 0
                 property real startFrac: 0
-                onPressed: m => { startX = m.x; let t = waveB.dataNow; startFrac = t.count ? t.frame / t.count : 0 }
+                onPressed: m => { startX = m.x; let t = waveB.dataNow; startFrac = (t && t.count > 0) ? t.frame / t.count : 0 }
                 onPositionChanged: m => {
                     let t = waveB.dataNow
-                    if(pressed && width > 0 && t.count > 0 && t.rate > 0 && t.speed > 0){
+                    if(pressed && width > 0 && t && t.count > 0 && t.rate > 0 && t.speed > 0){
                         let spanFrac = (10 * t.rate * t.speed / Math.max(1, liveView.zoom)) / t.count
                         liveView.send(1, "seek", 0, Math.max(0, Math.min(1, startFrac - ((m.x - startX) / width) * spanFrac)))
                     }
@@ -483,7 +526,7 @@ Rectangle {
                         fillMode: Image.PreserveAspectCrop
                         opacity: 0.45
                         source: (!liveView.remote && d.track.cover) || liveView.prefs.art || "../assets/Phantom_App_Icon.png"
-                        sourceSize.width: 96; asynchronous: true
+                        sourceSize.width: 96; sourceSize.height: 96; asynchronous: true
                     }
                     Text {
                         anchors.centerIn: parent
@@ -576,6 +619,7 @@ Rectangle {
 
             // ---------- MIDDLE SECTION: Outer Segmented LED Level Meter + Crate Button + 3D Platter ----------
             Item {
+                visible: !(liveView.touchMixer && liveView.hubOpen)
                 x: d.rightSide ? liveView.width - liveView.meterW - 3 : 3
                 y: liveView.wheelY
                 width: liveView.meterW
@@ -611,6 +655,7 @@ Rectangle {
 
             Platter {
                 id: wheel
+                visible: !(liveView.touchMixer && liveView.hubOpen)
                 objectName: "phantomPlatter" + d.index
                 info: d.track
                 prefs: liveView.prefs
@@ -624,6 +669,7 @@ Rectangle {
 
             // ---------- BOTTOM SECTION: Transport Row + Mode Tile + 2x4 Dynamic Pads ----------
             Item {
+                visible: !(liveView.touchMixer && liveView.hubOpen)
                 x: d.rightSide ? d.halfW + 2 : 4
                 y: liveView.height - liveView.bar - liveView.foot
                 width: d.halfW - 6
@@ -632,9 +678,9 @@ Rectangle {
                 readonly property int transH: liveView.portrait ? 42 : Math.round(height * 0.32)
                 readonly property int utilH: liveView.portrait ? 37 : 0
                 readonly property int padsY: transH + utilH + (liveView.portrait ? 8 : 3)
-                readonly property int padsH: height - padsY - 2
+                readonly property int padsH: Math.max(24, height - padsY - 2)
                 readonly property int modeW: Math.max(44, Math.min(60, Math.round(width * 0.145)))
-                readonly property int gridW: liveView.portrait ? width : width - modeW - 4
+                readonly property int gridW: Math.max(40, liveView.portrait ? width : width - modeW - 4)
 
                 // Mirrored Transport Strip (outer Mix + rounded Play pill + Cue + Sync + Loop 4 + Expand)
                 Row {
@@ -727,8 +773,8 @@ Rectangle {
                         model: 8
                         Key {
                             required property int index
-                            width: (parent.width - 9) / 4
-                            height: (parent.height - 3) / 2
+                            width: Math.max(1, (parent.width - 9) / 4)
+                            height: Math.max(1, (parent.height - 3) / 2)
                             rad: 5
                             readonly property bool hasCue: !!(d.track.cueMask & (1 << index))
                             readonly property color cueCol: liveView.cuePalette[index]
@@ -739,7 +785,7 @@ Rectangle {
                             activeFill: d.mode === 0 ? Qt.darker(cueCol, 1.18) : Qt.darker(d.ink, 1.55)
                             activeBorder: d.mode === 0 ? Qt.lighter(cueCol, 1.25) : d.ink
                             highlighted: (d.mode === 0 && hasCue) || fxLit
-                            text: d.mode === 0 ? d.labels[index].toUpperCase()
+                            text: d.mode === 0 ? String((d.labels && d.labels[index]) || ("Cue " + (index + 1))).toUpperCase()
                                 : d.mode === 1 ? ("L " + d.loops[index])
                                 : d.mode === 2 ? ((d.jumps[index] > 0 ? "+" : "") + d.jumps[index])
                                 : d.mode === 3 ? liveView.padFxNames[index]
@@ -747,7 +793,7 @@ Rectangle {
                             onPressAndHold: {
                                 if(d.mode === 0 && !liveView.remote){
                                     rename.strip = d; rename.pad = index
-                                    labelEdit.text = d.labels[index]
+                                    labelEdit.text = String((d.labels && d.labels[index]) || ("Cue " + (index + 1)))
                                     rename.open()
                                 }
                             }
@@ -765,6 +811,332 @@ Rectangle {
         }
     }
 
+    // Mobile-only horizontal controls. One latest-value timer per active gesture;
+    // release flushes the final value and holds it until the engine snapshot
+    // acknowledges it (or a bounded timeout). No generic changed() dependency.
+    component TouchFader: Item {
+        id: fader
+        required property int deckId
+        required property string operation
+        property int mixerKey: 0
+        required property string label
+        required property color tint
+        property real from: 0
+        property real to: 1
+        property real neutral: -999
+        property real engineValue: 0
+        property real step: 0.01
+        property string unit: "percent"
+        property real baseBpm: 0
+        property bool dragging: false
+        property bool awaiting: false
+        property bool dirty: false
+        property real localValue: from
+        property real lastSent: -999
+        readonly property real shown: dragging || awaiting ? localValue : bounded(engineValue)
+        readonly property real fraction: (shown - from) / Math.max(0.001, to - from)
+        height: 48
+        opacity: enabled ? 1 : 0.48
+
+        function bounded(v) {
+            return Math.max(from, Math.min(to, Number.isFinite(v) ? v : from))
+        }
+        function quantized(v) {
+            return bounded(Math.round(bounded(v) / step) * step)
+        }
+        function display(v) {
+            if (unit === "tempo") {
+                const pct = (v - 1) * 100
+                return (baseBpm > 0 ? (baseBpm * v).toFixed(1) + " BPM  ·  " : "")
+                    + (pct > 0 ? "+" : "") + pct.toFixed(1) + "%"
+            }
+            if (unit === "eq") {
+                const db = (v - 1) * 18
+                return (db > 0 ? "+" : "") + db.toFixed(1) + " dB"
+            }
+            if (unit === "filter") return Math.abs(v) < 0.005 ? "Off" :
+                ((v < 0 ? "LP " : "HP ") + Math.round(Math.abs(v) * 100) + "%")
+            return Math.round(v * 100) + "%"
+        }
+        function stage(v) {
+            localValue = quantized(v)
+            dirty = Math.abs(localValue - lastSent) > step / 2
+        }
+        function flush() {
+            if (!enabled || !visible || !dirty) return
+            lastSent = localValue
+            dirty = false
+            liveView.send(deckId, operation, mixerKey, localValue)
+        }
+        function finish() {
+            if (!dragging) return
+            flush()
+            awaiting = Math.abs(engineValue - localValue) > step / 2
+            dragging = false
+            if (awaiting) ack.restart()
+        }
+        function nudge(v) {
+            if (!enabled || !visible) return
+            lastSent = -999
+            dragging = true
+            stage(v)
+            finish()
+        }
+        function cancelGesture() {
+            dragging = false
+            dirty = false
+            awaiting = false
+            lastSent = -999
+            ack.stop()
+        }
+        onEngineValueChanged: {
+            if (!dragging && awaiting && Math.abs(engineValue - localValue) <= step / 2) {
+                awaiting = false
+                ack.stop()
+            }
+        }
+        onEnabledChanged: if (!enabled) cancelGesture()
+        onVisibleChanged: if (!visible) cancelGesture()
+        Connections { target: liveView; function onMixerGestureEpochChanged() { fader.cancelGesture() } }
+        Timer { interval: 34; repeat: true; running: fader.dragging; onTriggered: fader.flush() }
+        Timer { id: ack; interval: 600; onTriggered: fader.awaiting = false }
+
+        // Full-height hit target. Wait for horizontal intent before claiming
+        // the gesture. A vertical swipe can still scroll even from the fader.
+        Text {
+            anchors.left: parent.left; anchors.right: readout.left
+            anchors.top: parent.top; anchors.topMargin: 1
+            text: fader.label; color: "#d5deeb"; font.pixelSize: 12; font.bold: true
+        }
+        Text {
+            id: readout
+            anchors.right: parent.right; anchors.top: parent.top; anchors.topMargin: 1
+            text: fader.display(fader.shown); color: fader.tint
+            font.pixelSize: 12; font.bold: true; font.family: "monospace"
+        }
+        Rectangle {
+            id: rail
+            x: 11; width: Math.max(1, parent.width - 22)
+            y: parent.height - 19; height: 5; radius: 3; color: "#2b3442"
+            Rectangle { height: parent.height; width: parent.width * fader.fraction; radius: 3; color: fader.tint; opacity: 0.7 }
+            Rectangle {
+                visible: fader.neutral >= fader.from && fader.neutral <= fader.to
+                x: parent.width * (fader.neutral - fader.from) / Math.max(0.001,fader.to-fader.from) - 1
+                width: 2; height: 11; anchors.verticalCenter: parent.verticalCenter; color: "#f1f3f7"
+            }
+            Rectangle {
+                x: parent.width * fader.fraction - width / 2
+                width: 22; height: 22; radius: 11; anchors.verticalCenter: parent.verticalCenter
+                color: fader.dragging ? fader.tint : "#151c26"
+                border.width: 2; border.color: fader.tint
+            }
+        }
+        MouseArea {
+            anchors.fill: parent
+            preventStealing: fader.dragging
+            enabled: fader.enabled
+            property real startX: 0
+            property real startY: 0
+            property int pressEpoch: -1
+            function at(x) { return fader.from + (x - rail.x) / rail.width * (fader.to - fader.from) }
+            onPressed: m => {
+                startX = m.x
+                startY = m.y
+                pressEpoch = liveView.mixerGestureEpoch
+            }
+            onPositionChanged: m => {
+                if (!pressed || pressEpoch !== liveView.mixerGestureEpoch) return
+                if (!fader.dragging) {
+                    const dx = Math.abs(m.x - startX), dy = Math.abs(m.y - startY)
+                    if (dx < 8 || dx <= dy) return
+                    ack.stop()
+                    fader.lastSent = -999
+                    fader.dragging = true
+                    fader.stage(at(m.x))
+                    fader.flush()
+                } else fader.stage(at(m.x))
+            }
+            onReleased: m => {
+                if (pressEpoch !== liveView.mixerGestureEpoch) return
+                if (fader.dragging) {
+                    fader.stage(at(m.x))
+                    fader.finish()
+                } else if (Math.abs(m.x - startX) < 8 && Math.abs(m.y - startY) < 8) {
+                    fader.nudge(at(m.x))
+                }
+            }
+            onCanceled: { pressEpoch = -1; fader.cancelGesture() }
+        }
+    }
+
+    component TouchDeckMixer: Rectangle {
+        id: channel
+        required property int deckId
+        readonly property var trk: liveView.deckTrack(deckId)
+        readonly property color tint: liveView.prefs.colors[deckId]
+        enabled: liveView.deckAllowed(deckId)
+        radius: 9; color: "#101620"; border.color: "#2b3442"
+        height: controls.implicitHeight + 20
+        Column {
+            id: controls
+            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+            anchors.margins: 10; spacing: 4
+            Row {
+                width: parent.width; height: 44; spacing: 6
+                Text { width: parent.width - 154; anchors.verticalCenter: parent.verticalCenter
+                    text: "DECK " + (channel.deckId ? "B" : "A"); color: channel.tint; font.pixelSize: 15; font.bold: true }
+                Key { width: 72; height: 44; text: "Key Lock"; tint: channel.tint; highlighted: !!channel.trk.keyLock
+                    onClicked: liveView.send(channel.deckId,"keyLock",0,channel.trk.keyLock ? 0 : 1) }
+                Key { width: 70; height: 44; text: "PFL"; tint: "#ffb52e"; highlighted: !!channel.trk.pfl
+                    onClicked: liveView.send(channel.deckId,"pfl",0,channel.trk.pfl ? 0 : 1) }
+            }
+            TouchFader {
+                id: tempo
+                objectName: "phantomTempo" + (channel.deckId ? "B" : "A")
+                width: parent.width; deckId: channel.deckId; operation: "tempo"; label: "Tempo"; tint: channel.tint
+                from: 0.5; to: 2; neutral: 1; step: 0.001; unit: "tempo"; baseBpm: channel.trk.bpm || 0
+                engineValue: channel.trk.speed ?? 1
+                enabled: channel.enabled && channel.trk.count > 0
+            }
+            Row {
+                width: parent.width; height: 44; spacing: 6
+                Key { width: (parent.width - 12) / 3; height: parent.height; text: "− 0.1%"; tint: channel.tint; enabled: tempo.enabled
+                    onClicked: tempo.nudge(tempo.shown - 0.001) }
+                Key { width: (parent.width - 12) / 3; height: parent.height; text: "Reset"; enabled: tempo.enabled
+                    onClicked: tempo.nudge(1) }
+                Key { width: (parent.width - 12) / 3; height: parent.height; text: "+ 0.1%"; tint: channel.tint; enabled: tempo.enabled
+                    onClicked: tempo.nudge(tempo.shown + 0.001) }
+            }
+            Rectangle { width: parent.width; height: 1; color: "#2b3442" }
+            Repeater {
+                model: ["Gain", "Low", "Mid", "High", "Filter", "Volume"]
+                TouchFader {
+                    required property int index
+                    required property string modelData
+                    width: controls.width; deckId: channel.deckId; tint: channel.tint
+                    label: modelData
+                    operation: index === 0 ? "trim" : index === 4 ? "filter" : "level"
+                    mixerKey: 2 + channel.deckId * 4 + (index === 5 ? 0 : index)
+                    from: index === 4 ? -1 : 0
+                    to: index >= 4 ? 1 : 2
+                    neutral: index === 4 ? 0 : index < 4 ? 1 : -999
+                    unit: index >= 1 && index <= 3 ? "eq" : index === 4 ? "filter" : "percent"
+                    engineValue: index === 0 ? (channel.trk.trim ?? 1) :
+                        index === 4 ? (channel.trk.filter ?? 0) :
+                        (liveView.stateTick >= 0 ? liveView.value(mixerKey) : 0)
+                    enabled: channel.enabled && (index === 0 || index === 4 || liveView.mixerAllowed)
+                }
+            }
+        }
+    }
+
+    // Mobile mixer uses an opaque surface, keeping only the two track headers and
+    // the pinned crossfader visible. Desktop retains its existing rotary layout.
+    Component {
+        id: touchHubComponent
+        Item {
+            id: touchHub
+            property int selectedDeck: 0
+            enabled: liveView.appForeground
+            Row {
+                id: touchHeader
+                width: parent.width; height: 44; spacing: 6
+                Text {
+                    width: liveView.portrait ? 64 : parent.width
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: "#f1f3f7"; text: "MIXER"; font.pixelSize: 14; font.bold: true
+                }
+                Repeater {
+                    model: 2
+                    Key {
+                        required property int index
+                        visible: liveView.portrait
+                        width: Math.max(0,(touchHeader.width - 76) / 2); height: 44
+                        text: "Deck " + (index ? "B" : "A"); tint: liveView.prefs.colors[index]
+                        highlighted: touchHub.selectedDeck === index
+                        objectName: "phantomMixerDeck" + (index ? "B" : "A")
+                        enabled: liveView.deckAllowed(index)
+                        onClicked: {
+                            liveView.mixerGestureEpoch++
+                            touchHub.selectedDeck = index
+                            touchScroll.contentY = 0
+                        }
+                    }
+                }
+            }
+            Flickable {
+                id: touchScroll
+                objectName: "phantomTouchMixerScroll"
+                anchors.top: touchHeader.bottom; anchors.topMargin: 6
+                anchors.bottom: parent.bottom; width: parent.width
+                contentWidth: width; contentHeight: touchContent.implicitHeight
+                clip: true; boundsBehavior: Flickable.StopAtBounds
+                flickableDirection: Flickable.VerticalFlick
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded; interactive: true }
+                Column {
+                    id: touchContent
+                    width: Math.max(1, touchScroll.width - 16); spacing: 8
+                    Row {
+                        width: parent.width; spacing: 8
+                        Repeater {
+                            model: 2
+                            TouchDeckMixer {
+                                required property int index
+                                deckId: index
+                                visible: !liveView.portrait || touchHub.selectedDeck === index
+                                width: liveView.portrait ? touchContent.width : (touchContent.width - 8) / 2
+                            }
+                        }
+                    }
+                    Rectangle {
+                        width: parent.width; height: masterControls.implicitHeight + 20
+                        radius: 9; color: "#101620"; border.color: "#2b3442"
+                        Column {
+                            id: masterControls
+                            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                            anchors.margins: 10; spacing: 5
+                            Text { text: "MASTER / MONITOR"; color: "#f1f3f7"; font.pixelSize: 14; font.bold: true }
+                            TouchFader {
+                                width: parent.width; deckId: 4; operation: "level"; mixerKey: 1
+                                label: "Master volume"; tint: "#9b6dff"; enabled: liveView.mixerAllowed
+                                engineValue: liveView.stateTick >= 0 ? liveView.value(1) : 0.45
+                            }
+                            Row {
+                                width: parent.width; height: 44; spacing: 6
+                                Key { width: (parent.width - 6) / 2; height: parent.height; text: "Split cue"; tint: "#ffb52e"
+                                    highlighted: liveView.splitCueOn; enabled: liveView.mixerAllowed
+                                    onClicked: liveView.send(4,"splitCue",0,liveView.splitCueOn ? 0 : 1) }
+                                Key { width: (parent.width - 6) / 2; height: parent.height; text: "Auto mix"; tint: "#4ae176"
+                                    highlighted: liveView.autoMixOn; enabled: liveView.mixerAllowed
+                                    onClicked: liveView.send(4,"automix",0,liveView.autoMixOn ? 0 : 1) }
+                            }
+                            TouchFader {
+                                width: parent.width; deckId: 4; operation: "cueMix"; label: "Cue / Master"
+                                tint: "#ffb52e"; enabled: liveView.mixerAllowed && liveView.splitCueOn
+                                engineValue: liveView.cueMixVal
+                            }
+                            Text { text: "Crossfader curve"; color: "#d5deeb"; font.pixelSize: 12; font.bold: true }
+                            Row {
+                                width: parent.width; height: 44; spacing: 6
+                                Repeater {
+                                    model: ["Linear","Smooth","Cut"]
+                                    Key {
+                                        required property int index
+                                        required property string modelData
+                                        width: (masterControls.width - 12) / 3; height: 44; text: modelData
+                                        highlighted: (liveView.remote ? Number(liveView.remoteState.curve || 0) : studio.curve()) === index
+                                        enabled: liveView.mixerAllowed
+                                        onClicked: liveView.send(4,"curve",index,index)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ==================== EXPANDABLE SMART MIXER & FX HUB ====================
     // Keeps both Top Track Headers AND Pinned Bottom Crossfader visible & operational!
     Rectangle {
@@ -772,14 +1144,20 @@ Rectangle {
         visible: liveView.hubOpen
         z: 10
         x: 4; y: liveView.head + 2
-        width: liveView.width - 8
-        height: liveView.height - liveView.head - liveView.bar - 4
+        width: Math.max(1, liveView.width - 8)
+        height: Math.max(40, liveView.height - liveView.head - liveView.bar - 4)
         radius: 8
-        color: "#f20d131c"
+        color: liveView.touchMixer ? "#0d131c" : "#f20d131c"
         border.color: "#2e3b4e"
+        Loader {
+            anchors.fill: parent; anchors.margins: 8
+            active: liveView.touchMixer && liveView.hubOpen
+            sourceComponent: touchHubComponent
+        }
 
         Flickable {
             id: hubScroll
+            visible: !liveView.touchMixer
             anchors.fill: parent; anchors.margins: 6
             contentWidth: width; contentHeight: hubContent.height
             clip: true
@@ -796,7 +1174,7 @@ Rectangle {
                     id: chRow
                     required property int index
                     width: parent.width
-                    height: liveView.portrait ? 204 : (parent.height - 38) / 2
+                    height: liveView.portrait ? 204 : Math.max(48, (parent.height - 38) / 2)
                     spacing: 4
                     enabled: liveView.deckAllowed(index)
                     readonly property var trk: liveView.deckTrack(index)
@@ -810,7 +1188,7 @@ Rectangle {
 
                     Grid {
                         columns: liveView.portrait ? 2 : 1
-                        width: liveView.portrait ? chRow.width - 42 : 40
+                        width: liveView.portrait ? Math.max(40, chRow.width - 42) : 40
                         height: liveView.portrait ? 34 : parent.height; spacing: 2
                         Key {
                             width: liveView.portrait ? (parent.width - 2) / 2 : parent.width; height: liveView.portrait ? parent.height : (parent.height - 2) / 2; rad: 4
@@ -831,7 +1209,7 @@ Rectangle {
                         Column {
                             required property int index
                             required property string modelData
-                            width: Math.floor(liveView.portrait ? (chRow.width - 12) / 4 : (chRow.width - 102) / 8)
+                            width: Math.max(24, Math.floor(liveView.portrait ? (chRow.width - 12) / 4 : (chRow.width - 102) / 8))
                             height: liveView.portrait ? 80 : chRow.height
                             Text {
                                 anchors.horizontalCenter: parent.horizontalCenter
@@ -839,12 +1217,12 @@ Rectangle {
                             }
                             Dial {
                                 id: hubDial
-                                width: Math.min(parent.width, parent.height - 14); height: width
+                                width: Math.max(16, Math.min(parent.width, parent.height - 14)); height: width
                                 anchors.horizontalCenter: parent.horizontalCenter
                                 property int kKnob: 2 + chRow.index * 4 + (index === 6 ? 0 : (index - 1))
                                 from: index === 4 ? -1 : (index === 7 ? 0.5 : 0)
                                 to: (index === 5 || index === 6 || index === 4) ? 1 : 2
-                                readonly property real engineValue: (!liveView.hubOpen || !liveView.ready) ? -999
+                                readonly property real engineValue: (liveView.touchMixer || !liveView.hubOpen || !liveView.ready) ? -999
                                     : index === 0 ? (chRow.trk.trim ?? 1)
                                     : (index >= 1 && index <= 3) ? (liveView.stateTick >= 0 ? liveView.value(2 + chRow.index * 4 + index) : 0)
                                     : index === 4 ? (chRow.trk.filter ?? 0)
@@ -875,7 +1253,7 @@ Rectangle {
                 Slider {
                     id: masterHubSlider
                     width: parent.width * 0.18; height: 26
-                    readonly property real engineValue: (!liveView.hubOpen || !liveView.ready) ? -999
+                    readonly property real engineValue: (liveView.touchMixer || !liveView.hubOpen || !liveView.ready) ? -999
                         : (liveView.stateTick >= 0 ? liveView.value(1) : 0.45)
                     onEngineValueChanged: if(engineValue > -998 && !pressed) value = engineValue
                     onPressedChanged: if(!pressed && engineValue > -998) value = engineValue
@@ -893,7 +1271,7 @@ Rectangle {
                     width: parent.width * 0.14; height: 26
                     enabled: liveView.mixerAllowed && liveView.splitCueOn
                     from: 0; to: 1
-                    readonly property real engineValue: !liveView.hubOpen ? -999 : liveView.cueMixVal
+                    readonly property real engineValue: (liveView.touchMixer || !liveView.hubOpen) ? -999 : liveView.cueMixVal
                     onEngineValueChanged: if(engineValue > -998 && !pressed) value = engineValue
                     onPressedChanged: if(!pressed && engineValue > -998) value = engineValue
                     onMoved: liveView.send(4, "cueMix", 0, value)
@@ -940,6 +1318,7 @@ Rectangle {
             }
             Key {
                 id: hubButton
+                objectName: "phantomMixerHubButton"
                 width: liveView.portrait ? 50 : 56; height: parent.height - 4; anchors.verticalCenter: parent.verticalCenter
                 text: liveView.hubOpen ? "▼ Hub" : "▲ Hub"
                 tint: "#20d8ff"; highlighted: liveView.hubOpen
@@ -967,9 +1346,10 @@ Rectangle {
 
     // ==================== EXPANDED PRECISION SCRATCH PLATTER MODAL ====================
     Popup {
-        id: expanded; anchors.centerIn: parent
-        width: Math.min(liveView.width * 0.9, liveView.height * 0.94); height: width
+        id: expanded; objectName: "phantomExpandedPlatter"; anchors.centerIn: parent
+        width: Math.max(120, Math.min(liveView.width * 0.9, liveView.height * 0.94)); height: width
         modal: true; padding: 6
+        onClosed: liveView.big = -1
         background: Rectangle { radius: 14; color: "#f2080b11"; border.color: "#2b3648" }
         Platter {
             anchors.fill: parent
@@ -985,13 +1365,15 @@ Rectangle {
 
     // ==================== RENAME OR CLEAR HOT CUE DIALOG ====================
     Dialog {
-        id: rename; property var strip; property int pad
+        id: rename; objectName: "phantomRenameDialog"; property var strip; property int pad
         anchors.centerIn: parent; modal: true; title: "Hot Cue " + (pad + 1)
         standardButtons: Dialog.Save | Dialog.Reset | Dialog.Cancel
+        onClosed: strip = null
         TextField { id: labelEdit; maximumLength: 12; placeholderText: "Intro, Drop, Break…" }
         onAccepted: {
             if(!strip) return
-            let copy = strip.labels.slice()
+            let copy = Array.isArray(strip.labels) ? strip.labels.slice() : ["Intro","Build","Drop","Break","Outro","Cue 6","Cue 7","Cue 8"]
+            while (copy.length < 8) copy.push("Cue " + (copy.length + 1))
             copy[pad] = labelEdit.text.trim() || ("Cue " + (pad + 1))
             strip.labels = copy
             studio.setScreenValue("liveLabels" + strip.index, copy)
@@ -1014,10 +1396,11 @@ Rectangle {
     }
     Popup {
         id: library
+        objectName: "phantomLiveLibraryPopup"
         property var rows: []
         anchors.centerIn: parent
-        width: liveView.phone ? liveView.width : Math.min(liveView.width * 0.92, 840)
-        height: liveView.phone ? liveView.height : liveView.height * 0.82
+        width: Math.max(120, liveView.phone ? liveView.width : Math.min(liveView.width * 0.92, 840))
+        height: Math.max(120, liveView.phone ? liveView.height : liveView.height * 0.82)
         modal: true
         background: Rectangle { radius: 8; color: "#101620"; border.color: "#2b3648" }
         function refreshRows() {
@@ -1027,6 +1410,7 @@ Rectangle {
             } else rows = studio.libraryEntries()
         }
         onOpened: refreshRows()
+        onClosed: searchDelay.stop()
         ColumnLayout {
             anchors.fill: parent
             RowLayout {
@@ -1054,7 +1438,7 @@ Rectangle {
                     onClicked: searchField.text = ""
                 }
             }
-            Timer { id: searchDelay; interval: 250; onTriggered: library.refreshRows() }
+            Timer { id: searchDelay; interval: 250; onTriggered: if (library.opened) library.refreshRows() }
             Label {
                 visible: liveView.remote && !liveView.libraryAllowed
                 text: "Host library unavailable"
@@ -1067,20 +1451,23 @@ Rectangle {
                 model: {
                     if(liveView.remote) return library.rows
                     const tokens = searchField.text.trim().toLowerCase().split(/\s+/).filter(Boolean)
-                    if(!tokens.length) return library.rows
-                    return library.rows.filter(t => {
+                    const rows = library.rows || []
+                    if(!tokens.length) return rows
+                    return rows.filter(t => {
+                        if(!t) return false
                         const hay = [t.name, t.artist, t.album, t.bpm, t.key, liveView.camelotCode(t.key), t.playlist].join(" ").toLowerCase()
                         return tokens.every(tok => hay.includes(tok))
                     })
                 }
                 delegate: Key {
                     required property var modelData
-                    readonly property string itemMeta: modelData.bpm > 0
+                    readonly property string itemMeta: modelData && modelData.bpm > 0
                         ? ("  ·  " + Number(modelData.bpm).toFixed(1) + " BPM" + (modelData.key ? " · " + liveView.camelotCode(modelData.key) : "")) : ""
                     width: list.width; height: liveView.phone ? 48 : 38
-                    text: (modelData.favorite ? "★ " : "") + (modelData.name || "") + itemMeta
-                    enabled: liveView.libraryAllowed && liveView.deckAllowed(liveView.selected) && modelData.exists !== false
+                    text: modelData ? ((modelData.favorite ? "★ " : "") + (modelData.name || "") + itemMeta) : ""
+                    enabled: !!modelData && liveView.libraryAllowed && liveView.deckAllowed(liveView.selected) && modelData.exists !== false
                     onClicked: {
+                        if(!modelData || !modelData.path) return
                         if(liveView.remote) {
                             studio.linkLoadRemoteTrack(liveView.selected, modelData.path)
                             library.close()
@@ -1091,3 +1478,4 @@ Rectangle {
         }
     }
 }
+

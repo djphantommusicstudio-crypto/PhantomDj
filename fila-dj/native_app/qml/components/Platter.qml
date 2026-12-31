@@ -7,6 +7,13 @@ Item {
     property color accent: "#20d8ff"
     property bool synced: false
     signal gesture(real frame, real bend, bool drag)
+    readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+    function releaseInputGestures() {
+        if (touchWheel) touchWheel.releaseGesture()
+        if (mouseWheel) mouseWheel.releaseGesture()
+    }
+    onAppForegroundChanged: if (!appForeground) releaseInputGestures()
+    onVisibleChanged: if (!visible) releaseInputGestures()
 
     readonly property real angleDeg: (info && info.rate > 0)
         ? ((info.frame / info.rate) * ((prefs && prefs.rpm) ? prefs.rpm : 33.33) * 6.0) % 360.0
@@ -161,6 +168,7 @@ Item {
             }
         }
 
+
         MultiPointTouchArea {
             id: touchWheel
             anchors.fill: parent
@@ -177,6 +185,7 @@ Item {
                 dragging = false
                 root.gesture(0, 0.0, false)
             }
+            Component.onDestruction: releaseGesture()
             onPressed: {
                 lastX = platterFinger.x
                 movedSinceTick = false
@@ -200,7 +209,7 @@ Item {
             Timer {
                 interval: 30
                 repeat: true
-                running: touchWheel.dragging
+                running: touchWheel.dragging && touchWheel.visible && touchWheel.enabled && root.appForeground
                 onTriggered: {
                     if (!touchWheel.dragging) return
                     if (!touchWheel.movedSinceTick) root.gesture(0, 0.0, true)
@@ -221,6 +230,7 @@ Item {
                 dragging = false
                 root.gesture(0, 0.0, false)
             }
+            Component.onDestruction: releaseGesture()
             onPressed: m => { lastX = m.x; movedSinceTick = false; dragging = true; root.gesture(0, 0, true) }
             onPositionChanged: m => {
                 if (pressed && dragging) {
@@ -237,7 +247,7 @@ Item {
             Timer {
                 interval: 30
                 repeat: true
-                running: mouseWheel.dragging
+                running: mouseWheel.dragging && mouseWheel.visible && mouseWheel.enabled && root.appForeground
                 onTriggered: {
                     if (!mouseWheel.dragging) return
                     if (!mouseWheel.movedSinceTick) root.gesture(0, 0.0, true)

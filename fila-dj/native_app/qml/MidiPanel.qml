@@ -50,7 +50,7 @@ Drawer {
 
     Connections {
         target: studio
-        function onMidiUpdated() { midiDrawer.reload() }
+        function onMidiUpdated() { if (midiDrawer.visible) midiDrawer.reload() }
     }
 
     background: Rectangle {
@@ -210,7 +210,7 @@ Drawer {
                                 studio.cancelMidiLearn()
                             } else {
                                 var p = midiDrawer.learnPresets[targetBox.currentIndex]
-                                studio.startMidiLearn(p.target, p.type)
+                                if (p) studio.startMidiLearn(p.target, p.type)
                             }
                         }
                     }
@@ -243,7 +243,7 @@ Drawer {
             spacing: 4
             model: midiDrawer.mappingsData
             delegate: Rectangle {
-                width: ListView.view.width
+                width: ListView.view ? ListView.view.width : 0
                 height: 34
                 radius: 6
                 color: "#141828"
@@ -298,7 +298,7 @@ Drawer {
             spacing: 2
             model: midiDrawer.monitorData
             delegate: Label {
-                width: ListView.view.width
+                width: ListView.view ? ListView.view.width : 0
                 text: (modelData.outgoing ? "OUT " : "IN  ") + modelData.key + " val=" + modelData.data2 + " [" + modelData.device + "]"
                 color: modelData.outgoing ? "#32E2A0" : "#9099B0"
                 font.family: "monospace"

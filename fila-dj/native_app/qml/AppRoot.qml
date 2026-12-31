@@ -49,6 +49,7 @@ ApplicationWindow {
     }
     objectName: "phantomAppRoot"
     readonly property bool phone: Qt.platform.os === "android"
+    readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
     property var platformInsets: ({top:0, bottom:0, left:0, right:0})
     readonly property int mobileTopInset: Math.max(0, Number(platformInsets.top || 0))
     readonly property int mobileBottomInset: Math.max(0, Number(platformInsets.bottom || 0))
@@ -69,12 +70,24 @@ ApplicationWindow {
     }
 
     function refreshInsets() {
-        if(phone) {
+        if(phone && appForeground) {
             const next = studio.androidInsets()
             if (next && (next.top !== platformInsets.top || next.bottom !== platformInsets.bottom ||
                          next.left !== platformInsets.left || next.right !== platformInsets.right))
                 appWindow.platformInsets = next
         }
+    }
+    function handleBackNavigation() {
+        // Recovery is modal and may have pending asynchronous work. Only the
+        // explicit recovery buttons can restore, keep or discard the checkpoint.
+        if (recoveryDialog && recoveryDialog.visible) return true
+        if (aboutDialog.visible) { aboutDialog.close(); return true }
+        if (studioMenu.visible) { studioMenu.close(); return true }
+        if (library.visible) { library.close(); return true }
+        if (midiPanel.visible) { midiPanel.close(); return true }
+        if (activeWorkspace === 0 && liveDesk && liveDesk.closeTopOverlay()) return true
+        if (activeWorkspace !== 0) { selectWorkspace(0); return true }
+        return false
     }
     function selectWorkspace(index) {
         if(remoteController && index !== 0 && index !== 7) return
@@ -88,8 +101,14 @@ ApplicationWindow {
     }
     onWidthChanged: refreshInsets()
     onHeightChanged: refreshInsets()
-    Timer { interval: 250; running: appWindow.phone && appWindow.visible; repeat: true; onTriggered: appWindow.refreshInsets() }
+    onAppForegroundChanged: if (appForeground) refreshInsets()
+    onClosing: close => {
+        if (phone && handleBackNavigation()) close.accepted = false
+    }
+    Timer { interval: 250; running: appWindow.phone && appWindow.visible && appWindow.appForeground; repeat: true; onTriggered: appWindow.refreshInsets() }
     onActiveWorkspaceChanged: {
+        if (studioMenu && studioMenu.visible) studioMenu.close()
+        if (activeWorkspace !== 0 && liveDesk) liveDesk.closeAllPopups()
         studio.concertMode = activeWorkspace === 1 || activeWorkspace === 2
         studio.stageView = activeWorkspace === 2
     }
@@ -178,6 +197,7 @@ ApplicationWindow {
     }
     MidiPanel {
         id: midiPanel
+        objectName: "phantomMidiDrawer"
         y: appWindow.mobileTopInset
         height: appWindow.safeHeight
         leftPadding: 6 + appWindow.mobileLeftInset
@@ -248,7 +268,7 @@ ApplicationWindow {
             id: importFile
             nameFilters: ["Audio files (*.wav *.WAV *.mp3 *.MP3 *.flac *.aac *.m4a *.ogg *.opus *.aiff *.aif)"]
             onAccepted: {
-                if(!appWindow.remoteController) studio.load(deckSelect.currentIndex, selectedFile)
+                if(!appWindow.remoteController && deckSelect.currentIndex >= 0) studio.load(deckSelect.currentIndex, selectedFile)
                 studio.setPlatformPickerActive(false)
             }
             onRejected: studio.setPlatformPickerActive(false)
@@ -274,12 +294,13 @@ ApplicationWindow {
                 spacing: 4
                 TextField {
                     id: filter
+                    objectName: "phantomPrepareSearch"
                     Layout.fillWidth: true
                     placeholderText: "Search tracks, artists, folders, playlists, BPM, key"
                     Accessible.name: "Search music library"
                     Keys.onDownPressed: if(tracks.count > 0) tracks.forceActiveFocus()
                     Keys.onEscapePressed: if(text.length > 0) text = ""; else panel.closeRequested()
-                    Keys.onReturnPressed: if(tracks.currentItem && tracks.currentItem.modelData.exists !== false)
+                    Keys.onReturnPressed: if(deckSelect.currentIndex >= 0 && tracks.currentItem && tracks.currentItem.modelData && tracks.currentItem.modelData.path && tracks.currentItem.modelData.exists !== false)
                         studio.openTrack(deckSelect.currentIndex, tracks.currentItem.modelData.path)
                 }
                 Button {
@@ -305,13 +326,16 @@ ApplicationWindow {
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                 model: {
                     const tokens = filter.text.trim().toLowerCase().split(/\s+/).filter(Boolean)
-                    return panel.rows.filter(t => {
+                    const sortIdx = Math.max(0, Math.min(4, sortBy.currentIndex))
+                    const sortField = ["name","artist","bpm","key","playlist"][sortIdx]
+                    return (panel.rows || []).filter(t => {
+                        if(!t) return false
                         if(favorite.checked && !t.favorite) return false
                         if(!tokens.length) return true
                         const hay = [t.name,t.artist,t.album,t.genre,t.key,t.playlist,t.path,t.bpm,t.bpm ? Math.round(t.bpm) : ""].join(" ").toLowerCase()
                         return tokens.every(tok => hay.includes(tok))
-                    }).sort((a,b) => sortBy.currentIndex === 2 ? Number(a.bpm||0)-Number(b.bpm||0) :
-                        String(a[["name","artist","bpm","key","playlist"][sortBy.currentIndex]]||"").localeCompare(String(b[["name","artist","bpm","key","playlist"][sortBy.currentIndex]]||"")))
+                    }).sort((a,b) => sortIdx === 2 ? Number(a.bpm||0)-Number(b.bpm||0) :
+                        String(a[sortField]||"").localeCompare(String(b[sortField]||"")))
                 }
                 keyNavigationEnabled: true
                 focus: true
@@ -333,25 +357,26 @@ ApplicationWindow {
                     height: appWindow.phone ? 48 : 34
                     highlighted: ListView.isCurrentItem
                     onClicked: tracks.currentIndex = index
-                    onDoubleClicked: if(modelData.exists !== false) studio.openTrack(deckSelect.currentIndex,modelData.path)
+                    onDoubleClicked: if(deckSelect.currentIndex >= 0 && modelData && modelData.path && modelData.exists !== false) studio.openTrack(deckSelect.currentIndex,modelData.path)
                     RowLayout {
                         anchors.fill:parent; anchors.leftMargin: 6; anchors.rightMargin: 6; spacing: 6
-                        Label { text:(modelData.favorite ? "★ " : "") + (modelData.name||""); color:"#F1F3F7"; elide:Text.ElideRight; Layout.fillWidth:true }
-                        Label { text:modelData.artist||""; color:"#99acc4"; elide:Text.ElideRight; visible: panel.width >= 580; Layout.preferredWidth:panel.width*0.17 }
-                        Label { text:modelData.bpm ? Number(modelData.bpm).toFixed(1)+" BPM" : "—"; color:"#99acc4"; visible:panel.width>=580; Layout.preferredWidth:70 }
-                        Label { text:modelData.key||"—"; color:"#99acc4"; visible:panel.width>=700; Layout.preferredWidth:42 }
-                        Label { text:modelData.playlist||""; color:"#99acc4"; visible:panel.width>=900; elide:Text.ElideRight; Layout.preferredWidth:110 }
-                        Button { text: "A"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:modelData.exists!==false; onClicked:studio.openTrack(0,modelData.path); Accessible.name:"Load Deck A" }
-                        Button { text: "B"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:modelData.exists!==false; onClicked:studio.openTrack(1,modelData.path); Accessible.name:"Load Deck B" }
+                        Label { text:modelData ? ((modelData.favorite ? "★ " : "") + (modelData.name||"")) : ""; color:"#F1F3F7"; elide:Text.ElideRight; Layout.fillWidth:true }
+                        Label { text:(modelData && modelData.artist)||""; color:"#99acc4"; elide:Text.ElideRight; visible: panel.width >= 580; Layout.preferredWidth:panel.width*0.17 }
+                        Label { text:modelData && modelData.bpm ? Number(modelData.bpm).toFixed(1)+" BPM" : "—"; color:"#99acc4"; visible:panel.width>=580; Layout.preferredWidth:70 }
+                        Label { text:(modelData && modelData.key)||"—"; color:"#99acc4"; visible:panel.width>=700; Layout.preferredWidth:42 }
+                        Label { text:(modelData && modelData.playlist)||""; color:"#99acc4"; visible:panel.width>=900; elide:Text.ElideRight; Layout.preferredWidth:110 }
+                        Button { text: "A"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:!!modelData && modelData.exists!==false; onClicked:if(modelData && modelData.path) studio.openTrack(0,modelData.path); Accessible.name:"Load Deck A" }
+                        Button { text: "B"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:!!modelData && modelData.exists!==false; onClicked:if(modelData && modelData.path) studio.openTrack(1,modelData.path); Accessible.name:"Load Deck B" }
                     }
                 }
-                Keys.onReturnPressed: if(currentItem && currentItem.modelData.exists!==false) studio.openTrack(deckSelect.currentIndex,currentItem.modelData.path)
+                Keys.onReturnPressed: if(deckSelect.currentIndex >= 0 && currentItem && currentItem.modelData && currentItem.modelData.path && currentItem.modelData.exists!==false) studio.openTrack(deckSelect.currentIndex,currentItem.modelData.path)
             }
         }
     }
 
     Dialog {
         id: aboutDialog
+        objectName: "phantomAboutDialog"
         modal: true
         anchors.centerIn: Overlay.overlay
         width: Math.min(440, Math.max(240, appWindow.safeWidth - 32))
@@ -532,6 +557,12 @@ ApplicationWindow {
         anchors.bottomMargin: appWindow.mobileBottomInset
         anchors.leftMargin: appWindow.mobileLeftInset
         anchors.rightMargin: appWindow.mobileRightInset
+        focus: true
+        Keys.onReleased: event => {
+            if (event.key === Qt.Key_Back && appWindow.handleBackNavigation()) {
+                event.accepted = true
+            }
+        }
 
         StackLayout {
             anchors.fill: parent
@@ -560,6 +591,7 @@ ApplicationWindow {
                     anchors.fill: parent
                     orientation: Qt.Vertical
                     Live {
+                        id: liveDesk
                         SplitView.fillHeight: true
                         SplitView.minimumHeight: Math.min(djHost.height, 340)
                         prefs: djPrefs
@@ -571,7 +603,7 @@ ApplicationWindow {
                         visible: appWindow.desktopLibraryOpen && appWindow.canDockLibrary
                         docked: true
                         SplitView.preferredHeight: Math.max(145, djHost.height * 0.30)
-                        SplitView.minimumHeight: 145
+                        SplitView.minimumHeight: Math.min(145, Math.max(0, djHost.height * 0.25))
                         SplitView.maximumHeight: Math.max(145, djHost.height - 350)
                         onCloseRequested: appWindow.desktopLibraryOpen = false
                     }
