@@ -2,9 +2,13 @@
 #include <QFileInfo>
 #include <QSet>
 #include <cmath>
+#include <utility>
 
 namespace djfila {
 void StudioBackend::endAutomix(const QString& reason) {
+  const bool oneShot=std::exchange(oneShotTransition_,false);
+  automix_=false;
+  if(oneShot) submitControl({AudioControlOp::TransitionCancel});
   if (mixLoading_>=0) ++generation_[mixLoading_];
   mixLoading_=-1;
   mixDeck_=-1;
@@ -14,6 +18,45 @@ void StudioBackend::endAutomix(const QString& reason) {
   smart_.interruptForManualTakeover();
   mixStatus_=reason;
   emit changed();
+}
+
+bool StudioBackend::startDeckTransition() {
+  if (automix_) return false;
+  auto reject=[this](const QString& reason){mixStatus_=reason;emit problem(reason);emit changed();return false;};
+  if (concertMode_ || controlsLocked_ || previewDeck_>=0 ||
+      linkClientRequested_ || link_.status().value("role")==QLatin1String("client"))
+    return reject("Automate requires unlocked local DJ Mode, with private preview closed.");
+  const auto s=audioIo_.engineSnapshot();
+  const auto& a=s.decks[0];const auto& b=s.decks[1];
+  if ((!a.playing && !b.playing) || !a.frames() || !b.frames() || s.decks[2].playing || s.decks[3].playing)
+    return reject("Load both decks A and B, and start one before Automate.");
+  const int from=(a.playing && b.playing)?(s.crossfade<=0.5f?0:1):(a.playing?0:1);
+  const auto& outgoing=s.decks[from];const auto& incoming=s.decks[from^1];
+  if (outgoing.loopEnabled || incoming.loopEnabled || outgoing.reverse || incoming.reverse ||
+      outgoing.scratching || incoming.scratching || outgoing.cuePreviewOnly || incoming.cuePreviewOnly ||
+      outgoing.decodeStatus==PlaybackAvailability::Failed || incoming.decodeStatus==PlaybackAvailability::Failed)
+    return reject("Exit loops, scratch, reverse, or failed playback before Automate.");
+  if(!ensurePlatformAudioForPlayback())return false;
+  // Only manually confirmed beat grids with nearly matching effective tempos
+  // are trusted for alignment. Do not change either deck's pitch or speed.
+  const auto& x=deckMeta_[from].smart;const auto& y=deckMeta_[from^1].smart;
+  double seek=-1.,seconds=4.;
+  const bool aligned=!incoming.playing && x.manualOverride && y.manualOverride && !x.isVariableTempo && !y.isVariableTempo &&
+      x.bpm>=40 && y.bpm>=40 && std::abs(x.bpm*outgoing.rate-y.bpm*incoming.rate)<0.5;
+  if(aligned) {
+    const auto phase=[](double v,double beat){return std::fmod(std::fmod(v,beat)+beat,beat)/beat;};
+    const double oldPhase=phase(outgoing.playhead/48000.-x.beatOffsetSec,60./x.bpm);
+    const double newPhase=phase(incoming.playhead/48000.-y.beatOffsetSec,60./y.bpm);
+    const double delta=std::fmod(oldPhase-newPhase+1.,1.)*60./y.bpm*48000.;
+    if(incoming.playhead+delta<double(incoming.frames()-1))seek=incoming.playhead+delta;
+    seconds=std::clamp(8*60./(x.bpm*outgoing.rate),2.,8.);
+  }
+  transitionSerialExpected_=s.transitionSerial+1;
+  if(!submitControl({AudioControlOp::TransitionStart,from,seconds,seek}))return false;
+  oneShotTransition_=true;automix_=true;mixDeck_=from;
+  mixStatus_=aligned?"Automate: confirmed beat grid":"Automate: smooth fade";
+  if(!incoming.playing && incoming.stream)updateTrack(deckMeta_[from^1].path,"play",true);
+  emit changed();return true;
 }
 
 bool StudioBackend::startPlaylistMix(const QVariantList& rows) {
@@ -54,6 +97,18 @@ bool StudioBackend::startPlaylistMix(const QVariantList& rows) {
 }
 
 void StudioBackend::tickAutomix() {
+  if(oneShotTransition_ && automix_) {
+    const auto s=audioIo_.engineSnapshot();
+    if(s.transitionSerial<transitionSerialExpected_)return;
+    mixerValues_[0]=s.crossfade;
+    using Status=AudioEngine::DeckTransitionStatus;
+    if(s.transitionStatus==Status::Completed || s.transitionStatus==Status::Failed || s.transitionStatus==Status::Cancelled) {
+      const bool done=s.transitionStatus==Status::Completed;
+      if(done)curveIdx_=int(CrossfaderCurve::Smooth);
+      oneShotTransition_=false;endAutomix(done?"Transition complete":"Transition stopped");
+    } else emit changed();
+    return;
+  }
   if (!automix_ || !smart_.canAutomate() || mixDeck_<0 || mixLoading_>=0) return;
   const int next=mixDeck_^1;
   const auto target=mixQueue_.value(0);

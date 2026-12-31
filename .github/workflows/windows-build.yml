@@ -3,7 +3,7 @@ name: PHANTOM Windows Build
 on:
   workflow_dispatch:
   push:
-    branches: [main, compatibility-stabilization, audio-engine-stability, stability-integration, crash-recovery, android-tempo-anr, android-touch-mixer-redesign]
+    branches: [main, compatibility-stabilization, audio-engine-stability, stability-integration, crash-recovery, android-tempo-anr, android-touch-mixer-redesign, automate-deck-transition]
     paths:
       - "fila-dj/**"
       - ".github/workflows/windows-build.yml"

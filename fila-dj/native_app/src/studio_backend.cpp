@@ -646,7 +646,7 @@ void StudioBackend::setScreenValue(const QString& key, const QVariant& value) {
 }
 
 void StudioBackend::setAutomix(bool on) {
-  if (on) startPlaylistMix(library_);
+  if (on) startDeckTransition();
   else endAutomix("Manual control");
 }
 

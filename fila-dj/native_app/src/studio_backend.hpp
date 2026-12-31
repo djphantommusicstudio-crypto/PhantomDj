@@ -177,6 +177,7 @@ public:
   Q_INVOKABLE void setScreenValue(const QString& key, const QVariant& value);
   Q_INVOKABLE bool automix() const { return automix_; }
   Q_INVOKABLE void setAutomix(bool on);
+  Q_INVOKABLE bool startDeckTransition();
   Q_INVOKABLE bool startPlaylistMix(const QVariantList& rows);
   Q_INVOKABLE QString automixStatus() const { return mixStatus_; }
   Q_INVOKABLE bool splitCue() const { return splitCue_; }
@@ -447,6 +448,8 @@ private:
   int mixDeck_{-1}, mixLoading_{-1};
   double mixStartFrame_{-1}, mixNextFrame_{};
   bool mixInternalLoad_{};
+  bool oneShotTransition_{};
+  std::uint64_t transitionSerialExpected_{};
   void tickAutomix();
   void endAutomix(const QString& reason);
   bool concertMode_{false};

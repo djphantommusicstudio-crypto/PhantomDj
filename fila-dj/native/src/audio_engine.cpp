@@ -90,6 +90,7 @@ void AudioEngine::setPerformanceProfile(PerformanceProfile profile) {
 
 void AudioEngine::loadDeckBuffer(std::size_t deckIdx, const std::vector<float>& L, const std::vector<float>& R, float bpm) {
   auto& d = decks_.at(deckIdx);
+  if (deckIdx<2) cancelDeckTransition();
   d.stream = nullptr;
   d.decodeStatus.store(PlaybackAvailability::Ready);
   d.starvedFrames=0;
@@ -158,7 +159,57 @@ void AudioEngine::setDeckScratch(std::size_t idx, bool active, float velocity) {
   d.scratchVelocity = std::clamp(velocity, -4.0f, 4.0f);
 }
 
+bool AudioEngine::startDeckTransition(int outgoing,double seconds,double incomingFrame) noexcept {
+  ++transitionSerial_;
+  if (outgoing<0 || outgoing>1 || !std::isfinite(seconds) || seconds<=0 ||
+      transitionStatus_==DeckTransitionStatus::Running) {transitionStatus_=DeckTransitionStatus::Failed;return false;}
+  auto& from=decks_[outgoing];auto& to=decks_[outgoing^1];
+  if (!from.playing || !from.frames() || !to.frames() || from.loopEnabled || to.loopEnabled ||
+      from.reverse || to.reverse || from.scratching || to.scratching ||
+      from.cuePreviewOnly || to.cuePreviewOnly || decks_[2].playing || decks_[3].playing ||
+      decks_[2].scratching || decks_[3].scratching ||
+      from.decodeStatus.load()==PlaybackAvailability::Failed || to.decodeStatus.load()==PlaybackAvailability::Failed)
+    { transitionStatus_=DeckTransitionStatus::Failed;return false; }
+  if (!to.playing) {
+    if (incomingFrame>=0 || to.playhead>=double(to.frames()-1)) {
+      to.playhead=std::clamp(incomingFrame>=0?incomingFrame:0.,0.,double(to.frames()-1));
+      to.starvedFrames=0;to.decodeStatus.store(PlaybackAvailability::Ready);
+      if(to.keyLock)to.keyShifter.reset();
+    }
+  }
+  const double remainingFrom=(double(from.frames())-1-from.playhead)/std::max(0.1f,from.rate);
+  const double remainingTo=(double(to.frames())-1-to.playhead)/std::max(0.1f,to.rate);
+  const double frames=std::min({seconds*sampleRate_,remainingFrom-1.,remainingTo-1.});
+  if (frames<sampleRate_*0.1) {transitionStatus_=DeckTransitionStatus::Failed;return false;}
+  transitionInitial_[outgoing]=transitionHold_?transitionHeld_[outgoing]:crossfadeGain(crossPos_,crossCurve_,outgoing==1);
+  transitionInitial_[outgoing^1]=to.playing?(transitionHold_?transitionHeld_[outgoing^1]:crossfadeGain(crossPos_,crossCurve_,outgoing==0)):0.f;
+  transitionHold_=false;
+  transitionOutgoing_=outgoing;transitionDuration_=static_cast<std::size_t>(frames);
+  transitionElapsed_=0;transitionReady_=false;
+  transitionStatus_=DeckTransitionStatus::Running;to.playing=true;
+  return true;
+}
+
+float AudioEngine::transitionGain(std::size_t deck,std::size_t sample) const noexcept {
+  const float t=std::min(1.f,float(transitionElapsed_+(transitionReady_?sample:0))/float(transitionDuration_));
+  const float angle=t*kPi*.5f;
+  return deck==std::size_t(transitionOutgoing_) ? transitionInitial_[deck]*std::cos(angle)
+      : transitionInitial_[deck]+(1.f-transitionInitial_[deck])*std::sin(angle);
+}
+
+void AudioEngine::cancelDeckTransition() noexcept {
+  if (transitionStatus_!=DeckTransitionStatus::Running)return;
+  // Retain the current outgoing gain on takeover instead of jumping to an edge.
+  transitionHeld_={transitionGain(0,0),transitionGain(1,0)};transitionHold_=true;
+  const float gain=std::clamp(transitionHeld_[transitionOutgoing_],0.f,1.f);
+  const float x=2.f*std::asin(gain)/kPi;
+  crossPos_=transitionOutgoing_==0?1.f-x:x;crossCurve_=CrossfaderCurve::Smooth;
+  transitionStatus_=DeckTransitionStatus::Cancelled;
+}
+
 void AudioEngine::setCrossfader(float pos01, CrossfaderCurve curve) {
+  cancelDeckTransition();
+  transitionHold_=false;
   crossPos_ = std::clamp(pos01, 0.0f, 1.0f);
   crossCurve_ = curve;
 }
@@ -459,8 +510,10 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
     sL *= vol; sR *= vol;
     pk = std::max(pk, std::max(std::abs(sL), std::abs(sR)));
 
-    outL[i] += sL * xfade;
-    outR[i] += sR * xfade;
+    const float gain=transitionStatus_==DeckTransitionStatus::Running && idx<2
+        ? transitionGain(idx,i) : transitionHold_ && idx<2 ? transitionHeld_[idx] : xfade;
+    outL[i] += sL * gain;
+    outR[i] += sR * gain;
     if (reverseEnd) { d.playhead=0.0; d.playing=false; break; }
   }
   d.peakMeter = pk;
@@ -574,6 +627,23 @@ void AudioEngine::process(
   // 1. Mix all 4 decks into music bus + PFL bus
   for (std::size_t d = 0; d < kMaxDecks; ++d) {
     processDeck(d, bufMusicL_.data(), bufMusicR_.data(), bufPflL_.data(), bufPflR_.data(), n);
+  }
+
+  if (transitionStatus_==DeckTransitionStatus::Running) {
+    auto& from=decks_[transitionOutgoing_];auto& to=decks_[transitionOutgoing_^1];
+    if (to.decodeStatus.load()==PlaybackAvailability::Failed || !to.playing) {
+      cancelDeckTransition();transitionStatus_=DeckTransitionStatus::Failed;
+    } else if (to.decodeStatus.load()==PlaybackAvailability::Ready) {
+      if (transitionReady_) transitionElapsed_=std::min(transitionDuration_,transitionElapsed_+n);
+      transitionReady_=true;
+      const float g=std::clamp(transitionGain(transitionOutgoing_,0),0.f,1.f);
+      const float x=2.f*std::asin(g)/kPi;
+      crossPos_=transitionOutgoing_==0?1.f-x:x;
+      if (transitionElapsed_>=transitionDuration_ || !from.playing) {
+        from.playing=false;crossPos_=float(transitionOutgoing_^1);
+        crossCurve_=CrossfaderCurve::Smooth;transitionHold_=false;transitionStatus_=DeckTransitionStatus::Completed;
+      }
+    } else transitionReady_=false;
   }
 
   // Add sampler and auxiliary inputs to music bus

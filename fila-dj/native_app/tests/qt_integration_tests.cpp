@@ -143,6 +143,41 @@ private slots:
     QVERIFY(engine.deck(1).playing);
   }
 
+  void testOneTapAutomate() {
+    auto storage=std::make_unique<djfila::StudioBackend>();auto& studio=*storage;
+    auto& engine=studio.audioEngine();
+    std::vector<float> signal(48000*10,0.25f);
+    engine.loadDeckBuffer(0,signal,signal);
+    studio.action(0,1);
+    QVERIFY(!studio.startDeckTransition());
+    QVERIFY(engine.deck(0).playing);
+    engine.loadDeckBuffer(1,signal,signal);
+    studio.perform({{"op","level"},{"id",4},{"k",0},{"value",0.}});
+    studio.perform({{"op","automix"},{"id",4},{"value",1.}});
+    QVERIFY(studio.automix());
+    float l[256]{},r[256]{};
+    djfila::EngineOutputs out{};out.masterL=l;out.masterR=r;
+    auto render=[&](){for(int k=0;k<760;++k)engine.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);};
+    render();
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.automix(),1000);
+    QVERIFY(!engine.deck(0).playing && engine.deck(1).playing);
+    QCOMPARE(studio.value(0),1.);
+    studio.perform({{"op","automix"},{"id",4},{"value",1.}});
+    QVERIFY(studio.automix());
+    render();
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.automix(),1000);
+    QVERIFY(engine.deck(0).playing && !engine.deck(1).playing);
+    // Both decks playing: dominant side determines outgoing. Manual crossfader
+    // interrupts without loading anything or pausing either deck.
+    studio.action(1,1);studio.perform({{"op","level"},{"id",4},{"k",0},{"value",0.25}});
+    studio.perform({{"op","automix"},{"id",4},{"value",1.}});
+    QVERIFY(studio.automix());
+    studio.perform({{"op","level"},{"id",4},{"k",0},{"value",0.4}});
+    QVERIFY(!studio.automix());
+    QVERIFY(engine.deck(0).playing && engine.deck(1).playing);
+    QCOMPARE(studio.value(0),0.4);
+  }
+
   void testExportCopies() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

@@ -943,7 +943,60 @@ void testDecoderRecovery() {
   std::cout << "[DECODER] transient recovery, EOF, failure, timeout and independent deck playback OK\n";
 }
 
+void testSingleDeckTransition() {
+  auto fixture=[](int direction) {
+    AudioEngine e;e.prepare(48000,256);e.setSafeMode(true);
+    std::vector<float> a(96000,0.25f),b(96000,0.25f),l(256),r(256);
+    e.loadDeckBuffer(0,a,a);e.loadDeckBuffer(1,b,b);
+    for(int d=0;d<2;++d){e.deck(d).volume.reset(1);e.deck(d).trim.reset(1);}
+    e.deck(direction).playing=true;e.setCrossfader(float(direction),CrossfaderCurve::Smooth);
+    assert(e.startDeckTransition(direction,0.5));
+    EngineOutputs out{};out.masterL=l.data();out.masterR=r.data();
+    float prior=0;bool first=true;
+    for(int k=0;k<110;++k) {
+      e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+      for(float x:l){if(!first) assert(std::abs(x-prior)<0.004f);prior=x;first=false;}
+    }
+    assert(e.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Completed);
+    assert(!e.deck(direction).playing && e.deck(direction^1).playing);
+    assert(e.crossfaderPosition()==float(direction^1));
+    assert(!e.deck(2).playing && !e.deck(3).playing);
+    assert(e.startDeckTransition(direction^1,0.2));
+    e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+    e.setCrossfader(0.4f,CrossfaderCurve::Smooth);
+    assert(e.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Cancelled);
+    assert(e.deck(0).playing && e.deck(1).playing);
+  };
+  fixture(0);fixture(1);
+  struct DelayedSource final:PlaybackSource {
+    PlaybackAvailability state{PlaybackAvailability::Buffering};
+    std::size_t frames() const noexcept override {return 96000;}
+    bool sample(std::size_t,float,float& l,float& r) noexcept override {
+      if(state!=PlaybackAvailability::Ready)return false;l=r=0.25f;return true;
+    }
+    PlaybackAvailability availability(std::size_t) const noexcept override {return state;}
+  } source;
+  AudioEngine buffered;buffered.prepare(48000,256);buffered.setSafeMode(true);
+  std::vector<float> signal(96000,0.25f),l(256),r(256);
+  buffered.loadDeckBuffer(0,signal,signal);buffered.deck(0).playing=true;buffered.deck(1).stream=&source;
+  buffered.setCrossfader(0,CrossfaderCurve::Smooth);
+  assert(buffered.startDeckTransition(0,0.5));
+  EngineOutputs out{};out.masterL=l.data();out.masterR=r.data();
+  for(int k=0;k<20;++k)buffered.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+  assert(buffered.deck(0).playing && buffered.deck(1).playhead==0 && buffered.crossfaderPosition()==0);
+  assert(l.back()>0.1f);
+  source.state=PlaybackAvailability::Ready;
+  for(int k=0;k<110;++k)buffered.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+  assert(!buffered.deck(0).playing && buffered.deck(1).playing);
+  buffered.deck(1).stream=nullptr;
+  AudioEngine e;e.prepare(48000,256);std::vector<float>a(48000,0.25f);
+  e.loadDeckBuffer(0,a,a);e.deck(0).playing=true;
+  assert(!e.startDeckTransition(0,0.5));assert(e.deck(0).playing && !e.deck(1).playing);
+  std::cout<<"[AUTOMATE] bidirectional smooth single-deck transition and manual takeover OK\n";
+}
+
 int main(int argc,char** argv) {
+  testSingleDeckTransition();
   if(argc==2 && std::string_view(argv[1])=="--stability-only") {
     testSmartEngineStability();testRealtimeControlOwnership();testTempoCoalescingAndOrdering();testPluginFaultQuarantine();
     testMalformedPcmGuard();testReverseBoundaries();testDecoderRecovery();

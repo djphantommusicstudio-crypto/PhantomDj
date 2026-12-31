@@ -1106,7 +1106,7 @@ Rectangle {
                                 Key { width: (parent.width - 6) / 2; height: parent.height; text: "Split cue"; tint: "#ffb52e"
                                     highlighted: liveView.splitCueOn; enabled: liveView.mixerAllowed
                                     onClicked: liveView.send(4,"splitCue",0,liveView.splitCueOn ? 0 : 1) }
-                                Key { width: (parent.width - 6) / 2; height: parent.height; text: "Auto mix"; tint: "#4ae176"
+                                Key { width: (parent.width - 6) / 2; height: parent.height; text: liveView.autoMixOn ? "Take over" : "Automate"; tint: "#4ae176"
                                     highlighted: liveView.autoMixOn; enabled: liveView.mixerAllowed
                                     onClicked: liveView.send(4,"automix",0,liveView.autoMixOn ? 0 : 1) }
                             }
@@ -1277,7 +1277,7 @@ Rectangle {
                     onMoved: liveView.send(4, "cueMix", 0, value)
                 }
                 Key {
-                    width: 46; height: 26; text: "Auto"; tint: "#4ae176"
+                    width: 72; height: 26; text: liveView.autoMixOn ? "Take over" : "Automate"; tint: "#4ae176"
                     highlighted: liveView.autoMixOn
                     enabled: liveView.mixerAllowed
                     onClicked: liveView.send(4, "automix", 0, liveView.autoMixOn ? 0 : 1)
