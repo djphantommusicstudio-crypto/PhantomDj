@@ -45,6 +45,8 @@ public final class PhantomBridge {
     private static final AtomicInteger sInterruptionEvents = new AtomicInteger();
     private static volatile long sWindowInsets = 0L;
     private static final AtomicBoolean sInsetsPending = new AtomicBoolean(false);
+    private static final AtomicBoolean sAnrTraceStarted = new AtomicBoolean(false);
+    private static volatile String sAnrSummary = "";
     private static final int FOCUS_LOST = 1;
     private static final int BECOMING_NOISY = 2;
 
@@ -61,12 +63,17 @@ public final class PhantomBridge {
             if (manager == null) return "";
             for (ApplicationExitInfo info : manager.getHistoricalProcessExitReasons(
                     act.getPackageName(), pid, 5)) {
-                if (info.getPid() != pid || info.getTimestamp() < started) continue;
+                if (info.getPid() != pid || info.getTimestamp() < started ||
+                        info.getTimestamp() > System.currentTimeMillis() ||
+                        !act.getPackageName().equals(info.getProcessName())) continue;
                 String reason;
                 switch (info.getReason()) {
                     case ApplicationExitInfo.REASON_CRASH_NATIVE: reason = "native crash"; break;
                     case ApplicationExitInfo.REASON_CRASH: reason = "managed crash"; break;
-                    case ApplicationExitInfo.REASON_ANR: reason = "application not responding"; break;
+                    case ApplicationExitInfo.REASON_ANR:
+                        reason = "application not responding";
+                        startAnrTrace(info, pid);
+                        break;
                     case ApplicationExitInfo.REASON_LOW_MEMORY: reason = "low-memory kill"; break;
                     case ApplicationExitInfo.REASON_USER_REQUESTED: reason = "user-requested stop"; break;
                     case ApplicationExitInfo.REASON_EXIT_SELF: reason = "process exited"; break;
@@ -80,6 +87,30 @@ public final class PhantomBridge {
         }
         return "";
     }
+
+    // Exactly one managed worker for the previous matched exit record.
+    // The trace file descriptor is acquired/read/closed off both UI threads.
+    // No Activity reference is captured, no retries or task queue, and no
+    // raw trace is saved, logged or transmitted. A slow OS read never gates
+    // playback or report copying.
+    private static void startAnrTrace(final ApplicationExitInfo info, final int pid) {
+        if (!sAnrTraceStarted.compareAndSet(false, true)) return;
+        try {
+            Thread reader = new Thread(() -> {
+                try {
+                    sAnrSummary = PhantomAnrTrace.read(info.getTraceInputStream(), pid);
+                } catch (java.io.IOException | RuntimeException ignored) {
+                    sAnrSummary = PhantomAnrTrace.UNAVAILABLE;
+                }
+            }, "PhantomAnrReader");
+            reader.setDaemon(true);
+            reader.start();
+        } catch (RuntimeException ignored) {
+            sAnrSummary = PhantomAnrTrace.UNAVAILABLE;
+        }
+    }
+
+    public static String previousAnrSummary() { return sAnrSummary; }
 
     public static String queryDisplayName(String uriString) {
         Activity act = PhantomActivity.activity();

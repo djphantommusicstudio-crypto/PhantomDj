@@ -25,6 +25,8 @@
 #include <QDataStream>
 #include <QDateTime>
 #include <QFile>
+#include <QSaveFile>
+#include <QSettings>
 #include <QFileInfo>
 #include <QUuid>
 #include <QStandardPaths>
@@ -37,6 +39,21 @@
 #include <QQmlProperty>
 #include <QQuickStyle>
 #include <QtTest/QtTest>
+
+// StudioBackend uses explicit organization/application QSettings, so the
+// unique QCoreApplication name isolates the catalog but not discovery roots.
+// Save the prior key and restore it even when a QCOMPARE/QVERIFY returns early.
+struct ScanRootSettingsIsolation {
+  QSettings settings{QStringLiteral("DjFila"), QStringLiteral("Studio")};
+  const QString key=QStringLiteral("library/discoveryRoots");
+  const bool hadValue=settings.contains(key);
+  const QVariant prior=settings.value(key);
+  ScanRootSettingsIsolation() { settings.remove(key); settings.sync(); }
+  ~ScanRootSettingsIsolation() {
+    if (hadValue) settings.setValue(key,prior); else settings.remove(key);
+    settings.sync();
+  }
+};
 
 class DjFilaQtIntegrationTests : public QObject {
   Q_OBJECT
@@ -126,6 +143,10 @@ private slots:
     studio.action(0,1);
     QVariantList queue{QVariantMap{{"path",first}},QVariantMap{{"path",second}}};
     QVERIFY(studio.startPlaylistMix(queue));
+    // Monitoring and global master gain do not seize playlist automation.
+    studio.perform({{"op","pfl"},{"id",0},{"value",1.}});
+    studio.perform({{"op","level"},{"id",4},{"k",1},{"value",0.7}});
+    QVERIFY(studio.automix());
     QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),2,12000);
     auto& engine=studio.audioEngine();
     engine.deck(0).playhead=150000;
@@ -176,6 +197,56 @@ private slots:
     QVERIFY(!studio.automix());
     QVERIFY(engine.deck(0).playing && engine.deck(1).playing);
     QCOMPARE(studio.value(0),0.4);
+  }
+
+  void testAutomateManualControlPolicy() {
+    auto storage=std::make_unique<djfila::StudioBackend>();auto& studio=*storage;
+    auto& e=studio.audioEngine();
+    using Status=djfila::AudioEngine::DeckTransitionStatus;
+    std::vector<float> signal(48000*10,.25f);
+    for(int i=0;i<4;++i)e.loadDeckBuffer(i,signal,signal);
+    auto perform=[&](const char* op,int id,double value=0.,int k=0) {
+      studio.perform({{"op",QString::fromUtf8(op)},{"id",id},{"value",value},{"k",k}});
+    };
+    auto begin=[&]() {
+      e.deck(0).playing=true;
+      for(int i=1;i<4;++i){e.deck(i).playing=false;e.deck(i).scratching=false;}
+      perform("level",4,0.,0);
+      perform("automix",4,1.);
+      QVERIFY(studio.automix());QVERIFY(e.deckTransitionStatus()==Status::Running);
+    };
+    begin();
+    perform("pfl",0,1.);QVERIFY(e.deck(0).pfl);
+    perform("pfl",1,1.);QVERIFY(e.deck(1).pfl);
+    perform("level",4,.7,1);QCOMPARE(e.masterGainTarget(),.7f);
+    perform("cueMix",0,.8);QCOMPARE(e.cueBlend(),.8f);
+    perform("splitCue",1,1.);QVERIFY(e.splitCueEnabled());
+    perform("level",4,.5,10); // C volume
+    perform("level",4,.5,15); // D EQ
+    perform("filter",2,.3);perform("tempo",3,1.1);
+    perform("pad",0,0.,3); // store a new cue, not seek
+    perform("clearCue",0,0.,3);
+    studio.perform({{"op","wheel"},{"id",0},{"drag",false},{"bend",0.0}});
+    QVERIFY(studio.automix());QVERIFY(e.deckTransitionStatus()==Status::Running);
+    perform("level",4,.34,0);
+    QVERIFY(!studio.automix());QVERIFY(e.deckTransitionStatus()==Status::Cancelled);
+    QCOMPARE(studio.value(0),.34);
+    QCOMPARE(e.crossfaderPosition(),.34f);
+
+    begin();perform("play",0,0.);
+    QVERIFY(!studio.automix());QVERIFY(!e.deck(0).playing);
+    begin();perform("automix",4,0.);
+    QVERIFY(!studio.automix());QVERIFY(e.deckTransitionStatus()==Status::Cancelled);
+    begin();perform("play",2,1.);
+    QVERIFY(!studio.automix());QVERIFY(e.deck(2).playing);
+    begin();studio.action(3,1);
+    QVERIFY(!studio.automix());QVERIFY(e.deck(3).playing);
+    begin();studio.perform({{"op","wheel"},{"id",3},{"drag",true},{"bend",.5}});
+    QVERIFY(!studio.automix());QVERIFY(e.deck(3).scratching);
+    begin();perform("filter",1,.3);
+    QVERIFY(!studio.automix());QVERIFY(e.deckTransitionStatus()==Status::Cancelled);
+    begin();studio.setCurve(2);
+    QVERIFY(!studio.automix());QVERIFY(e.deckTransitionStatus()==Status::Cancelled);
   }
 
   void testExportCopies() {
@@ -503,6 +574,72 @@ private slots:
     }
   }
 
+  void testPeriodicRecoveryWriterStallKeepsGuiResponsive() {
+    QTemporaryDir dir;QVERIFY(dir.isValid());
+    auto gate=std::make_shared<QSemaphore>();
+    std::atomic<int> writes{0};
+    std::atomic<bool> entered{false};
+    djfila::SessionRecovery recovery(dir.path(),[&](const QString& path,const QByteArray& bytes) {
+      if (++writes==2) {entered=true;gate->acquire();}
+      QSaveFile file(path);
+      return file.open(QIODevice::WriteOnly) && file.write(bytes)==bytes.size() && file.commit();
+    });
+    struct Release {std::shared_ptr<QSemaphore> gate;bool pending=true;void unblock(){if(pending){pending=false;gate->release();}}~Release(){unblock();}} release{gate};
+    QVERIFY(recovery.begin());
+    auto studioStorage=std::make_unique<djfila::StudioBackend>();auto& studio=*studioStorage;
+    QVERIFY(studio.loadDemoTracks());studio.perform({{"id",0},{"op","play"},{"value",1}});
+    QQmlApplicationEngine engine;engine.rootContext()->setContextProperty(QStringLiteral("studio"),&studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+    QVERIFY(!engine.rootObjects().isEmpty());
+    auto* window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());QVERIFY(window);
+    window->resize(390,844);window->setProperty("splashVisible",false);QTest::qWait(100);
+    auto findVisual=[](auto&& self,QQuickItem* item,const QString& name)->QQuickItem*{
+      if(!item)return nullptr;if(item->objectName()==name)return item;
+      for(auto* child:item->childItems())if(auto* found=self(self,child,name))return found;
+      return nullptr;
+    };
+    auto* live=findVisual(findVisual,window->contentItem(),"phantomOriginalLive");
+    auto* hub=findVisual(findVisual,window->contentItem(),"phantomMixerHubButton");
+    QVERIFY(live&&hub);QVERIFY(live->setProperty("touchMixer",true));
+    auto& io=studio.audioIo();io.startStream(256,2,48000,djfila::DevicePcm::Int16,2048);io.setRealtimeActive(true);
+    std::atomic<bool> stopped{false};
+    std::thread audio([&]{
+      QByteArray packet(2048*4,0);
+      while(!stopped.load()){io.pullTransport(packet.data(),packet.size());std::this_thread::sleep_for(std::chrono::milliseconds(43));}
+    });
+    struct Stop {std::atomic<bool>& stopped;std::thread& thread;~Stop(){stopped=true;if(thread.joinable())thread.join();}} stop{stopped,audio};
+    auto decks=[&](double frame){return QVariantList{QVariantMap{{"id",0},{"path",dir.filePath("track.wav")},
+      {"count",480000},{"frame",frame},{"rate",1.0},{"keyLock",false}}};};
+    QVERIFY(recovery.scheduleCheckpoint(decks(100),{}));
+    QTRY_VERIFY_WITH_TIMEOUT(entered.load(),1000);
+    const auto before=studio.state(0).value("frame").toLongLong();
+    int heartbeats=0;QTimer heartbeat;heartbeat.setInterval(40);
+    connect(&heartbeat,&QTimer::timeout,this,[&]{++heartbeats;});heartbeat.start();
+    for (int n=2;n<=4;++n) QVERIFY(recovery.scheduleCheckpoint(decks(n*100),{}));
+    // The writer stays blocked for >5s while Qt processes real input events.
+    auto* touch=QTest::createTouchDevice();
+    const auto point=hub->mapToScene(hub->boundingRect().center()).toPoint();
+    QTest::touchEvent(window,touch).press(0,point,window);
+    QTest::touchEvent(window,touch).release(0,point,window);
+    QTRY_VERIFY_WITH_TIMEOUT(live->property("hubOpen").toBool(),1000);
+    QTest::qWait(5200);
+    QVERIFY(heartbeats>60);
+    QVERIFY(studio.state(0).value("frame").toLongLong()>before);
+    QVERIFY(studio.state(0).value("playing").toBool());
+    QCOMPARE(writes.load(),2);
+    release.unblock();recovery.flushCheckpoints();
+    QCOMPARE(writes.load(),3); // first, active, only newest queued
+    stopped=true;audio.join();io.setRealtimeActive(false);io.stopStream();
+    djfila::SessionRecovery simulatedExit(dir.path());QVERIFY(simulatedExit.begin());
+    QVERIFY(simulatedExit.pending());
+    QCOMPARE(simulatedExit.pendingDecks().first().toMap().value("frame").toDouble(),400.);
+    QVERIFY(!simulatedExit.markClean()); // unresolved original never overwritten
+    QVERIFY(recovery.markClean());
+    QVERIFY(!recovery.scheduleCheckpoint(decks(500),{}));
+    djfila::SessionRecovery clean(dir.path());QVERIFY(clean.begin());QVERIFY(!clean.pending());
+  }
+
   void testRecoveryCheckpointAndLocalReport() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -708,6 +845,7 @@ private slots:
   }
 
   void testMusicDiscoveryRescanCancelAndDirectLoad() {
+    ScanRootSettingsIsolation scanRoots;
     QTemporaryDir selected,outside;
     QVERIFY(selected.isValid() && outside.isValid());
     QVERIFY(QDir(selected.path()).mkpath("nested"));
@@ -778,6 +916,49 @@ private slots:
     studio->settings_.remove("library/discoveryRoots");
   }
 
+  void testLargeLibraryBatchHeartbeatAndUnchangedRescan() {
+    ScanRootSettingsIsolation scanRoots;
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString fixture=dir.filePath("tone-000.wav");
+    QCOMPARE(QProcess::execute("ffmpeg",{"-nostdin","-v","error","-y","-f","lavfi","-i",
+      "sine=frequency=220:duration=0.2:sample_rate=48000","-f","wav",fixture}),0);
+    constexpr int count=240;
+    for (int i=1;i<count;++i)
+      QVERIFY(QFile::copy(fixture,dir.filePath(QString("tone-%1.wav").arg(i,3,10,QChar('0')))));
+    auto studio=std::make_unique<djfila::StudioBackend>();
+    int ticks=0;
+    QTimer heartbeat;
+    heartbeat.setInterval(8);
+    connect(&heartbeat,&QTimer::timeout,this,[&ticks] { ++ticks; });
+    heartbeat.start();
+    QSignalSpy changes(studio.get(),&djfila::StudioBackend::catalogChanged);
+    studio->scanFolder(QUrl::fromLocalFile(dir.path()));
+    QTRY_VERIFY_WITH_TIMEOUT(!studio->libraryScanning(),60000);
+    QCOMPARE(studio->libraryEntries().size(),count);
+    QVERIFY(ticks>0);
+    qInfo()<<"Library scan heartbeat ticks"<<ticks;
+    QVERIFY(changes.count()>=10);
+    const QString canonical=QFileInfo(fixture).canonicalFilePath();
+    studio->toggleFavorite(canonical);
+    studio->updateTrack(canonical,"rating",5);
+    studio->updateTrack(canonical,"playlist","Large library fixture");
+    const auto before=studio->libraryEntries();
+    changes.clear();
+    studio->rescanMusic();
+    QTRY_VERIFY_WITH_TIMEOUT(!studio->libraryScanning(),60000);
+    QCOMPARE(studio->libraryEntries(),before);
+    QCOMPARE(changes.count(),0);
+    // Cancellation immediately after restarting cannot delete any old row or
+    // commit a stale generation; the following complete rescan still works.
+    studio->rescanMusic();
+    studio->cancelLibraryScan();
+    studio->rescanMusic();
+    QTRY_VERIFY_WITH_TIMEOUT(!studio->libraryScanning(),60000);
+    QCOMPARE(studio->libraryEntries(),before);
+    heartbeat.stop();
+  }
+
   void testDiscoveredUriMetadataMergePreservesUserData() {
     auto studio=std::make_unique<djfila::StudioBackend>();
     const QString uri="content://media/external_primary/audio/media/42";
@@ -807,6 +988,7 @@ private slots:
   }
 
   void testLocalMediaAndCatalog() {
+    ScanRootSettingsIsolation scanRoots;
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     auto file=dir.filePath(QStringLiteral("\u00e9l\u00e8ve.flac"));

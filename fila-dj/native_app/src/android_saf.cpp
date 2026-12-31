@@ -230,6 +230,43 @@ QString PlatformAudioSession::previousExitReason(qint64 pid,qint64 started) {
 #endif
 }
 
+bool PlatformAudioSession::beginBackgroundPlayback() {
+#ifdef Q_OS_ANDROID
+  return QJniObject::callStaticMethod<jboolean>("org/filadj/studio/PlaybackService", "begin", "()Z");
+#else
+  return false;
+#endif
+}
+bool PlatformAudioSession::backgroundPlaybackActive() {
+#ifdef Q_OS_ANDROID
+  return QJniObject::callStaticMethod<jboolean>("org/filadj/studio/PlaybackService", "isActive", "()Z");
+#else
+  return false;
+#endif
+}
+bool PlatformAudioSession::takePlaybackStopRequest() {
+#ifdef Q_OS_ANDROID
+  return QJniObject::callStaticMethod<jboolean>("org/filadj/studio/PlaybackService", "takeStopRequest", "()Z");
+#else
+  return false;
+#endif
+}
+void PlatformAudioSession::endBackgroundPlayback() {
+#ifdef Q_OS_ANDROID
+  QJniObject::callStaticMethod<void>("org/filadj/studio/PlaybackService", "end", "()V");
+#endif
+}
+
+QString PlatformAudioSession::previousAnrSummary() {
+#ifdef Q_OS_ANDROID
+  const auto summary=QJniObject::callStaticObjectMethod(
+      "org/filadj/studio/PhantomBridge","previousAnrSummary","()Ljava/lang/String;");
+  return summary.isValid() ? summary.toString() : QString();
+#else
+  return {};
+#endif
+}
+
 bool PlatformAudioSession::isAndroidPlatform() noexcept {
 #ifdef Q_OS_ANDROID
   return true;

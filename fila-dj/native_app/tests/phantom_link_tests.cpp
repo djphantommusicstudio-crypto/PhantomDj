@@ -3,6 +3,12 @@
 #include "studio_backend.hpp"
 
 #include <QCoreApplication>
+#include <QGuiApplication>
+#include <QTimer>
+#include <QElapsedTimer>
+#if defined(Q_OS_UNIX) && !defined(Q_OS_ANDROID)
+#include <signal.h>
+#endif
 #include <QDir>
 #include <QFile>
 #include <QProcess>
@@ -14,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 
 class PhantomLinkTests : public QObject {
@@ -278,6 +285,106 @@ private slots:
     io.stopStream();
   }
 
+  void testHostAudioContinuesWhenControllerSleepsOrDies() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    auto hostStorage = std::make_unique<djfila::StudioBackend>();
+    auto& host = *hostStorage;
+    // Deterministic non-copyrighted fixture, no OS sink or media dependency.
+    std::vector<float> signal(48000 * 30);
+    for (std::size_t i=0; i<signal.size(); ++i)
+      signal[i]=0.2f*std::sin(6.283185307179586*220.0*double(i)/48000.0);
+    for (int d=0; d<2; ++d) {
+      host.audioEngine().loadDeckBuffer(d, signal, signal, 124.f);
+      host.perform({{"id",d},{"op","play"},{"value",1}});
+      QVERIFY(host.state(d).value("playing").toBool());
+    }
+    auto& io=host.audioIo();
+    io.startStream(256,2);
+    host.linkStartHost(1, QStringLiteral("Continuity"), 0, false);
+    QTRY_VERIFY_WITH_TIMEOUT(host.linkState().value("tcpPort").toInt()>0, 3000);
+    const auto port=host.linkState().value("tcpPort").toInt();
+    const auto pin=host.linkPairingInfo().value("pin").toString();
+    const auto fp=host.linkState().value("fingerprint").toString();
+    djfila::PhantomLinkService survivor(tmp.filePath("survivor.sqlite"), QStringLiteral("Survivor"));
+    survivor.connectManual("127.0.0.1",quint16(port),pin,fp,1);
+    QTRY_COMPARE_WITH_TIMEOUT(survivor.status().value("state").toInt(),4,3000);
+
+    QProcess sleepy;
+    // Scope cleanup runs on any QtTest assertion failure, including SIGSTOP.
+    struct KillPeer { QProcess& p; ~KillPeer() { if (p.state()!=QProcess::NotRunning) { p.kill(); p.waitForFinished(3000); } } } cleanup{sleepy};
+    const auto peerDb=tmp.filePath("sleepy.sqlite");
+    sleepy.start(QCoreApplication::applicationFilePath(),
+       {"--phantom-link-peer",peerDb,QString::number(port),pin,fp});
+    QVERIFY(sleepy.waitForStarted(3000));
+    QTRY_COMPARE_WITH_TIMEOUT(host.linkConnectedControllers().size(),2,4000);
+    QTRY_VERIFY_WITH_TIMEOUT(host.audioEngine().deck(0).scratching,2000);
+    // The helper sends a tempo command and holds Deck A at zero velocity.
+    auto render=[&] {
+      const QByteArray blk=io.read(256*2*sizeof(float));
+      if (blk.size()!=256*2*sizeof(float)) return false;
+      for (int k=0;k<blk.size();k+=sizeof(float)) {
+        float v;
+        std::memcpy(&v,blk.constData()+k,sizeof(float));
+        if (std::abs(v)>1e-5f) return true;
+      }
+      return false;
+    };
+    auto lastB=host.audioEngine().deck(1).playhead;
+#if defined(Q_OS_UNIX) && !defined(Q_OS_ANDROID)
+    // SIGSTOP leaves sockets open, exactly exercising heartbeat expiry
+    // rather than a clean TCP disconnect.
+    QCOMPARE(::kill(static_cast<pid_t>(sleepy.processId()), SIGSTOP),0);
+    QElapsedTimer timer; timer.start();
+    while (timer.elapsed()<6200 && host.linkConnectedControllers().size()==2) {
+      QVERIFY(render());
+      QVERIFY(host.state(1).value("playing").toBool());
+      QVERIFY(host.audioEngine().deck(1).playhead>lastB);
+      lastB=host.audioEngine().deck(1).playhead;
+      QTest::qWait(80);
+      if (timer.elapsed()>400) QVERIFY(!host.audioEngine().deck(0).scratching);
+    }
+    QCOMPARE(host.linkConnectedControllers().size(),1);
+#else
+    // Windows can verify hard process termination (no disconnect message).
+    sleepy.kill();
+    QVERIFY(sleepy.waitForFinished(3000));
+    QTRY_COMPARE_WITH_TIMEOUT(host.linkConnectedControllers().size(),1,5000);
+#endif
+    sleepy.kill();
+    if (sleepy.state()!=QProcess::NotRunning) QVERIFY(sleepy.waitForFinished(3000));
+    QVERIFY(render());
+    QVERIFY(!host.audioEngine().deck(0).scratching);
+    QVERIFY(host.state(0).value("playing").toBool());
+    QVERIFY(host.state(1).value("playing").toBool());
+    QVERIFY(host.audioEngine().deck(1).playhead>lastB);
+    const auto lastA=host.audioEngine().deck(0).playhead;
+    for (int i=0;i<8;++i) QVERIFY(render());
+    QVERIFY(host.audioEngine().deck(0).playhead>lastA);
+    QCOMPARE(survivor.status().value("state").toInt(),4);
+
+    // A fresh session reuses the authenticated identity, not old commands.
+    djfila::PhantomLinkService reconnect(peerDb, QStringLiteral("Sleepy"));
+    reconnect.connectManual("127.0.0.1",quint16(port),QString(),fp,1);
+    QTRY_COMPARE_WITH_TIMEOUT(reconnect.status().value("state").toInt(),4,3000);
+    QTRY_VERIFY_WITH_TIMEOUT(reconnect.remoteSessionState().value("kind").toString()==QStringLiteral("snapshot"),3000);
+    QVERIFY(!host.audioEngine().deck(0).scratching);
+    // Unknown platform lifecycle/microphone events cannot stop host decks.
+    reconnect.sendCommand({{"op","audioFocusLost"},{"id",0},{"value",0}});
+    reconnect.sendCommand({{"op","micMute"},{"id",0},{"value",1}});
+    QTest::qWait(150);
+    QVERIFY(render());
+    QVERIFY(host.state(0).value("playing").toBool());
+    QVERIFY(host.state(1).value("playing").toBool());
+    reconnect.stopSession();
+    QTRY_COMPARE_WITH_TIMEOUT(host.linkConnectedControllers().size(),1,3000);
+    QVERIFY(render());
+    QVERIFY(host.state(0).value("playing").toBool());
+    QVERIFY(host.state(1).value("playing").toBool());
+    QCOMPARE(io.editConflicts.load(),quint64(0));
+    io.stopStream();
+  }
+
   void testOriginalLiveControllerSnapshotAndNoLocalFallback() {
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
@@ -429,5 +536,27 @@ private slots:
   }
 };
 
-QTEST_MAIN(PhantomLinkTests)
+int main(int argc, char** argv) {
+  QGuiApplication app(argc,argv);
+  const auto args=app.arguments();
+  if (args.size()==6 && args[1]=="--phantom-link-peer") {
+    djfila::PhantomLinkService peer(args[2],QStringLiteral("Sleepy"));
+    QTimer hold;
+    bool sentTempo=false;
+    QObject::connect(&hold,&QTimer::timeout,&app,[&] {
+      if (peer.status().value("state").toInt()!=4) return;
+      if (!sentTempo) {
+        peer.sendContinuousControl({{"id",0},{"op","tempo"},{"value",1.05}});
+        sentTempo=true;
+      }
+      peer.sendJogEvent(0,true,0.,0.);
+    });
+    hold.start(30);
+    peer.connectManual("127.0.0.1",quint16(args[3].toInt()),args[4],args[5],1);
+    QTimer::singleShot(30000,&app,&QCoreApplication::quit);
+    return app.exec();
+  }
+  PhantomLinkTests tests;
+  return QTest::qExec(&tests,argc,argv);
+}
 #include "phantom_link_tests.moc"

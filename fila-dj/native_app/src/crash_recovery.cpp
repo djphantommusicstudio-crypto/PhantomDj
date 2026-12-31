@@ -17,8 +17,10 @@ void StudioBackend::attachRecovery(SessionRecovery* recovery) {
   recovery_=recovery;
   if (!recovery_->begin()) recoveryStatus_=QStringLiteral("Private recovery storage unavailable. Retrying.");
   if (recovery_->pending()) {
-    recovery_->setExitReason(PlatformAudioSession::previousExitReason(
-      recovery_->previousPid(),recovery_->previousStarted()));
+    const auto reason=PlatformAudioSession::previousExitReason(
+      recovery_->previousPid(),recovery_->previousStarted());
+    recovery_->setExitReason(reason);
+    recoveryAnrPending_=reason.startsWith(QStringLiteral("application not responding"));
     recoveryStatus_=recovery_->readable()
       ? QStringLiteral("Previous session ended unexpectedly. Restore explicitly or keep the checkpoint for later.")
       : QStringLiteral("The previous checkpoint could not be read. It has not been changed.");
@@ -59,7 +61,7 @@ QVariantMap StudioBackend::recoveryDiagnostics() const {
 void StudioBackend::checkpointRecovery() {
   if (!recovery_ || recovery_->pending()) return;
   const bool wasAvailable=recovery_->available();
-  recovery_->checkpoint(recoveryDecks(),recoveryDiagnostics());
+  recovery_->scheduleCheckpoint(recoveryDecks(),recoveryDiagnostics());
   if (wasAvailable!=recovery_->available()) emit recoveryChanged();
 }
 
@@ -68,7 +70,7 @@ QVariantMap StudioBackend::recoveryInfo() const {
     {"available",false},{"report",QString()},{"status",QString()}};
   return {{"pending",recovery_->pending()},{"busy",recoveryRestoring_},
     {"canRestore",recovery_->pending() && recovery_->readable() && !recovery_->pendingDecks().isEmpty()},
-    {"available",recovery_->available()},{"report",recovery_->report()},{"status",recoveryStatus_}};
+    {"available",recovery_->available()},{"report",recovery_->report()+(recoveryAnrSummary_.isEmpty()?QString():QStringLiteral("\n")+recoveryAnrSummary_)},{"status",recoveryStatus_}};
 }
 
 bool StudioBackend::restoreRecovery() {
@@ -151,6 +153,14 @@ void StudioBackend::recoveryLoaded(int id,unsigned gen,bool ok) {
 
 void StudioBackend::pollRecovery() {
   if (!recovery_) return;
+  if (recoveryAnrPending_) {
+    const auto summary=PlatformAudioSession::previousAnrSummary();
+    if (!summary.isEmpty()) {
+      recoveryAnrSummary_=summary.left(4096);
+      recoveryAnrPending_=false;
+      emit recoveryChanged();
+    }
+  }
   if (!recoveryRestoring_) {
     if (recoveryCheckpointClock_.elapsed()>=2000) {
       recoveryCheckpointClock_.restart();
@@ -214,8 +224,9 @@ bool StudioBackend::discardRecovery() {
 
 bool StudioBackend::copyRecoveryReport() {
   if (!recovery_ || recovery_->report().isEmpty() || !QGuiApplication::clipboard()) return false;
-  QGuiApplication::clipboard()->setText(recovery_->report());
+  QGuiApplication::clipboard()->setText(recovery_->report()+(recoveryAnrSummary_.isEmpty()?QString():QStringLiteral("\n")+recoveryAnrSummary_));
   return true;
 }
 
 } // namespace djfila
+

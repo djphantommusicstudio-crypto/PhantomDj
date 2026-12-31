@@ -3,10 +3,11 @@ name: PHANTOM Android APK
 on:
   workflow_dispatch:
   push:
-    branches: [main, compatibility-stabilization, audio-engine-stability, stability-integration, crash-recovery, android-tempo-anr, android-touch-mixer-redesign, bpm-analysis-stability, automate-deck-transition, local-music-discovery]
+    branches: [main, compatibility-stabilization, audio-engine-stability, stability-integration, crash-recovery, android-tempo-anr, android-touch-mixer-redesign, bpm-analysis-stability, automate-deck-transition, local-music-discovery, android-anr-diagnostics, android-anr-async-recovery, android-background-playback, phantom-link-host-continuity, automate-control-safety, library-performance-stability, ui-performance-audit]
     paths:
       - "fila-dj/native/**"
       - "fila-dj/native_app/**"
+      - "fila-dj/ui/**"
       - "fila-dj/vcpkg.json"
       - "fila-dj/scripts/build-android-arm64.sh"
       - "fila-dj/scripts/stage-android-package.py"
@@ -31,6 +32,14 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Verify bounded ANR trace privacy
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          javac --release 11 -d "$out" fila-dj/native_app/android/src/org/filadj/studio/PhantomAnrTrace.java fila-dj/native_app/tests/PhantomAnrTraceTest.java
+          java -cp "$out" org.filadj.studio.PhantomAnrTraceTest
 
       - name: Use GitHub-hosted Android SDK
         shell: bash
@@ -188,6 +197,9 @@ jobs:
           grep -F "org.filadj.studio.fileprovider" "$OUT/manifest.txt"
           grep -F "android.app.lib_name" "$OUT/manifest.txt"
           grep -F "android.permission.REQUEST_INSTALL_PACKAGES" "$OUT/manifest.txt"
+          grep -F "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" "$OUT/manifest.txt"
+          grep -F "org.filadj.studio.PlaybackService" "$OUT/manifest.txt"
+          grep -F "android.app.background_running" "$OUT/manifest.txt"
           unzip -l "$APK" | grep 'lib/arm64-v8a/'
           (cd "$OUT" && sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256")
           export APK SIGNING_MODE

@@ -11,6 +11,7 @@
 #include <QThread>
 #include <QDateTime>
 #include <utility>
+#include <memory>
 
 namespace djfila {
 namespace {
@@ -122,23 +123,44 @@ void StudioBackend::startLibraryScan(const QStringList& roots,bool android) {
     QSet<QString> seen;
     QVariantList batch;
     QString error;
+    // Bound queued work and SQLite transaction size. The index worker may
+    // wait for the GUI; never the reverse. Closing/cancelling invalidates the
+    // generation, allowing destruction to join the worker without deadlock.
+    constexpr int kBatchRows=24;
+    auto inFlight=std::make_shared<std::atomic_int>(0);
     auto flush=[&] {
-      if (batch.isEmpty()) return;
-      const auto payload=std::exchange(batch,QVariantList{});
-      QMetaObject::invokeMethod(this,[this,token,payload] { applyLibraryScanBatch(token,payload); },Qt::QueuedConnection);
+      while (!batch.isEmpty() && !cancelled()) {
+        while (inFlight->load()>=2 && !cancelled()) QThread::msleep(8);
+        if (cancelled()) break;
+        const auto payload=batch.mid(0,kBatchRows);
+        batch.erase(batch.begin(),batch.begin()+payload.size());
+        ++*inFlight;
+        if (!QMetaObject::invokeMethod(this,[this,token,payload,inFlight] {
+          applyLibraryScanBatch(token,payload);
+          --*inFlight;
+        },Qt::QueuedConnection)) --*inFlight;
+      }
     };
     if (android && !cancelled()) {
       // Connect pre-existing explicit imports to their MediaStore identity
       // without changing their durable copy, history key or manual cue data.
-      QHash<QString,QString> importedAliases;
+      QHash<QString,QString> importedAliases,durableCopies;
+      QHash<QString,QVariantMap> oldSourceRows;
       for (const auto& item:existing) {
         if (cancelled()) break;
         const auto row=item.toMap();
         const QString local=row.value("path").toString(), source=row.value("sourceUri").toString();
-        if (local.startsWith("content://") || !source.startsWith("content://")) continue;
+        if (!source.startsWith("content://")) continue;
         const QString storedIdentity=row.value("sourceIdentity").toString();
         const QString identity=isMusicSourceUri(storedIdentity)?storedIdentity:canonicalMusicUri(source);
-        if (isMusicSourceUri(identity)) importedAliases.insert(identity,local);
+        if (!isMusicSourceUri(identity)) continue;
+        oldSourceRows.insert(identity,row);
+        if (!local.startsWith("content://")) {
+          importedAliases.insert(identity,local);
+          if (QFileInfo(local).isFile()) durableCopies.insert(identity,local);
+        }
+        const QString copy=row.value("localCopy").toString();
+        if (!copy.isEmpty() && QFileInfo(copy).isFile()) durableCopies.insert(identity,copy);
       }
       if (!cancelled()) error=beginAndroidMusicScan();
       if (error.isEmpty() && !cancelled()) {
@@ -153,7 +175,17 @@ void StudioBackend::startLibraryScan(const QStringList& roots,bool android) {
             const QString uri=row.value("path").toString();
             if (!isMusicSourceUri(uri) || seen.contains(uri)) continue;
             seen.insert(uri);
+            const auto old=oldSourceRows.value(uri);
+            const QString priorSig=old.value("indexSignature").toString();
+            const QString durable=durableCopies.value(uri);
+            // Unchanged, currently available rows need neither a GUI merge nor
+            // a disk transaction. A missing row still receives recovery evidence.
+            if (!old.isEmpty() && old.value("exists",true).toBool() &&
+                old.value("sourceIdentity").toString()==uri &&
+                ((!priorSig.isEmpty() && priorSig==row.value("indexSignature").toString()) ||
+                 !durable.isEmpty())) continue;
             if (importedAliases.contains(uri)) row["legacyPath"]=importedAliases.value(uri);
+            if (!durable.isEmpty()) row["durablePathHint"]=durable;
             batch.append(row);
           }
           flush();
@@ -183,7 +215,9 @@ void StudioBackend::startLibraryScan(const QStringList& roots,bool android) {
           seen.insert(path);
           const QString signature=QString::number(info.size())+"-"+QString::number(info.lastModified().toMSecsSinceEpoch());
           QVariantMap row{{"path",path},{"exists",true},{"indexSignature",signature}};
-          if (oldRows.value(path).value("indexSignature").toString()==signature) {
+          const auto prior=oldRows.value(path);
+          if (prior.value("indexSignature").toString()==signature) {
+            if (prior.value("exists",true).toBool()) continue;
             row["metadataUnchanged"]=true;
           } else {
             const auto probe=Media::probe(path);
@@ -194,12 +228,40 @@ void StudioBackend::startLibraryScan(const QStringList& roots,bool android) {
             row["status"]=probe.isEmpty()?QStringLiteral("Unreadable media"):QStringLiteral("Unanalyzed");
           }
           batch.append(row);
-          if (batch.size()>=128) flush();
+          if (batch.size()>=kBatchRows) flush();
         }
         if (!QFileInfo(root).isDir() || !QFileInfo(root).isReadable())
           error=QStringLiteral("Music storage was disconnected. Existing tracks retained.");
       }
       flush();
+    }
+    // Check unavailable files on the worker, only from the starting catalog
+    // snapshot. A concurrently imported/edited track must not be marked missing
+    // from stale evidence, and a permission/storage failure never implies deletion.
+    if (error.isEmpty() && !cancelled() && (!android || musicPermissionState()==1)) {
+      for (const auto& item:existing) {
+        if (cancelled()) break;
+        const auto row=item.toMap();
+        const QString path=row.value("path").toString(), identity=sourceKey(row);
+        bool unavailable=false;
+        if (android) {
+          unavailable=row.value("sourceKind").toString()==QLatin1String("mediastore") &&
+              !QFileInfo(row.value("localCopy").toString()).isFile() &&
+              (path.startsWith("content://") || !QFileInfo(path).isFile()) &&
+              !seen.contains(identity);
+        } else {
+          for (const auto& root:roots) {
+            if (withinRoot(path,root) && !seen.contains(path) && !QFileInfo(path).exists() &&
+                QFileInfo(QFileInfo(path).absolutePath()).isReadable()) unavailable=true;
+          }
+        }
+        if (unavailable && row.value("exists",true).toBool()) {
+          batch.append(QVariantMap{{"path",path},{"exists",false},{"availabilityOnly",true},
+             {"expectedIdentity",identity},{"expectedSignature",row.value("indexSignature")},
+             {"expectedCopy",row.value("localCopy")}});
+        }
+      }
+      if (!cancelled()) flush();
     }
     if (cancelled() && token==libraryScanGeneration_.load())
       error=QStringLiteral("Scan paused to protect audio. Indexed tracks retained; rescan when stable.");
@@ -226,8 +288,12 @@ void StudioBackend::applyLibraryScanBatch(unsigned token,const QVariantList& bat
     if (path.isEmpty()) continue;
     const QString identity=sourceKey(fresh);
     const QString legacy=fresh.take("legacyPath").toString();
+    const QString durable=fresh.take("durablePathHint").toString();
     const bool availabilityOnly=fresh.take("availabilityOnly").toBool();
     const bool unchanged=fresh.take("metadataUnchanged").toBool();
+    const QString expectedIdentity=fresh.take("expectedIdentity").toString();
+    const auto expectedSignature=fresh.take("expectedSignature");
+    const auto expectedCopy=fresh.take("expectedCopy");
     int position=byPath.value(path,-1);
     if (position<0 && !identity.isEmpty()) position=bySource.value(identity,-1);
     if (position<0 && !legacy.isEmpty()) position=byPath.value(legacy,-1);
@@ -235,13 +301,15 @@ void StudioBackend::applyLibraryScanBatch(unsigned token,const QVariantList& bat
     if (position>=0) {
       row=library_[position].toMap();
       const QString priorPath=row.value("path").toString();
+      if (availabilityOnly &&
+          (sourceKey(row)!=expectedIdentity || row.value("indexSignature")!=expectedSignature ||
+           row.value("localCopy")!=expectedCopy ||
+           (row.value("sourceKind").toString()==QLatin1String("mediastore") && musicPermissionState()!=1)))
+        continue;
       // Keep a previously explicit imported copy as its own durable catalog
       // key. Discovering its source must not replace that copy or manual data.
-      if (!identity.isEmpty() && !priorPath.startsWith("content://") &&
-          QFileInfo(priorPath).isFile()) {
-        row["sourceIdentity"]=identity;
-        row["exists"]=true;
-      } else if (!identity.isEmpty() && QFileInfo(row.value("localCopy").toString()).isFile()) {
+      if (!identity.isEmpty() && !durable.isEmpty() &&
+          (durable==priorPath || durable==row.value("localCopy").toString())) {
         row["sourceIdentity"]=identity;
         row["exists"]=true;
       } else if (availabilityOnly || unchanged ||
@@ -262,6 +330,7 @@ void StudioBackend::applyLibraryScanBatch(unsigned token,const QVariantList& bat
       row=fresh;
       row["favorite"]=false;
     }
+    if (position>=0 && row==library_[position].toMap()) continue;
     updates.append(qMakePair(position,row));
   }
   if (updates.isEmpty()) return;
@@ -291,29 +360,10 @@ void StudioBackend::finishLibraryScan(unsigned token,const QStringList& roots,bo
                                       const QSet<QString>& seen,const QString& error) {
   if (token!=libraryScanGeneration_.load() || !libraryScanning_) return;
   const bool permissionLost=android && musicPermissionState()!=1;
-  if (error.isEmpty() && !permissionLost) {
-    QVariantList missing;
-    for (const auto& item:library_) {
-      const auto row=item.toMap();
-      const QString path=row.value("path").toString(), identity=sourceKey(row);
-      bool unavailable=false;
-      if (android) {
-        if (row.value("sourceKind").toString()==QLatin1String("mediastore") &&
-            !QFileInfo(row.value("localCopy").toString()).isFile() &&
-            (path.startsWith("content://") || !QFileInfo(path).isFile()) &&
-            !seen.contains(identity)) unavailable=true;
-      } else {
-        for (const QString& root:roots) {
-          // Never infer deletion from an unreadable parent or disconnected root.
-          if (withinRoot(path,root) && !seen.contains(path) && !QFileInfo(path).exists() &&
-              QFileInfo(QFileInfo(path).absolutePath()).isReadable()) unavailable=true;
-        }
-      }
-      if (unavailable && row.value("exists",true).toBool()) missing.append(QVariantMap{
-        {"path",path},{"exists",false},{"availabilityOnly",true}});
-    }
-    for (int i=0;i<missing.size();i+=128) applyLibraryScanBatch(token,missing.mid(i,128));
-  }
+  Q_UNUSED(roots);
+  Q_UNUSED(seen);
+  // Availability evidence was checked on the worker and applied by bounded
+  // batches; do not probe the filesystem or loop through commits on the GUI.
   if (token!=libraryScanGeneration_.load()) return;
   libraryScanning_=false;
   libraryScanStatus_=permissionLost ? QStringLiteral("Music access revoked. Existing metadata retained.") :

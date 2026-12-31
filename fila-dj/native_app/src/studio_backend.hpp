@@ -376,6 +376,7 @@ private:
   void interruptPlatformAudio(const QString& reason);
   void prepareForRemoteControl();
   bool ensurePlatformAudioForPlayback();
+  void beginBackgroundDeckPlayback();
   void rebuildWaveSummary(int deckIdx);
   QVariantMap buildLinkSnapshot() const;
   QVariantMap buildLinkDelta() const;
@@ -442,6 +443,7 @@ private:
   void saveCues(int,const RealtimeDeckSnapshot* stateOverride=nullptr);
   void maybeScheduleTempoRefinement(int id);
   bool submitControl(const AudioControlCommand& cmd);
+  bool submitManualControl(const AudioControlCommand& cmd);
   RealtimeDeckSnapshot deckSnapshot(int id) const { return audioIo_.engineSnapshot().decks[std::size_t(id)]; }
   QThreadPool pool_, indexer_;
   std::atomic_bool pauseIndex_{};
@@ -455,6 +457,8 @@ private:
   SessionRecovery* recovery_{nullptr};
   bool recoveryRestoring_{}, recoveryOpening_{}, recoveryFailed_{};
   QString recoveryStatus_;
+  QString recoveryAnrSummary_;
+  bool recoveryAnrPending_{};
   QElapsedTimer recoveryClock_, recoveryCheckpointClock_;
   std::array<unsigned,4> recoveryGeneration_{};
   std::array<bool,4> recoveryWaiting_{}, recoveryApplied_{};
@@ -493,6 +497,9 @@ private:
   QByteArray interruptedOutputId_;
   int interruptedChannels_{2};
   bool platformPickerActive_{false};
+  bool platformBackground_{false};
+  bool backgroundPlaybackRequested_{false};
+  int backgroundIdleTicks_{0};
   bool micPermissionPending_{false};
 
   // Phantom Sense private headphone preview & alert/recommendation state
