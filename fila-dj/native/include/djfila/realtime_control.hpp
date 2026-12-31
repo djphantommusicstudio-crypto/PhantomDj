@@ -79,6 +79,63 @@ private:
   std::array<std::atomic<std::uint64_t>,words> data_{};
 };
 
+// SPSC control queue with a single narrow coalescing rule: adjacent tempo
+// writes for the same deck replace the unread tail value. All other commands,
+// including a Match/seek/transport barrier, retain FIFO order. A per-slot
+// try-lock prevents modifying data the render owner is already copying.
+// The render owner never waits; on contention it retries on the next block.
+template<std::size_t Capacity> class RealtimeCommandQueue {
+  static_assert((Capacity & (Capacity-1))==0);
+  struct Slot {
+    std::atomic_flag busy{};
+    AudioControlCommand command{};
+  };
+public:
+  bool push(const AudioControlCommand& cmd) noexcept {
+    const auto head=head_.load(std::memory_order_relaxed);
+    auto tail=tail_.load(std::memory_order_acquire);
+    if (cmd.op==AudioControlOp::Rate && head!=tail) {
+      auto& previous=slots_[(head-1)&(Capacity-1)];
+      if (!previous.busy.test_and_set(std::memory_order_acquire)) {
+        // Consumer advances tail before releasing the slot. Revalidate that
+        // this is still unread after acquiring its flag.
+        tail=tail_.load(std::memory_order_acquire);
+        const bool replace=head!=tail &&
+            previous.command.op==AudioControlOp::Rate &&
+            previous.command.deck==cmd.deck;
+        if (replace) previous.command=cmd;
+        previous.busy.clear(std::memory_order_release);
+        if (replace) return true;
+      }
+    }
+    tail=tail_.load(std::memory_order_acquire);
+    const auto next=(head+1)&(Capacity-1);
+    if (next==tail) return false;
+    slots_[head].command=cmd;
+    head_.store(next,std::memory_order_release);
+    return true;
+  }
+  bool pop(AudioControlCommand& cmd) noexcept {
+    const auto tail=tail_.load(std::memory_order_relaxed);
+    if (tail==head_.load(std::memory_order_acquire)) return false;
+    auto& slot=slots_[tail];
+    if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
+    cmd=slot.command;
+    tail_.store((tail+1)&(Capacity-1),std::memory_order_release);
+    slot.busy.clear(std::memory_order_release);
+    return true;
+  }
+  std::size_t available() const noexcept {
+    return (head_.load(std::memory_order_acquire)-tail_.load(std::memory_order_acquire))&(Capacity-1);
+  }
+  void clear() noexcept {
+    tail_.store(head_.load(std::memory_order_acquire),std::memory_order_release);
+  }
+private:
+  std::array<Slot,Capacity> slots_{};
+  std::atomic_size_t head_{},tail_{};
+};
+
 class RealtimeControlPlane {
 public:
   static constexpr std::size_t kCapacity=512;
@@ -86,7 +143,7 @@ public:
 
   bool submit(const AudioControlCommand& cmd) noexcept {
     if (!valid(cmd)) return false;
-    if (pending_.push(&cmd,1)==1) return true;
+    if (pending_.push(cmd)) return true;
     // Never silently lose a stop/scratch-release command. Overflow is a
     // deliberate transport safety stop, not an unbounded render-thread wait.
     rejected_.fetch_add(1,std::memory_order_relaxed);
@@ -101,7 +158,7 @@ public:
     }
     AudioControlCommand cmd;
     std::size_t n=0;
-    while (n<maxCommands && pending_.pop(&cmd,1)==1) { apply(engine,cmd); ++n; }
+    while (n<maxCommands && pending_.pop(cmd)) { apply(engine,cmd); ++n; }
     if (overflow_.exchange(false,std::memory_order_acq_rel)) {
       pending_.clear();
       emergencyStop(engine);
@@ -231,7 +288,7 @@ private:
     rejectedHandled_=rejected_.load(std::memory_order_relaxed);
   }
   std::uint64_t rejectedHandled_{};
-  LockFreeSpsc<AudioControlCommand,kCapacity> pending_;
+  RealtimeCommandQueue<kCapacity> pending_;
   AtomicAudioSnapshot<RealtimeEngineSnapshot> snapshot_;
   std::atomic<std::uint64_t> rejected_{};
   std::atomic_bool overflow_{};

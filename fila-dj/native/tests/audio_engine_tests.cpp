@@ -130,7 +130,8 @@ void testRealtimeControlOwnership() {
   assert(plane.hasPending()); plane.drain(e); assert(!e.deck(0).cuePreviewOnly);
   assert(plane.submit({AudioControlOp::SplitCue,0,.5,0,0,0,true}));
   plane.drain(e); assert(e.splitCueEnabled());
-  for(std::size_t i=0;i<RealtimeControlPlane::kCapacity-1;++i) assert(plane.submit({AudioControlOp::Rate,0,1.}));
+  // Non-coalescible commands must still exercise the overflow safety stop.
+  for(std::size_t i=0;i<RealtimeControlPlane::kCapacity-1;++i) assert(plane.submit({AudioControlOp::SeekFrame,0,double(i)}));
   assert(!plane.submit({AudioControlOp::PauseRelease,0}));
   plane.drain(e);
   assert(!e.deck(0).playing&&!e.deck(1).playing&&!e.deck(0).scratching);
@@ -138,6 +139,53 @@ void testRealtimeControlOwnership() {
   assert(plane.submit({AudioControlOp::Play,1,0,0,0,0,true}));plane.drain(e);
   assert(e.deck(1).playing);
   std::cout<<"[PASS] Bounded real-time control queue, coherent snapshots, no silent hot-control blocks\n";
+}
+
+void testTempoCoalescingAndOrdering() {
+  auto engine=std::make_unique<AudioEngine>();
+  auto& e=*engine;
+  e.prepare(48000,256);
+  auto tone=makeSine(48000,223,48000,.2f);
+  for(int i=0;i<2;++i) {
+    e.loadDeckBuffer(i,tone,tone,120);
+    e.deck(i).playing=true;
+    e.setDeckLoop(i,0,47998,true);
+  }
+  RealtimeControlPlane plane;
+  // Simulate a blocked renderer during a burst of fine touchscreen movement.
+  // Old FIFO rejects after 511 updates and stops BOTH decks.
+  for(int i=0;i<2048;++i)
+    assert(plane.submit({AudioControlOp::Rate,0,.5+(i%150)*.01}));
+  while(plane.hasPending()) plane.drain(e);
+  assert(plane.rejected()==0 && e.deck(0).playing && e.deck(1).playing);
+  assert(std::abs(e.deck(0).rate-float(.5+(2047%150)*.01))<1e-5f);
+  // Match must see the earlier tempo; the subsequent rate must not replace a
+  // command across the Match barrier.
+  assert(plane.submit({AudioControlOp::Rate,0,1.2}));
+  assert(plane.submit({AudioControlOp::Match,1,0.,0.}));
+  assert(plane.submit({AudioControlOp::Rate,0,.8}));
+  plane.drain(e);
+  assert(std::abs(e.deck(0).rate-.8f)<1e-5f && std::abs(e.deck(1).rate-1.2f)<1e-5f);
+  std::vector<float> l(256),r(256);
+  std::atomic_bool finished{};
+  std::atomic_int faults{};
+  std::thread render([&] {
+    EngineOutputs out{};out.masterL=l.data();out.masterR=r.data();
+    for(int block=0;block<1200 || !finished.load(std::memory_order_acquire) || plane.hasPending();++block) {
+      plane.drain(e);
+      e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+      if(!e.deck(0).playing || !e.deck(1).playing) ++faults;
+      for(size_t i=0;i<l.size();++i) if(!std::isfinite(l[i]) || !std::isfinite(r[i])) ++faults;
+    }
+  });
+  assert(plane.submit({AudioControlOp::KeyLock,0,0,0,0,0,true}));
+  for(int i=0;i<50000;++i)
+    if(!plane.submit({AudioControlOp::Rate,0,.5+(i%150)*.01})) ++faults;
+  assert(plane.submit({AudioControlOp::Rate,0,1.25}));
+  finished.store(true,std::memory_order_release);
+  render.join();
+  assert(faults==0 && plane.rejected()==0 && std::abs(e.deck(0).rate-1.25f)<1e-5f);
+  std::cout<<"[PASS] Rapid tempo changes coalesced; Match FIFO barrier and two-deck playback preserved\\n";
 }
 
 void testMalformedPcmGuard() {
@@ -897,7 +945,7 @@ void testDecoderRecovery() {
 
 int main(int argc,char** argv) {
   if(argc==2 && std::string_view(argv[1])=="--stability-only") {
-    testSmartEngineStability();testRealtimeControlOwnership();testPluginFaultQuarantine();
+    testSmartEngineStability();testRealtimeControlOwnership();testTempoCoalescingAndOrdering();testPluginFaultQuarantine();
     testMalformedPcmGuard();testReverseBoundaries();testDecoderRecovery();
     std::cout<<"PHANTOM focused stability regressions passed.\n";return 0;
   }
@@ -912,6 +960,7 @@ int main(int argc,char** argv) {
   testNativeSmartEngine();
   testSmartEngineStability();
   testRealtimeControlOwnership();
+  testTempoCoalescingAndOrdering();
   testPluginFaultQuarantine();
   testMalformedPcmGuard();
   testReverseBoundaries();
