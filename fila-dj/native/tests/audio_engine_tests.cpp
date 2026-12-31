@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -945,7 +946,7 @@ void testDecoderRecovery() {
 
 void testSingleDeckTransition() {
   auto fixture=[](int direction) {
-    AudioEngine e;e.prepare(48000,256);e.setSafeMode(true);
+    auto storage=std::make_unique<AudioEngine>();auto& e=*storage;e.prepare(48000,256);e.setSafeMode(true);
     std::vector<float> a(96000,0.25f),b(96000,0.25f),l(256),r(256);
     e.loadDeckBuffer(0,a,a);e.loadDeckBuffer(1,b,b);
     for(int d=0;d<2;++d){e.deck(d).volume.reset(1);e.deck(d).trim.reset(1);}
@@ -976,7 +977,7 @@ void testSingleDeckTransition() {
     }
     PlaybackAvailability availability(std::size_t) const noexcept override {return state;}
   } source;
-  AudioEngine buffered;buffered.prepare(48000,256);buffered.setSafeMode(true);
+  auto bufferedStorage=std::make_unique<AudioEngine>();auto& buffered=*bufferedStorage;buffered.prepare(48000,256);buffered.setSafeMode(true);
   std::vector<float> signal(96000,0.25f),l(256),r(256);
   buffered.loadDeckBuffer(0,signal,signal);buffered.deck(0).playing=true;buffered.deck(1).stream=&source;
   buffered.setCrossfader(0,CrossfaderCurve::Smooth);
@@ -989,9 +990,85 @@ void testSingleDeckTransition() {
   for(int k=0;k<110;++k)buffered.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
   assert(!buffered.deck(0).playing && buffered.deck(1).playing);
   buffered.deck(1).stream=nullptr;
-  AudioEngine e;e.prepare(48000,256);std::vector<float>a(48000,0.25f);
+  auto storage=std::make_unique<AudioEngine>();auto& e=*storage;e.prepare(48000,256);std::vector<float>a(48000,0.25f);
   e.loadDeckBuffer(0,a,a);e.deck(0).playing=true;
   assert(!e.startDeckTransition(0,0.5));assert(e.deck(0).playing && !e.deck(1).playing);
+  // Separate output channels reveal outgoing gain even when incoming samples drop out.
+  struct PartialSource final:PlaybackSource {
+    PlaybackAvailability state{PlaybackAvailability::Ready};
+    std::size_t limit{96000};
+    std::size_t frames()const noexcept override{return 96000;}
+    bool sample(std::size_t frame,float,float& l,float& r)noexcept override {
+      if(state!=PlaybackAvailability::Ready || frame>=limit)return false;
+      l=0;r=.25f;return true;
+    }
+    PlaybackAvailability availability(std::size_t)const noexcept override {
+      return state==PlaybackAvailability::Ready?PlaybackAvailability::Buffering:state;
+    }
+  } partial;
+  auto edgeStorage=std::make_unique<AudioEngine>();auto& edge=*edgeStorage;
+  edge.prepare(48000,256);edge.setSafeMode(true);
+  std::vector<float> leftOnly(96000,.25f),quiet(96000,0.f);
+  edge.loadDeckBuffer(0,leftOnly,quiet);edge.deck(1).stream=&partial;
+  for(int d=0;d<2;++d){edge.deck(d).volume.reset(1);edge.deck(d).trim.reset(1);}
+  edge.deck(0).playing=true;edge.setCrossfader(0,CrossfaderCurve::Smooth);
+  assert(edge.startDeckTransition(0,.5));
+  auto serial=edge.deckTransitionSerial();
+  assert(!edge.startDeckTransition(0,.5));assert(edge.deckTransitionSerial()==serial);
+  assert(edge.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Running);
+  auto renderEdge=[&]{edge.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);};
+  for(int k=0;k<40;++k)renderEdge();
+  partial.limit=std::size_t(edge.deck(1).playhead)+128;
+  renderEdge();const float boundary=l.back();renderEdge();
+  assert(std::abs(l.front()-boundary)<0.0001f); // no rollback after partial block
+  partial.limit=96000;renderEdge();
+  assert(std::abs(r.front())<0.0001f); // recovered source fades back from zero
+  for(int i=1;i<64;++i)assert(std::abs(r[i]-r[i-1])<0.005f);
+  partial.state=PlaybackAvailability::Failed;renderEdge();const float failureBoundary=l.back();renderEdge();
+  assert(edge.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Failed);
+  assert(edge.deck(0).playing && !edge.deck(1).playing);
+  assert(std::abs(l.front()-failureBoundary)<0.0001f);
+  for(int k=0;k<5;++k)renderEdge();
+  assert(edge.crossfaderPosition()==0.f && l.back()>0.15f);
+  edge.deck(1).stream=nullptr;
+
+  auto eofStorage=std::make_unique<AudioEngine>();auto& eof=*eofStorage;
+  eof.prepare(48000,256);eof.setSafeMode(true);
+  std::vector<float> shortSignal(12000,.25f);
+  eof.loadDeckBuffer(0,shortSignal,shortSignal);eof.deck(0).playing=true;
+  partial.state=PlaybackAvailability::Buffering;eof.deck(1).stream=&partial;
+  eof.setCrossfader(0,CrossfaderCurve::Smooth);
+  assert(eof.startDeckTransition(0,.5)); // duration bounded by outgoing EOF
+  auto renderEof=[&]{eof.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);};
+  for(int k=0;k<55;++k)renderEof();
+  assert(!eof.deck(0).playing && eof.deck(1).playing);
+  assert(eof.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Running);
+  partial.state=PlaybackAvailability::Ready;renderEof();
+  assert(eof.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Running);
+  assert(std::abs(r.front())<0.0001f); // never jump to full target at outgoing EOF
+  for(int k=0;k<60;++k)renderEof();
+  assert(eof.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Completed);
+  eof.deck(1).stream=nullptr;
+
+  auto cancelStorage=std::make_unique<AudioEngine>();auto& cancel=*cancelStorage;
+  cancel.prepare(48000,256);cancel.setSafeMode(true);
+  cancel.loadDeckBuffer(0,leftOnly,quiet);cancel.loadDeckBuffer(1,quiet,leftOnly);
+  cancel.deck(0).playing=true;cancel.setCrossfader(.3f,CrossfaderCurve::Linear);
+  assert(cancel.startDeckTransition(0,.5));
+  auto renderCancel=[&]{cancel.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);};
+  for(int k=0;k<25;++k)renderCancel();
+  const float cancelL=l.back(),cancelR=r.back();cancel.cancelDeckTransition();renderCancel();
+  assert(std::abs(l.front()-cancelL)<.001f && std::abs(r.front()-cancelR)<.001f);
+  cancel.setCrossfader(.25f,CrossfaderCurve::Linear);
+  for(int k=0;k<5;++k)renderCancel();
+  assert(cancel.crossfaderPosition()==.25f);
+  const float ratio=l.back()/r.back();assert(std::abs(ratio-3.f)<.01f);
+  cancel.deck(1).playing=false;cancel.loadDeckBuffer(1,quiet,leftOnly);
+  cancel.deck(1).playing=true;renderCancel();assert(std::abs(l.back()/r.back()-3.f)<.01f);
+  cancel.deck(1).playing=false;cancel.deck(1).playhead=100;
+  cancel.deck(0).playhead=95998;
+  assert(!cancel.startDeckTransition(0,1.,95999.)); // invalid near-EOF seek never mutates cue on refusal
+  assert(cancel.deck(1).playhead==100);
   std::cout<<"[AUTOMATE] bidirectional smooth single-deck transition and manual takeover OK\n";
 }
 

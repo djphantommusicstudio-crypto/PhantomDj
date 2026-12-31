@@ -274,6 +274,9 @@ private:
   bool transitionReady_{};
   bool transitionHold_{};
   std::array<float,2> transitionHeld_{};
+  std::size_t transitionHoldFrames_{},transitionHoldRemaining_{},transitionRecoveryRemaining_{};
+  float heldGain(std::size_t deck,std::size_t sample) const noexcept;
+  void beginTransitionSettle() noexcept;
   float transitionGain(std::size_t deck,std::size_t sample) const noexcept;
   float crossPos_{0.5f};
   CrossfaderCurve crossCurve_{CrossfaderCurve::Smooth};

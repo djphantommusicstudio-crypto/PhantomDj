@@ -448,7 +448,7 @@ private:
   int mixDeck_{-1}, mixLoading_{-1};
   double mixStartFrame_{-1}, mixNextFrame_{};
   bool mixInternalLoad_{};
-  bool oneShotTransition_{};
+  bool oneShotTransition_{}, transitionSettlePending_{};
   std::uint64_t transitionSerialExpected_{};
   void tickAutomix();
   void endAutomix(const QString& reason);

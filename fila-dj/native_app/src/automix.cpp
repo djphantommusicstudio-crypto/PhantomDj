@@ -8,7 +8,7 @@ namespace djfila {
 void StudioBackend::endAutomix(const QString& reason) {
   const bool oneShot=std::exchange(oneShotTransition_,false);
   automix_=false;
-  if(oneShot) submitControl({AudioControlOp::TransitionCancel});
+  if(oneShot) {transitionSettlePending_=true;submitControl({AudioControlOp::TransitionCancel});}
   if (mixLoading_>=0) ++generation_[mixLoading_];
   mixLoading_=-1;
   mixDeck_=-1;
@@ -41,19 +41,21 @@ bool StudioBackend::startDeckTransition() {
   // are trusted for alignment. Do not change either deck's pitch or speed.
   const auto& x=deckMeta_[from].smart;const auto& y=deckMeta_[from^1].smart;
   double seek=-1.,seconds=4.;
-  const bool aligned=!incoming.playing && x.manualOverride && y.manualOverride && !x.isVariableTempo && !y.isVariableTempo &&
+  bool aligned=!incoming.playing && x.manualOverride && y.manualOverride && !x.isVariableTempo && !y.isVariableTempo &&
       x.bpm>=40 && y.bpm>=40 && std::abs(x.bpm*outgoing.rate-y.bpm*incoming.rate)<0.5;
   if(aligned) {
     const auto phase=[](double v,double beat){return std::fmod(std::fmod(v,beat)+beat,beat)/beat;};
     const double oldPhase=phase(outgoing.playhead/48000.-x.beatOffsetSec,60./x.bpm);
     const double newPhase=phase(incoming.playhead/48000.-y.beatOffsetSec,60./y.bpm);
     const double delta=std::fmod(oldPhase-newPhase+1.,1.)*60./y.bpm*48000.;
-    if(incoming.playhead+delta<double(incoming.frames()-1))seek=incoming.playhead+delta;
-    seconds=std::clamp(8*60./(x.bpm*outgoing.rate),2.,8.);
+    if(std::isfinite(delta) && incoming.playhead+delta+0.5*48000.*incoming.rate<double(incoming.frames()-1)) {
+      seek=incoming.playhead+delta;
+      seconds=std::clamp(8*60./(x.bpm*outgoing.rate),2.,8.);
+    } else aligned=false;
   }
   transitionSerialExpected_=s.transitionSerial+1;
   if(!submitControl({AudioControlOp::TransitionStart,from,seconds,seek}))return false;
-  oneShotTransition_=true;automix_=true;mixDeck_=from;
+  transitionSettlePending_=false;oneShotTransition_=true;automix_=true;mixDeck_=from;
   mixStatus_=aligned?"Automate: confirmed beat grid":"Automate: smooth fade";
   if(!incoming.playing && incoming.stream)updateTrack(deckMeta_[from^1].path,"play",true);
   emit changed();return true;
@@ -97,6 +99,12 @@ bool StudioBackend::startPlaylistMix(const QVariantList& rows) {
 }
 
 void StudioBackend::tickAutomix() {
+  if(transitionSettlePending_ && !automix_ && !audioIo_.hasPendingControls()) {
+    const auto s=audioIo_.engineSnapshot();
+    if(s.transitionStatus!=AudioEngine::DeckTransitionStatus::Running) {
+      mixerValues_[0]=s.crossfade;curveIdx_=s.curve;transitionSettlePending_=false;emit changed();
+    }
+  }
   if(oneShotTransition_ && automix_) {
     const auto s=audioIo_.engineSnapshot();
     if(s.transitionSerial<transitionSerialExpected_)return;
@@ -104,9 +112,15 @@ void StudioBackend::tickAutomix() {
     using Status=AudioEngine::DeckTransitionStatus;
     if(s.transitionStatus==Status::Completed || s.transitionStatus==Status::Failed || s.transitionStatus==Status::Cancelled) {
       const bool done=s.transitionStatus==Status::Completed;
-      if(done)curveIdx_=int(CrossfaderCurve::Smooth);
-      oneShotTransition_=false;endAutomix(done?"Transition complete":"Transition stopped");
-    } else emit changed();
+      curveIdx_=s.curve;
+      const bool failed=s.transitionStatus==Status::Failed;
+      oneShotTransition_=false;endAutomix(done?"Transition complete":failed?"Transition stopped: incoming deck unavailable":"Manual takeover");
+      if(failed)emit problem(mixStatus_);
+    } else {
+      if(s.transitionStatus==Status::Running && s.decks[mixDeck_^1].decodeStatus==PlaybackAvailability::Buffering)
+        mixStatus_=s.decks[mixDeck_].playing?"Automate: waiting for incoming audio":"Outgoing ended: waiting for incoming audio";
+      emit changed();
+    }
     return;
   }
   if (!automix_ || !smart_.canAutomate() || mixDeck_<0 || mixLoading_>=0) return;
