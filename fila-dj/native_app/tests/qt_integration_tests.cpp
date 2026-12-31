@@ -669,17 +669,21 @@ private slots:
     studio.audioEngine().deck(1).playhead=48000.;
     QCOMPARE(studio.state(0).value("frame").toLongLong(),48000LL);
     QCOMPARE(studio.state(1).value("frame").toLongLong(),48000LL);
-    QTRY_VERIFY_WITH_TIMEOUT(scope->property("paintKey").toString().contains("|48000|"),1000);
+    // The key includes both frame and sample rate (48000). Search the exact
+    // frame field, not a substring that also matches the rate before the
+    // 30 ms UI poll. Wait for both independently observed seam fields.
+    QTRY_COMPARE_WITH_TIMEOUT(scope->property("paintKey").toString().section('|',1,1),QStringLiteral("48000"),1500);
+    QTRY_COMPARE_WITH_TIMEOUT(seam->property("paintKey").toString().section('|',0,0),QStringLiteral("187"),1500);
+    QTRY_COMPARE_WITH_TIMEOUT(seam->property("paintKey").toString().section('|',6,6),QStringLiteral("187"),1500);
     const auto seamBefore=seam->property("paintKey").toString();
     const auto scopeBefore=scope->property("paintKey").toString();
-    QVERIFY(seamBefore.startsWith("187|"));
-    QVERIFY(!scopeBefore.isEmpty());
     studio.audioEngine().deck(0).playhead+=1024.;
     studio.audioEngine().deck(1).playhead+=1024.;
     QCOMPARE(studio.state(0).value("frame").toLongLong(),49024LL);
     QCOMPARE(studio.state(1).value("frame").toLongLong(),49024LL);
-    QTRY_VERIFY_WITH_TIMEOUT(scope->property("paintKey").toString().contains("|49024|"),1000);
-    QTRY_VERIFY_WITH_TIMEOUT(seam->property("paintKey").toString().startsWith("191|"),1000);
+    QTRY_COMPARE_WITH_TIMEOUT(scope->property("paintKey").toString().section('|',1,1),QStringLiteral("49024"),1500);
+    QTRY_COMPARE_WITH_TIMEOUT(seam->property("paintKey").toString().section('|',0,0),QStringLiteral("191"),1500);
+    QTRY_COMPARE_WITH_TIMEOUT(seam->property("paintKey").toString().section('|',6,6),QStringLiteral("191"),1500);
     QVERIFY(seam->property("paintKey").toString()!=seamBefore);
     QVERIFY(scope->property("paintKey").toString()!=scopeBefore);
     const auto scopeAfter=scope->property("paintKey").toString();
