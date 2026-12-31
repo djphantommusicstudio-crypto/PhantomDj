@@ -254,7 +254,14 @@ if(NOT ANDROID)
   add_test(NAME djfila_media COMMAND djfila_media_tests)
 endif()
 
-install(TARGETS djfila_studio RUNTIME DESTINATION .)
+if(ANDROID)
+  install(TARGETS djfila_studio
+    LIBRARY DESTINATION .
+    RUNTIME DESTINATION .
+  )
+else()
+  install(TARGETS djfila_studio RUNTIME DESTINATION .)
+endif()
 install(DIRECTORY "${DJFILA_QML_STAGE}" DESTINATION .)
 if(UNIX AND NOT APPLE AND NOT ANDROID)
   install(FILES resources/linux/phantom.desktop DESTINATION share/applications)
