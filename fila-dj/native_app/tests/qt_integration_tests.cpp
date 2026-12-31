@@ -1515,31 +1515,35 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(findItem("phantomTempoA") != nullptr, 1500);
     QVERIFY(!wave->isVisible()); // Opaque mobile hub must not draw the covered detail wave.
 
+    // Seek near a progressive Media chunk boundary before starting the render owner.
+    for (int d : {0, 1}) studio.perform({{"id",d},{"op","seek"},{"value",7.5 / 45.0}});
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("frame").toLongLong() > 7 * 48000 &&
+                             studio.state(1).value("frame").toLongLong() > 7 * 48000, 1500);
+    QTest::qWait(200);
     studio.perform({{"id",0},{"op","play"},{"value",1}});
     studio.perform({{"id",1},{"op","play"},{"value",1}});
     QVERIFY(studio.state(0).value("playing").toBool() && studio.state(1).value("playing").toBool());
     auto& io = studio.audioIo();
-    io.startStream(512, 2);
+    io.startStream(256, 2, 48000, djfila::DevicePcm::Int16, 2048);
     io.setRealtimeActive(true);
     struct StreamGuard {
       djfila::EngineAudioIoDevice& io;
       ~StreamGuard() { io.setRealtimeActive(false); io.stopStream(); }
     } streamGuard{io};
-    std::atomic<int> validBlocks{0}, nonFinite{0}, silentBlocks{0};
+    std::atomic<int> validBlocks{0}, shortBlocks{0}, silentBlocks{0};
     std::jthread audio([&](std::stop_token stop) {
+      QByteArray block(2048 * 2 * sizeof(qint16), 0);
       while (!stop.stop_requested()) {
-        const QByteArray block = io.read(512 * 2 * sizeof(float));
-        if (block.size() == 512 * 2 * sizeof(float)) {
-          const auto* samples = reinterpret_cast<const float*>(block.constData());
-          float peak = 0.0f;
-          for (int j = 0; j < 1024; ++j) {
-            if (!std::isfinite(samples[j])) ++nonFinite;
-            peak = std::max(peak, std::abs(samples[j]));
+        if (io.pullTransport(block.data(), block.size()) == block.size()) {
+          int peak = 0;
+          for (int j = 0; j < 4096; ++j) {
+            const int sample = qFromLittleEndian<qint16>(block.constData() + j * 2);
+            peak = std::max(peak, std::abs(sample));
           }
-          if (peak < 1e-4f) ++silentBlocks;
+          if (peak < 4) ++silentBlocks;
           ++validBlocks;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(11));
+        } else ++shortBlocks;
+        std::this_thread::sleep_for(std::chrono::milliseconds(42));
       }
     });
     const auto startA = studio.state(0).value("frame").toLongLong();
@@ -1549,6 +1553,30 @@ private slots:
       window->resize(size);
       QTest::qWait(120);
       const bool portrait = size.height() > size.width();
+      // Vertical swipe beginning on the fader itself must scroll without
+      // changing its value. Release and return to the top for horizontal tests.
+      auto* scroll = findItem("phantomTouchMixerScroll");
+      auto* scrollFader = findItem(portrait ? "phantomTempoB" : "phantomTempoA");
+      if (portrait) {
+        auto* tab = findItem("phantomMixerDeckB");
+        QVERIFY(tab && tab->isVisible());
+        tap(tab);
+      }
+      QVERIFY(scroll && scrollFader && scrollFader->isVisible());
+      const int scrollDeck = portrait ? 1 : 0;
+      const double previousRate = studio.state(scrollDeck).value("speed").toDouble();
+      const QPoint swipeStart = scrollFader->mapToScene(scrollFader->boundingRect().center()).toPoint();
+      QTest::touchEvent(window, touch).press(0, swipeStart, window);
+      for (int n = 1; n <= 10; ++n) {
+        QTest::touchEvent(window, touch).move(0, swipeStart - QPoint(0, n * 9), window);
+        QTest::qWait(10);
+      }
+      QTest::touchEvent(window, touch).release(0, swipeStart - QPoint(0,90), window);
+      QTRY_VERIFY_WITH_TIMEOUT(scroll->property("contentY").toDouble() > 15.0, 1500);
+      QVERIFY(std::abs(studio.state(scrollDeck).value("speed").toDouble() - previousRate) < 0.015);
+      QVERIFY(QMetaObject::invokeMethod(scroll, "cancelFlick"));
+      scroll->setProperty("contentY", 0);
+      QTest::qWait(100);
       for (int lockDeck : {-1, 0, 1}) {
         for (int d : {0, 1})
           studio.perform({{"id",d},{"op","keyLock"},{"value",d == lockDeck ? 1 : 0}});
@@ -1569,6 +1597,9 @@ private slots:
             return fader->mapToScene(QPointF(x, fader->height() - 16)).toPoint();
           };
           QTest::touchEvent(window, touch).press(0, at(0.5), window);
+          QTest::touchEvent(window, touch).release(0, at(0.5), window);
+          QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(d).value("speed").toDouble() - 0.5) < 0.025, 2000);
+          QTest::touchEvent(window, touch).press(0, at(0.5), window);
           for (int n = 0; n <= 40; ++n) {
             QTest::touchEvent(window, touch).move(0, at(0.5 + 1.5 * n / 40.0), window);
             QTest::qWait(8);
@@ -1580,6 +1611,7 @@ private slots:
           QTest::touchEvent(window, touch).release(0, at(1.25), window);
           QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(d).value("speed").toDouble() - 1.25) < 0.025, 2000);
           QTRY_VERIFY_WITH_TIMEOUT(std::abs(fader->property("shown").toDouble() - 1.25) < 0.025, 2000);
+          QTRY_VERIFY_WITH_TIMEOUT(!fader->property("awaiting").toBool(), 1000);
           QVERIFY(!fader->property("dragging").toBool());
           QVERIFY(studio.state(0).value("playing").toBool() && studio.state(1).value("playing").toBool());
         }
@@ -1591,6 +1623,7 @@ private slots:
     QVERIFY(fader && fader->isVisible());
     const QPoint point = fader->mapToScene(fader->boundingRect().center()).toPoint();
     QTest::touchEvent(window, touch).press(0, point, window);
+    QTest::touchEvent(window, touch).move(0, point + QPoint(30,0), window);
     QTRY_VERIFY_WITH_TIMEOUT(fader->property("dragging").toBool(), 500);
     window->resize(390,844);
     QTRY_VERIFY_WITH_TIMEOUT(!fader->property("dragging").toBool(), 500);
@@ -1600,7 +1633,7 @@ private slots:
     audio.request_stop();
     audio.join();
     QVERIFY(validBlocks.load() > 40);
-    QCOMPARE(nonFinite.load(), 0);
+    QCOMPARE(shortBlocks.load(), 0);
     QVERIFY(silentBlocks.load() < validBlocks.load() / 10);
     QCOMPARE(studio.diagnosticsMap().value("controlQueueRejected").toULongLong(), rejectsBefore);
     QVERIFY(studio.state(0).value("frame").toLongLong() > startA + 4096);

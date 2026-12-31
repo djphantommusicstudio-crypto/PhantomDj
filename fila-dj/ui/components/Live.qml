@@ -866,8 +866,8 @@ Rectangle {
         Timer { interval: 34; repeat: true; running: fader.dragging; onTriggered: fader.flush() }
         Timer { id: ack; interval: 600; onTriggered: fader.awaiting = false }
 
-        // Full-height hit target. MouseArea receives a single synthesized touch
-        // on Android and keeps the gesture instead of letting Flickable steal it.
+        // Full-height hit target. Wait for horizontal intent before claiming
+        // the gesture. A vertical swipe can still scroll even from the fader.
         Text {
             anchors.left: parent.left; anchors.right: readout.left
             anchors.top: parent.top; anchors.topMargin: 1
@@ -898,19 +898,39 @@ Rectangle {
         }
         MouseArea {
             anchors.fill: parent
-            preventStealing: true
+            preventStealing: fader.dragging
             enabled: fader.enabled
+            property real startX: 0
+            property real startY: 0
+            property int pressEpoch: -1
             function at(x) { return fader.from + (x - rail.x) / rail.width * (fader.to - fader.from) }
             onPressed: m => {
-                ack.stop()
-                fader.lastSent = -999
-                fader.dragging = true
-                fader.stage(at(m.x))
-                fader.flush()
+                startX = m.x
+                startY = m.y
+                pressEpoch = liveView.mixerGestureEpoch
             }
-            onPositionChanged: m => { if (pressed && fader.dragging) fader.stage(at(m.x)) }
-            onReleased: m => { if (fader.dragging) { fader.stage(at(m.x)); fader.finish() } }
-            onCanceled: fader.cancelGesture()
+            onPositionChanged: m => {
+                if (!pressed || pressEpoch !== liveView.mixerGestureEpoch) return
+                if (!fader.dragging) {
+                    const dx = Math.abs(m.x - startX), dy = Math.abs(m.y - startY)
+                    if (dx < 8 || dx <= dy) return
+                    ack.stop()
+                    fader.lastSent = -999
+                    fader.dragging = true
+                    fader.stage(at(m.x))
+                    fader.flush()
+                } else fader.stage(at(m.x))
+            }
+            onReleased: m => {
+                if (pressEpoch !== liveView.mixerGestureEpoch) return
+                if (fader.dragging) {
+                    fader.stage(at(m.x))
+                    fader.finish()
+                } else if (Math.abs(m.x - startX) < 8 && Math.abs(m.y - startY) < 8) {
+                    fader.nudge(at(m.x))
+                }
+            }
+            onCanceled: { pressEpoch = -1; fader.cancelGesture() }
         }
     }
 
@@ -1015,6 +1035,7 @@ Rectangle {
                 anchors.bottom: parent.bottom; width: parent.width
                 contentWidth: width; contentHeight: touchContent.implicitHeight
                 clip: true; boundsBehavior: Flickable.StopAtBounds
+                flickableDirection: Flickable.VerticalFlick
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded; interactive: true }
                 Column {
                     id: touchContent
