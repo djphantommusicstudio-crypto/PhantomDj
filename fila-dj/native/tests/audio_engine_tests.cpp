@@ -1127,8 +1127,43 @@ void testSingleDeckTransition() {
   std::cout<<"[AUTOMATE] bidirectional smooth single-deck transition and manual takeover OK\n";
 }
 
+void testAutomateControlPolicy() {
+  auto storage=std::make_unique<AudioEngine>();auto& e=*storage;
+  e.prepare(48000,256);std::vector<float> samples(480000,.2f);
+  for(int i=0;i<4;++i)e.loadDeckBuffer(i,samples,samples);
+  using Status=AudioEngine::DeckTransitionStatus;
+  RealtimeControlPlane p;
+  auto send=[&](const AudioControlCommand& c){assert(p.submit(c));p.drain(e);};
+  auto begin=[&]{
+    e.deck(0).playing=true;for(int i=1;i<4;++i){e.deck(i).playing=false;e.deck(i).scratching=false;}
+    send({AudioControlOp::Crossfade,0,0.,1.});send({AudioControlOp::TransitionStart,0,4.,-1.});
+    assert(e.deckTransitionStatus()==Status::Running);
+  };
+  begin();
+  send({AudioControlOp::Pfl,0,0,0,0,0,true});
+  send({AudioControlOp::MasterGain,0,.7});
+  send({AudioControlOp::SplitCue,0,.8,0,0,0,true});
+  send({AudioControlOp::Scratch,1,0,0,0,0,false});
+  send({AudioControlOp::Volume,2,.5});
+  send({AudioControlOp::Filter,3,.2});
+  assert(e.deckTransitionStatus()==Status::Running);
+  assert(e.deck(0).pfl && e.masterGainTarget()==.7f);
+  send({AudioControlOp::Crossfade,0,.34,1.});
+  assert(e.deckTransitionStatus()==Status::Cancelled && e.crossfaderPosition()==.34f);
+  begin();send({AudioControlOp::Play,0,0,0,0,0,false});
+  assert(e.deckTransitionStatus()==Status::Cancelled && !e.deck(0).playing);
+  begin();send({AudioControlOp::TransitionCancel});
+  assert(e.deckTransitionStatus()==Status::Cancelled);
+  begin();send({AudioControlOp::Play,2,0,0,0,0,true});
+  assert(e.deckTransitionStatus()==Status::Cancelled && e.deck(2).playing);
+  begin();send({AudioControlOp::Scratch,3,.5,0,0,0,true});
+  assert(e.deckTransitionStatus()==Status::Cancelled && e.deck(3).scratching);
+  std::cout<<"[AUTOMATE] monitoring, manual takeover and C/D safety policy OK\n";
+}
+
 int main(int argc,char** argv) {
   testSingleDeckTransition();
+  testAutomateControlPolicy();
   if(argc==2 && std::string_view(argv[1])=="--stability-only") {
     testSmartEngineStability();testOpeningTempoRefinement();testRealtimeControlOwnership();testTempoCoalescingAndOrdering();testPluginFaultQuarantine();
     testMalformedPcmGuard();testReverseBoundaries();testDecoderRecovery();

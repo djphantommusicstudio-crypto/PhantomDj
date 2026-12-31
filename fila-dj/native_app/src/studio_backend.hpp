@@ -442,6 +442,7 @@ private:
   void saveCues(int,const RealtimeDeckSnapshot* stateOverride=nullptr);
   void maybeScheduleTempoRefinement(int id);
   bool submitControl(const AudioControlCommand& cmd);
+  bool submitManualControl(const AudioControlCommand& cmd);
   RealtimeDeckSnapshot deckSnapshot(int id) const { return audioIo_.engineSnapshot().decks[std::size_t(id)]; }
   QThreadPool pool_, indexer_;
   std::atomic_bool pauseIndex_{};

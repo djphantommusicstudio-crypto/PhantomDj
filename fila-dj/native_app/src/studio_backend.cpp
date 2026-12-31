@@ -416,12 +416,12 @@ StudioBackend::StudioBackend(QObject* parent)
   });
   connect(&link_, &PhantomLinkService::hostRemoteJog, this, [this](const QString&, int deckIdx, bool touching, double velocity, double bend) {
     if (deckIdx < 0 || deckIdx >= 4) return;
-    submitControl({AudioControlOp::Scratch,deckIdx,velocity,bend,0,0,touching});
+    submitManualControl({AudioControlOp::Scratch,deckIdx,velocity,bend,0,0,touching});
     emit changed();
   });
   connect(&link_, &PhantomLinkService::hostScratchForceRelease, this, [this](int deckIdx) {
     if (deckIdx < 0 || deckIdx >= 4) return;
-    submitControl({AudioControlOp::Scratch,deckIdx,0,0,0,0,false});
+    submitManualControl({AudioControlOp::Scratch,deckIdx,0,0,0,0,false});
     emit changed();
   });
   connect(&link_, &PhantomLinkService::hostLibraryRequested, this, [this](const QString& deviceId, const QString& query, int offset, int limit) {
@@ -682,6 +682,7 @@ void StudioBackend::setCueMix(double v) {
 }
 
 void StudioBackend::setCurve(int idx) {
+  if(automix_)endAutomix("Manual crossfader control");
   curveIdx_ = std::clamp(idx, 0, 2);
   const auto c = curveIdx_ == 0 ? CrossfaderCurve::Linear
                : (curveIdx_ == 2 ? CrossfaderCurve::Sharp : CrossfaderCurve::Smooth);
@@ -1482,6 +1483,15 @@ bool StudioBackend::submitControl(const AudioControlCommand& cmd) {
   return false;
 }
 
+bool StudioBackend::submitManualControl(const AudioControlCommand& cmd) {
+  if(automix_ && cmd.deck>=0 && cmd.deck<4) {
+    const auto d=deckSnapshot(cmd.deck);
+    if(RealtimeControlPlane::takesOverTransition(cmd,d.playing,d.scratching,d.frames()))
+      endAutomix("Manual takeover");
+  }
+  return submitControl(cmd);
+}
+
 void StudioBackend::action(int deckIdx, int op) {
   if (recoveryRestoring_) cancelRecoveryRestore();
   if (deckIdx < 0 || deckIdx >= 4) return;
@@ -1501,9 +1511,8 @@ void StudioBackend::action(int deckIdx, int op) {
     }
     return;
   }
-  if (automix_ && deckIdx<2) endAutomix("Manual transport");
   const auto d=deckSnapshot(deckIdx);
-  if (op == -2) submitControl({AudioControlOp::Play,deckIdx,0,0,0,0,false});
+  if (op == -2) submitManualControl({AudioControlOp::Play,deckIdx,0,0,0,0,false});
   else if (op == 1) {
     if (!d.playing && d.frames()==0) {
       emit problem(QStringLiteral("Load a track on Deck %1 first.").arg(QChar('A'+deckIdx)));
@@ -1511,9 +1520,9 @@ void StudioBackend::action(int deckIdx, int op) {
     }
     if (!d.playing && !ensurePlatformAudioForPlayback()) return;
     if (previewDeck_==deckIdx) stopTransitionPreview();
-    if (submitControl({AudioControlOp::TogglePlay,deckIdx}) && !d.playing && d.stream)
+    if (submitManualControl({AudioControlOp::TogglePlay,deckIdx}) && !d.playing && d.stream)
       updateTrack(deckMeta_[deckIdx].path,"play",true);
-  } else if (op==0) submitControl({AudioControlOp::StopReset,deckIdx});
+  } else if (op==0) submitManualControl({AudioControlOp::StopReset,deckIdx});
   emit changed();
 }
 
@@ -1624,7 +1633,6 @@ void StudioBackend::perform(const QVariantMap& cmd) {
     return;
   }
 
-  if (automix_ && op!="automix" && (id<2 || op=="level" || op=="curve")) endAutomix("Manual takeover");
   if (op == QStringLiteral("level")) {
     if (k >= 0 && k < static_cast<int>(mixerValues_.size())) {
       mixerValues_[static_cast<std::size_t>(k)] = v;
@@ -1632,17 +1640,17 @@ void StudioBackend::perform(const QVariantMap& cmd) {
         smart_.interruptForManualTakeover();
         setCurve(curveIdx_);
       } else if (k == 1) {
-        submitControl({AudioControlOp::MasterGain,0,v});
+        submitManualControl({AudioControlOp::MasterGain,0,v});
       } else if (k >= 2) {
         const int dIdx = (k - 2) / 4;
         const int sub = (k - 2) % 4;
         if (dIdx >= 0 && dIdx < 4) {
-          if (sub == 0) submitControl({AudioControlOp::Volume,dIdx,v});
+          if (sub == 0) submitManualControl({AudioControlOp::Volume,dIdx,v});
           else {
             const float lo = static_cast<float>((mixerValues_[2 + dIdx * 4 + 1] - 1.0) * 18.0);
             const float md = static_cast<float>((mixerValues_[2 + dIdx * 4 + 2] - 1.0) * 18.0);
             const float hi = static_cast<float>((mixerValues_[2 + dIdx * 4 + 3] - 1.0) * 18.0);
-            submitControl({AudioControlOp::Eq,dIdx,lo,md,hi});
+            submitManualControl({AudioControlOp::Eq,dIdx,lo,md,hi});
           }
         }
       }
@@ -1658,7 +1666,7 @@ void StudioBackend::perform(const QVariantMap& cmd) {
   if (op=="tempo") {
     recoveryLastTempoDeck_=id;
     recoveryLastTempoRate_=std::clamp(v,0.5,2.0);
-    if (submitControl({AudioControlOp::Rate,id,v})) {
+    if (submitManualControl({AudioControlOp::Rate,id,v})) {
       // Do not restart on each move: sustained drags still get updates, and
       // the last move in every burst is followed by a notification.
       if (!tempoChangedTimer_->isActive()) tempoChangedTimer_->start();
@@ -1677,18 +1685,18 @@ void StudioBackend::perform(const QVariantMap& cmd) {
     }
     if(wantPlay && !ensurePlatformAudioForPlayback())return;
     if(wantPlay && previewDeck_==id)stopTransitionPreview();
-    if(submitControl({AudioControlOp::Play,id,0,0,0,0,wantPlay}) && wantPlay && !d.playing && d.stream)
+    if(submitManualControl({AudioControlOp::Play,id,0,0,0,0,wantPlay}) && wantPlay && !d.playing && d.stream)
       updateTrack(deckMeta_[id].path,"play",true);
-  } else if(op=="seek")submitControl({AudioControlOp::SeekFraction,id,v});
-  else if(op=="trim")submitControl({AudioControlOp::Trim,id,v});
-  else if(op=="filter")submitControl({AudioControlOp::Filter,id,v});
-  else if(op=="keyLock")submitControl({AudioControlOp::KeyLock,id,0,0,0,0,v>=0.5});
-  else if(op=="slip")submitControl({AudioControlOp::Slip,id,0,0,0,0,v>=0.5});
-  else if(op=="reverse")submitControl({AudioControlOp::Reverse,id,0,0,0,0,v>=0.5});
-  else if(op=="pfl")submitControl({AudioControlOp::Pfl,id,0,0,0,0,v>=0.5});
+  } else if(op=="seek")submitManualControl({AudioControlOp::SeekFraction,id,v});
+  else if(op=="trim")submitManualControl({AudioControlOp::Trim,id,v});
+  else if(op=="filter")submitManualControl({AudioControlOp::Filter,id,v});
+  else if(op=="keyLock")submitManualControl({AudioControlOp::KeyLock,id,0,0,0,0,v>=0.5});
+  else if(op=="slip")submitManualControl({AudioControlOp::Slip,id,0,0,0,0,v>=0.5});
+  else if(op=="reverse")submitManualControl({AudioControlOp::Reverse,id,0,0,0,0,v>=0.5});
+  else if(op=="pfl")submitManualControl({AudioControlOp::Pfl,id,0,0,0,0,v>=0.5});
   else if(op=="match") {
     if (hasKnownTempo(deckMeta_[id].smart) && hasKnownTempo(deckMeta_[id^1].smart))
-      submitControl({AudioControlOp::Match,id,deckMeta_[id^1].smart.beatOffsetSec,deckMeta_[id].smart.beatOffsetSec});
+      submitManualControl({AudioControlOp::Match,id,deckMeta_[id^1].smart.beatOffsetSec,deckMeta_[id].smart.beatOffsetSec});
     else emit problem(QStringLiteral("Both decks need a detected or confirmed BPM before Sync."));
   } else if(op=="loop") {
     auto loop=d;
@@ -1698,20 +1706,21 @@ void StudioBackend::perform(const QVariantMap& cmd) {
       loop.loopStart=loop.playhead;loop.loopEnd=std::min(double(loop.frames()),loop.playhead+frames);
       loop.loopEnabled=loop.loopEnd>loop.loopStart+64.;
     }
-    if(submitControl({AudioControlOp::LoopSet,id,loop.loopStart,loop.loopEnd,0,0,loop.loopEnabled}))saveCues(id,&loop);
+    if(!d.loopEnabled && !loop.loopEnabled) return;
+    if(submitManualControl({AudioControlOp::LoopSet,id,loop.loopStart,loop.loopEnd,0,0,loop.loopEnabled}))saveCues(id,&loop);
   } else if(op=="jump") {
-    if (hasKnownTempo(deckMeta_[id].smart)) submitControl({AudioControlOp::JumpBeats,id,double(k)});
+    if (hasKnownTempo(deckMeta_[id].smart)) submitManualControl({AudioControlOp::JumpBeats,id,double(k)});
   }
   else if(op=="pad" && k>=0 && k<8) {
     auto& cue=deckMeta_[id].cues[std::size_t(k)];
-    if(cue<0.){cue=d.playhead;saveCues(id);}else submitControl({AudioControlOp::SeekFrame,id,cue});
+    if(cue<0.){cue=d.playhead;saveCues(id);}else submitManualControl({AudioControlOp::SeekFrame,id,cue});
   } else if(op=="clearCue" && k>=0 && k<8) {
     deckMeta_[id].cues[std::size_t(k)]=-1.;saveCues(id);
   } else if(op=="sampler") {
     if(!ensurePlatformAudioForPlayback())return;
     soundboard_.triggerPad(k);
   } else if(op=="wheel") {
-    submitControl({AudioControlOp::Scratch,id,cmd.value("bend").toDouble(),0,0,0,cmd.value("drag").toBool()});
+    submitManualControl({AudioControlOp::Scratch,id,cmd.value("bend").toDouble(),0,0,0,cmd.value("drag").toBool()});
   }
   emit changed();
 }

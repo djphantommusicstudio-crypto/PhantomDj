@@ -126,6 +126,10 @@ private slots:
     studio.action(0,1);
     QVariantList queue{QVariantMap{{"path",first}},QVariantMap{{"path",second}}};
     QVERIFY(studio.startPlaylistMix(queue));
+    // Monitoring and global master gain do not seize playlist automation.
+    studio.perform({{"op","pfl"},{"id",0},{"value",1.}});
+    studio.perform({{"op","level"},{"id",4},{"k",1},{"value",0.7}});
+    QVERIFY(studio.automix());
     QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),2,12000);
     auto& engine=studio.audioEngine();
     engine.deck(0).playhead=150000;
@@ -176,6 +180,56 @@ private slots:
     QVERIFY(!studio.automix());
     QVERIFY(engine.deck(0).playing && engine.deck(1).playing);
     QCOMPARE(studio.value(0),0.4);
+  }
+
+  void testAutomateManualControlPolicy() {
+    auto storage=std::make_unique<djfila::StudioBackend>();auto& studio=*storage;
+    auto& e=studio.audioEngine();
+    using Status=djfila::AudioEngine::DeckTransitionStatus;
+    std::vector<float> signal(48000*10,.25f);
+    for(int i=0;i<4;++i)e.loadDeckBuffer(i,signal,signal);
+    auto perform=[&](const char* op,int id,double value=0.,int k=0) {
+      studio.perform({{"op",QString::fromUtf8(op)},{"id",id},{"value",value},{"k",k}});
+    };
+    auto begin=[&]() {
+      e.deck(0).playing=true;
+      for(int i=1;i<4;++i){e.deck(i).playing=false;e.deck(i).scratching=false;}
+      perform("level",4,0.,0);
+      perform("automix",4,1.);
+      QVERIFY(studio.automix());QVERIFY(e.deckTransitionStatus()==Status::Running);
+    };
+    begin();
+    perform("pfl",0,1.);QVERIFY(e.deck(0).pfl);
+    perform("pfl",1,1.);QVERIFY(e.deck(1).pfl);
+    perform("level",4,.7,1);QCOMPARE(e.masterGainTarget(),.7f);
+    perform("cueMix",0,.8);QCOMPARE(e.cueBlend(),.8f);
+    perform("splitCue",1,1.);QVERIFY(e.splitCueEnabled());
+    perform("level",4,.5,10); // C volume
+    perform("level",4,.5,15); // D EQ
+    perform("filter",2,.3);perform("tempo",3,1.1);
+    perform("pad",0,0.,3); // store a new cue, not seek
+    perform("clearCue",0,0.,3);
+    studio.perform({{"op","wheel"},{"id",0},{"drag",false},{"bend",0.0}});
+    QVERIFY(studio.automix());QVERIFY(e.deckTransitionStatus()==Status::Running);
+    perform("level",4,.34,0);
+    QVERIFY(!studio.automix());QVERIFY(e.deckTransitionStatus()==Status::Cancelled);
+    QCOMPARE(studio.value(0),.34);
+    QCOMPARE(e.crossfaderPosition(),.34f);
+
+    begin();perform("play",0,0.);
+    QVERIFY(!studio.automix());QVERIFY(!e.deck(0).playing);
+    begin();perform("automix",4,0.);
+    QVERIFY(!studio.automix());QVERIFY(e.deckTransitionStatus()==Status::Cancelled);
+    begin();perform("play",2,1.);
+    QVERIFY(!studio.automix());QVERIFY(e.deck(2).playing);
+    begin();studio.action(3,1);
+    QVERIFY(!studio.automix());QVERIFY(e.deck(3).playing);
+    begin();studio.perform({{"op","wheel"},{"id",3},{"drag",true},{"bend",.5}});
+    QVERIFY(!studio.automix());QVERIFY(e.deck(3).scratching);
+    begin();perform("filter",1,.3);
+    QVERIFY(!studio.automix());QVERIFY(e.deckTransitionStatus()==Status::Cancelled);
+    begin();studio.setCurve(2);
+    QVERIFY(!studio.automix());QVERIFY(e.deckTransitionStatus()==Status::Cancelled);
   }
 
   void testExportCopies() {

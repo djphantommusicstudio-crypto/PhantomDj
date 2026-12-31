@@ -172,6 +172,37 @@ public:
   bool splitCueEnabled() const noexcept { return splitCue_; }
   void setSplitCueState(bool v) noexcept { splitCue_=v; }
 
+  // Shared by the GUI dispatcher and the render owner. Monitoring is not
+  // manual takeover; audible A/B manipulation and new C/D playback are.
+  static bool takesOverTransition(const AudioControlCommand& c,bool playing,
+                                  bool scratching,std::size_t frames) noexcept {
+    if (!valid(c)) return false;
+    switch(c.op) {
+    case AudioControlOp::Crossfade:case AudioControlOp::TransitionCancel:return true;
+    default:break;
+    }
+    if(c.deck<0 || c.deck>=int(AudioEngine::kMaxDecks))return false;
+    if(c.op==AudioControlOp::Scratch)
+      return frames && (c.flag || scratching || std::abs(c.b)>1e-4);
+    if(c.deck>=2) {
+      // A third audible deck violates Automate's two-deck contract.
+      return frames && (c.op==AudioControlOp::PlayFrom ||
+                        (c.op==AudioControlOp::Play && c.flag && !playing) ||
+                        (c.op==AudioControlOp::TogglePlay && !playing));
+    }
+    switch(c.op) {
+    case AudioControlOp::Play:case AudioControlOp::PlayFrom:case AudioControlOp::TogglePlay:
+    case AudioControlOp::StopReset:case AudioControlOp::PauseRelease:
+    case AudioControlOp::SeekFrame:case AudioControlOp::SeekFraction:case AudioControlOp::JumpBeats:
+    case AudioControlOp::Rate:case AudioControlOp::Volume:case AudioControlOp::Trim:
+    case AudioControlOp::Eq:case AudioControlOp::Filter:case AudioControlOp::KeyLock:
+    case AudioControlOp::Slip:case AudioControlOp::Reverse:case AudioControlOp::Match:
+    case AudioControlOp::LoopSet:case AudioControlOp::PreviewStart:case AudioControlOp::PreviewRestore:
+      return true;
+    default:return false;
+    }
+  }
+
   void apply(AudioEngine& e,const AudioControlCommand& c) noexcept {
     if (!valid(c)) return;
     switch(c.op) {
@@ -188,8 +219,8 @@ public:
     case AudioControlOp::MicEq:e.setMicEq(c.deck,float(c.a),float(c.b),float(c.c),float(c.d));return;
     default: break;
     }
-    if(c.deck<2 && c.op!=AudioControlOp::Pfl && c.op!=AudioControlOp::Bpm) e.cancelDeckTransition();
     auto& d=e.deck(c.deck);
+    if(takesOverTransition(c,d.playing,d.scratching,d.frames())) e.cancelDeckTransition();
     auto seek=[&](double frame) noexcept {
       d.playhead=std::clamp(frame,0.,double(d.frames()?d.frames()-1:0));
       d.starvedFrames=0;
