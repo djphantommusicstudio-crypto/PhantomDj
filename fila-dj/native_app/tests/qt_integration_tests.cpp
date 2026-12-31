@@ -932,6 +932,120 @@ private slots:
     QVERIFY2(warnings.isEmpty(), "Expected zero QML load warnings/errors");
   }
 
+  void testTempoNotificationsCoalesceWithoutLosingRate() {
+    auto studioStorage=std::make_unique<djfila::StudioBackend>();
+    auto& studio=*studioStorage;
+    QVERIFY(studio.loadDemoTracks());
+    studio.perform({{"id",0},{"op","play"},{"value",1}});
+    QVERIFY(studio.state(0).value("playing").toBool());
+
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"),&studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine,&QQmlApplicationEngine::warnings,this,[&](const QList<QQmlError>& w) { warnings.append(w); });
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+    QVERIFY(!engine.rootObjects().isEmpty());
+    auto* window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+    window->resize(844,390);
+    QTest::qWait(1100);
+    const auto findVisual=[](auto&& self,QQuickItem* item,const QString& name)->QQuickItem* {
+      if (!item) return nullptr;
+      if (item->objectName()==name) return item;
+      for (auto* child:item->childItems()) if (auto* found=self(self,child,name)) return found;
+      return nullptr;
+    };
+    auto* concert=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomConcertMode"));
+    auto* matrix=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomOutputMatrix"));
+    QVERIFY(concert && matrix);
+    auto* input=findVisual(findVisual,concert,QStringLiteral("phantomConcertInputSelector"));
+    auto* output=findVisual(findVisual,matrix,QStringLiteral("phantomOutputSelector"));
+    QVERIFY(input && output);
+    QVERIFY(!concert->isVisible());
+    QVERIFY(!matrix->isVisible());
+    QSignalSpy changed(&studio,&djfila::StudioBackend::changed);
+    QSignalSpy concertCaps(concert,SIGNAL(hwCapsChanged()));
+    QSignalSpy matrixCaps(matrix,SIGNAL(hardwareChanged()));
+    QSignalSpy inputModels(input,SIGNAL(modelChanged()));
+    QSignalSpy outputModels(output,SIGNAL(modelChanged()));
+    QVERIFY(changed.isValid() && concertCaps.isValid() && matrixCaps.isValid() &&
+            inputModels.isValid() && outputModels.isValid());
+
+    // Old path performed 2,048 synchronous changed() deliveries here, one
+    // for each raw drag event, including hidden audio-device ComboBox churn.
+    // This path must notify once at the tail, without delaying engine controls.
+    for (int i=0;i<2048;++i)
+      studio.perform({{"id",0},{"op","tempo"},{"value",0.5+(i%151)*0.01}});
+    studio.perform({{"id",0},{"op","tempo"},{"value",1.291}});
+    QCOMPARE(changed.count(),0);
+    QVERIFY(std::abs(studio.state(0).value("speed").toDouble()-1.291)<1e-5);
+    QTRY_COMPARE_WITH_TIMEOUT(changed.count(),1,1000);
+    QCOMPARE(concertCaps.count(),0);
+    QCOMPARE(matrixCaps.count(),0);
+    QCOMPARE(inputModels.count(),0);
+    QCOMPARE(outputModels.count(),0);
+
+    // Discrete edits retain their synchronous signal semantics even during a burst.
+    studio.perform({{"id",0},{"op","tempo"},{"value",0.8}});
+    studio.perform({{"id",0},{"op","filter"},{"value",0.2}});
+    QCOMPARE(changed.count(),2);
+    QTRY_COMPARE_WITH_TIMEOUT(changed.count(),3,1000);
+
+    // Verify the same coalescing when actual transport ownership is active,
+    // not merely when performing a cold control edit.
+    auto& io=studio.audioIo();
+    io.startStream(256,2,48000,djfila::DevicePcm::Int16,2048);
+    io.setRealtimeActive(true);
+    changed.clear();
+    studio.perform({{"id",1},{"op","play"},{"value",1}});
+    changed.clear();
+    QByteArray packet(2048*4,0);
+    const qint64 start=studio.state(0).value("frame").toLongLong();
+    for (int burst=0;burst<6;++burst) {
+      for (int i=0;i<256;++i)
+        studio.perform({{"id",0},{"op","tempo"},{"value",0.5+(i%151)*0.01}});
+      studio.perform({{"id",0},{"op","tempo"},{"value",1.291}});
+      QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
+      QTRY_VERIFY_WITH_TIMEOUT(changed.count()>=burst+1,1000);
+    }
+    QVERIFY(changed.count()<=6);
+    QCOMPARE(io.rejectedControls(),quint64(0));
+    QVERIFY(std::abs(studio.state(0).value("speed").toDouble()-1.291)<1e-5);
+    QVERIFY(studio.state(0).value("playing").toBool());
+    QVERIFY(studio.state(1).value("playing").toBool());
+    QVERIFY(studio.state(0).value("frame").toLongLong()>start);
+    io.setRealtimeActive(false);
+    io.stopStream();
+
+    // Hidden workspaces receive no unrelated hardware/model refreshes.
+    QCOMPARE(concertCaps.count(),0);
+    QCOMPARE(matrixCaps.count(),0);
+    QCOMPARE(inputModels.count(),0);
+    QCOMPARE(outputModels.count(),0);
+
+    // Re-entering a workspace refreshes current state, but does not rebuild
+    // its unchanged device model on each subsequent changed() notification.
+    window->setProperty("activeWorkspace",1);
+    QTRY_VERIFY_WITH_TIMEOUT(concert->isVisible() && concertCaps.count()>0,1000);
+    const auto concertBefore=concertCaps.count();
+    studio.perform({{"id",0},{"op","tempo"},{"value",1.0}});
+    QTRY_VERIFY_WITH_TIMEOUT(concertCaps.count()>concertBefore,1000);
+    QCOMPARE(inputModels.count(),0);
+    window->setProperty("activeWorkspace",5);
+    QTRY_VERIFY_WITH_TIMEOUT(matrix->isVisible() && matrixCaps.count()>0,1000);
+    const auto matrixBefore=matrixCaps.count();
+    const auto hiddenConcertBefore=concertCaps.count();
+    studio.perform({{"id",0},{"op","tempo"},{"value",1.1}});
+    QTRY_VERIFY_WITH_TIMEOUT(matrixCaps.count()>matrixBefore,1000);
+    QCOMPARE(concertCaps.count(),hiddenConcertBefore);
+    QCOMPARE(outputModels.count(),0);
+    if (!warnings.isEmpty()) for (const auto& w:warnings) qWarning() << "QML warning:" << w.toString();
+    QVERIFY2(warnings.isEmpty(),"Unexpected QML warnings during tempo notification test");
+    qInfo() << "Tempo notification pressure: 2049 raw edits -> 1 changed delivery;"
+                " 6 transport bursts -> at most 6 deliveries; hidden hardware/model refreshes -> 0";
+  }
+
   void testLockFreeLiveEditsAndSoundboardAndScenes() {
     {
       auto studioStorage = std::make_unique<djfila::StudioBackend>();

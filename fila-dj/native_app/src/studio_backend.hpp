@@ -2,6 +2,7 @@
 #include "media.hpp"
 #include "session_recovery.hpp"
 #include <QElapsedTimer>
+#include <QTimer>
 #include "audio_output_adapter.hpp"
 #include "phantom_link.hpp"
 #include "vocal_advisor.hpp"
@@ -413,6 +414,7 @@ private:
   bool saveEntry(const QVariantMap&);
   std::array<bool,4> reportedDecodeFailure_{};
   std::uint64_t pendingControlRecovery_{};
+  QTimer* tempoChangedTimer_{}; // GUI-thread trailing notification, never delays audio commands.
   void saveCues(int,const RealtimeDeckSnapshot* stateOverride=nullptr);
   bool submitControl(const AudioControlCommand& cmd);
   RealtimeDeckSnapshot deckSnapshot(int id) const { return audioIo_.engineSnapshot().decks[std::size_t(id)]; }

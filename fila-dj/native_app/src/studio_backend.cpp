@@ -269,6 +269,15 @@ StudioBackend::StudioBackend(QObject* parent)
       link_(QString::fromStdString(databaseFile()), QString(), this),
       settings_(QStringLiteral("DjFila"), QStringLiteral("Studio")) {
   phantomStartupTrace("backend: members constructed");
+  // A dial can deliver a native move for every touch sample. Rate updates
+  // enter the realtime queue immediately, but the broad changed() signal is
+  // consumed by unrelated QML workspaces. Bound that synchronous fan-out to
+  // one trailing update per 34 ms, preserving all other discrete notifications.
+  tempoChangedTimer_=new QTimer(this);
+  tempoChangedTimer_->setSingleShot(true);
+  tempoChangedTimer_->setTimerType(Qt::PreciseTimer);
+  tempoChangedTimer_->setInterval(34);
+  connect(tempoChangedTimer_,&QTimer::timeout,this,&StudioBackend::changed);
   pool_.setMaxThreadCount(2);
   indexer_.setMaxThreadCount(1);
 #ifdef Q_OS_ANDROID
@@ -482,6 +491,7 @@ StudioBackend::StudioBackend(QObject* parent)
 
 StudioBackend::~StudioBackend() {
   phantomStartupTrace("backend: destructor begin");
+  tempoChangedTimer_->stop();
   checkpointRecovery();
   for (auto& generation : generation_) ++generation; // Cancel queued imports before joining the workers.
   stopTransitionPreview();
@@ -1557,6 +1567,19 @@ void StudioBackend::perform(const QVariantMap& cmd) {
   if (op == QStringLiteral("curve")) { setCurve(k); return; }
 
   if (id < 0 || id >= 4) return;
+  if (op=="tempo") {
+    recoveryLastTempoDeck_=id;
+    recoveryLastTempoRate_=std::clamp(v,0.5,2.0);
+    if (submitControl({AudioControlOp::Rate,id,v})) {
+      // Do not restart on each move: sustained drags still get updates, and
+      // the last move in every burst is followed by a notification.
+      if (!tempoChangedTimer_->isActive()) tempoChangedTimer_->start();
+    } else {
+      // Safety/rejection feedback is never postponed.
+      emit changed();
+    }
+    return;
+  }
   const auto d=deckSnapshot(id);
   if (op=="play") {
     const bool wantPlay=v>=0.5;
@@ -1569,11 +1592,6 @@ void StudioBackend::perform(const QVariantMap& cmd) {
     if(submitControl({AudioControlOp::Play,id,0,0,0,0,wantPlay}) && wantPlay && !d.playing && d.stream)
       updateTrack(deckMeta_[id].path,"play",true);
   } else if(op=="seek")submitControl({AudioControlOp::SeekFraction,id,v});
-  else if(op=="tempo") {
-    recoveryLastTempoDeck_=id;
-    recoveryLastTempoRate_=std::clamp(v,0.5,2.0);
-    submitControl({AudioControlOp::Rate,id,v});
-  }
   else if(op=="trim")submitControl({AudioControlOp::Trim,id,v});
   else if(op=="filter")submitControl({AudioControlOp::Filter,id,v});
   else if(op=="keyLock")submitControl({AudioControlOp::KeyLock,id,0,0,0,0,v>=0.5});

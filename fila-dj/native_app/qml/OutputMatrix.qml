@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 ColumnLayout {
     id: root
+    objectName: "phantomOutputMatrix"
     property var hardware: studio.hardwareCapsMap()
     property int activePairs: Math.ceil(hardware.outputChannels/2)
     property var busNames: ["Off","Master","Headphones","Booth","Stage"]
@@ -34,16 +35,21 @@ ColumnLayout {
         onAccepted: root.commit(root.pendingPair,root.pendingBus,root.pendingLevel,true)
         onRejected: { root.hardware=studio.hardwareCapsMap() }
     }
-    Connections {
-        target: studio
-        function onChanged() {
-            root.hardware = studio.hardwareCapsMap()
-            let names = studio.devices()
-            if (names.join("|") !== output.model.join("|")) output.model = names
+    function refreshHardware() {
+        root.hardware = studio.hardwareCapsMap()
+        if (output) {
+            const names = studio.devices()
+            if (!output.model || names.join("\u001f") !== output.model.join("\u001f"))
+                output.model = names
         }
     }
+    onVisibleChanged: if (root.visible) root.refreshHardware()
+    Connections {
+        target: studio
+        function onChanged() { if (root.visible) root.refreshHardware() }
+    }
     Label { text: "Output routing"; color: "#7dd3fc"; font.bold: true }
-    ComboBox { id: output; Layout.fillWidth: true; model: studio.devices(); Component.onCompleted: currentIndex = Math.max(0,root.hardware.outputIndex) }
+    ComboBox { id: output; objectName: "phantomOutputSelector"; Layout.fillWidth: true; model: studio.devices(); Component.onCompleted: currentIndex = Math.max(0,root.hardware.outputIndex) }
     RowLayout {
         ComboBox { id: channels; model: studio.channelOptions(output.currentIndex); Layout.fillWidth: true; displayText: count ? currentText + " ch" : "Unavailable" }
         ComboBox { id: block; model: [128,256,512,1024,2048]; currentIndex: 1; displayText: currentText + " frames" }

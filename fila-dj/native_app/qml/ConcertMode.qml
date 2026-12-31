@@ -4,6 +4,7 @@ import QtQuick.Layouts
 
 ScrollView {
     id: root
+    objectName: "phantomConcertMode"
     contentWidth: availableWidth
     property int activeMic: 0
     property bool liveInput: false
@@ -28,14 +29,21 @@ ScrollView {
     property var rackModel: studio.micRackSlots(activeMic)
     property var sceneList: studio.concertScenes()
     property var hwCaps: studio.hardwareCapsMap()
+    function refreshHardware() {
+        root.hwCaps = studio.hardwareCapsMap()
+        if (!root.liveInput && input) {
+            const names = studio.inputDevices()
+            // Do not rebuild a hidden/unchanged ComboBox model for a deck gesture.
+            if (!input.model || names.join("\u001f") !== input.model.join("\u001f"))
+                input.model = names
+        }
+    }
+    onVisibleChanged: if (root.visible) root.refreshHardware()
 
     Connections {
         target: studio
         function onConcertUpdated() { root.liveInput=studio.micConnected(); root.rackModel = studio.micRackSlots(root.activeMic); root.sceneList = studio.concertScenes() }
-        function onChanged() {
-            root.hwCaps = studio.hardwareCapsMap()
-            if (!root.liveInput) input.model = studio.inputDevices()
-        }
+        function onChanged() { if (root.visible) root.refreshHardware() }
     }
 
     GridLayout {
@@ -56,7 +64,7 @@ ScrollView {
                 anchors.fill: parent; anchors.margins: 12; spacing: 8
                 Label { text: "NATIVE MICROPHONE MIXER"; color: "#7dd3fc"; font.bold: true }
                 RowLayout {
-                    ComboBox { id: input; Layout.fillWidth: true; enabled: !root.liveInput; model: studio.inputDevices() }
+                    ComboBox { id: input; objectName: "phantomConcertInputSelector"; Layout.fillWidth: true; enabled: !root.liveInput; model: studio.inputDevices() }
                     Button {
                         enabled: root.liveInput || input.count > 0
                         text: root.liveInput ? "Disconnect" : "Mic → Master"
