@@ -6,12 +6,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <numeric>
 
 namespace djfila {
 
 namespace {
 
-constexpr int kSmartCacheVersion = 2;
+constexpr int kSmartCacheVersion = 3;
 
 const std::array<const char*, 12> kNoteNames = {
   "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
@@ -27,6 +28,7 @@ bool parseCamelotCode(const std::string& s, int& num, char& letter) {
   if (s.size() < 2 || s.size() > 3) return false;
   letter = s.back();
   if (letter != 'A' && letter != 'B') return false;
+  if (!std::all_of(s.begin(),s.end()-1,[](char c){return c>='0' && c<='9';})) return false;
   try {
     num = std::stoi(s.substr(0, s.size() - 1));
   } catch (...) {
@@ -35,8 +37,8 @@ bool parseCamelotCode(const std::string& s, int& num, char& letter) {
   return num >= 1 && num <= 12;
 }
 
-double detectBpmSlice(const float* mono, std::size_t n, double sr, double& beatOffsetOut) {
-  beatOffsetOut = 0.0;
+double detectBpmSlice(const float* mono, std::size_t n, double sr, double& beatOffsetOut, double& confidenceOut) {
+  beatOffsetOut = confidenceOut = 0.0;
   if (n < static_cast<std::size_t>(sr * 1.5)) return 0.0;
   const std::size_t hop = std::max<std::size_t>(64, static_cast<std::size_t>(std::round(sr * 0.0125)));
   const std::size_t nFrames = n / hop;
@@ -60,19 +62,33 @@ double detectBpmSlice(const float* mono, std::size_t n, double sr, double& beatO
 
   const std::size_t minLag = std::max<std::size_t>(1, static_cast<std::size_t>(sr * 60.0 / 200.0 / hop));
   const std::size_t maxLag = std::min<std::size_t>(nFrames - 1, std::max<std::size_t>(minLag + 1, static_cast<std::size_t>(sr * 60.0 / 60.0 / hop)));
+  // Positive-only onset autocorrelation gives even random noise a tempo.
+  // Remove the DC onset baseline and normalize overlap energy.
+  const double mean = std::accumulate(onset.begin(), onset.end(), 0.0) / nFrames;
   auto ac = [&](std::size_t lag) {
-    double s = 0.0;
-    for (std::size_t f = lag; f < nFrames; ++f) s += static_cast<double>(onset[f] * onset[f - lag]);
-    return s;
+    double xy = 0.0, xx = 0.0, yy = 0.0;
+    for (std::size_t f = lag; f < nFrames; ++f) {
+      const double x = onset[f] - mean, y = onset[f - lag] - mean;
+      xy += x*y; xx += x*x; yy += y*y;
+    }
+    return xx > 1e-10 && yy > 1e-10 ? xy/std::sqrt(xx*yy) : 0.0;
   };
 
   std::size_t bestLag = 0;
   double bestScore = 0.0;
   for (std::size_t lag = minLag; lag <= maxLag; ++lag) {
+    if (nFrames < lag*4) continue;
     const double sc = ac(lag);
-    if (sc > bestScore) { bestScore = sc; bestLag = lag; }
+    if (sc > bestScore + 1e-6) { bestScore = sc; bestLag = lag; }
   }
-  if (bestScore <= 0.0 || bestLag == 0) return 0.0;
+  if (bestScore < 0.38 || bestLag == 0) return 0.0;
+  // Prefer the shorter credible period over a competing half-tempo peak.
+  for (std::size_t lag = minLag; lag < bestLag; ++lag) {
+    if (ac(lag) >= bestScore*0.94 && ac(lag) >= ac(lag+1)) {
+      bestLag = lag; bestScore = ac(lag); break;
+    }
+  }
+  confidenceOut = std::clamp(bestScore, 0.0, 1.0);
 
   double fracLag = static_cast<double>(bestLag);
   if (bestLag > minLag && bestLag < maxLag) {
@@ -99,26 +115,28 @@ double detectBpmSlice(const float* mono, std::size_t n, double sr, double& beatO
   return bpm;
 }
 
-void detectKeyMono(const float* mono, std::size_t n, double sr, std::string& keyOut, std::string& camelotOut) {
+double detectKeyMono(const float* mono, std::size_t n, double sr, std::string& keyOut, std::string& camelotOut) {
   keyOut.clear(); camelotOut.clear();
-  if (!n || sr < 4000.0) return;
+  if (n < 1024 || sr < 4000.0) return 0.0;
   // Goertzel chroma across octaves 2..6 (60 Hz - 2100 Hz)
   std::array<double, 12> chroma{};
   const std::size_t win = std::min<std::size_t>(n, 4096);
   const std::size_t frames = std::max<std::size_t>(1, std::min<std::size_t>(8, n / win));
   const std::size_t stride = frames > 1 ? (n - win) / (frames - 1) : 0;
+  std::vector<double> window(win);
+  for (std::size_t i=0;i<win;++i) window[i]=0.5-0.5*std::cos(kTwoPi*i/(win-1));
 
   for (int pc = 0; pc < 12; ++pc) {
-    for (int oct = 2; oct <= 5; ++oct) {
-      const int midi = oct * 12 + pc;
+    for (int oct = 2; oct <= 6; ++oct) {
+      const int midi = (oct + 1) * 12 + pc;
       const double freq = 440.0 * std::pow(2.0, (midi - 69) / 12.0);
       if (freq < 65.0 || freq > sr * 0.42) continue;
       const double coeff = 2.0 * std::cos(kTwoPi * freq / sr);
       for (std::size_t f = 0; f < frames; ++f) {
         const float* p = mono + f * stride;
         double s1 = 0.0, s2 = 0.0;
-        for (std::size_t i = 0; i < win; i += 2) {
-          const double s0 = static_cast<double>(p[i]) + coeff * s1 - s2;
+        for (std::size_t i = 0; i < win; ++i) {
+          const double s0 = static_cast<double>(p[i]) * window[i] + coeff * s1 - s2;
           s2 = s1; s1 = s0;
         }
         chroma[pc] += std::sqrt(std::max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2));
@@ -126,13 +144,64 @@ void detectKeyMono(const float* mono, std::size_t n, double sr, std::string& key
     }
   }
 
-  int root = 0;
-  for (int i = 1; i < 12; ++i) if (chroma[i] > chroma[root]) root = i;
-  if (chroma[root] < 1e-4) return;
-
-  const bool isMinor = chroma[(root + 3) % 12] > chroma[(root + 4) % 12];
+  const double total = std::accumulate(chroma.begin(), chroma.end(), 0.0);
+  if (total < 1e-4) return 0.0;
+  const double concentration = *std::max_element(chroma.begin(),chroma.end()) / (total/12.0);
+  // Diffuse, noise-like spectra cannot support a confident musical key.
+  if (concentration < 1.45) return 0.0;
+  const std::array<double,12> major{6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88};
+  const std::array<double,12> minor{6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17};
+  double best=-1.0, runner=-1.0;
+  int root=0; bool isMinor=false;
+  const double mean=total/12.0;
+  for (int pc=0;pc<12;++pc) for (int mode=0;mode<2;++mode) {
+    const auto& profile=mode ? minor : major;
+    const double pmean=std::accumulate(profile.begin(),profile.end(),0.0)/12.0;
+    double xy=0,xx=0,yy=0;
+    for (int k=0;k<12;++k) {
+      const double a=chroma[(pc+k)%12]-mean,b=profile[k]-pmean;
+      xy+=a*b; xx+=a*a; yy+=b*b;
+    }
+    const double score=xx*yy>1e-10 ? xy/std::sqrt(xx*yy) : 0.0;
+    if (score>best) { runner=best; best=score; root=pc; isMinor=mode!=0; }
+    else if (score>runner) runner=score;
+  }
+  if (best<0.40 || best-runner<0.035) return 0.0;
   keyOut = std::string(kNoteNames[root]) + (isMinor ? "m" : "");
   camelotOut = isMinor ? kCamelotMinor[root] : kCamelotMajor[root];
+  return std::clamp(0.35 + best*0.28 + (best-runner)*0.40,0.0,0.78);
+}
+
+bool openingOnly(const SmartAnalysisResult& r) { return r.signature.rfind("preview8-",0)==0 && r.durationSec>8.01; }
+
+void rebuildSuggestions(SmartAnalysisResult& r) {
+  r.suggestedCues.clear(); r.suggestedLoops.clear();
+  if (!(r.durationSec>0) || !(r.bpm>0) || r.bpmConfidence<0.38) return;
+  const double start=std::clamp(r.beatOffsetSec,0.0,r.durationSec);
+  r.suggestedCues.push_back({"INTRO",start});
+  const double barSec=240.0/r.bpm;
+  if (openingOnly(r)) {
+    // Never pretend an eight-second decode revealed a later drop/outro.
+    if (start+barSec*4<=8.0) r.suggestedLoops.push_back({"Intro 4-Bar",start,start+barSec*4});
+    return;
+  }
+  r.suggestedCues.insert(r.suggestedCues.end(), {
+    {"BUILD",r.introEndSec*0.6},{"DROP",r.introEndSec},
+    {"BREAK",r.durationSec*0.5},{"OUTRO",r.outroStartSec}
+  });
+  const double at=std::min(r.durationSec,start+barSec*4.0);
+  if (at>start) r.suggestedLoops.push_back({"Intro 4-Bar",start,at});
+  const double end=std::min(r.durationSec,r.outroStartSec+barSec*4.0);
+  if (end>r.outroStartSec) r.suggestedLoops.push_back({"Outro 4-Bar",r.outroStartSec,end});
+}
+
+void setManualKey(SmartAnalysisResult& r,const std::string& camelot) {
+  for (int i=0;i<12;++i) for (bool minor:{false,true}) {
+    if (camelot==(minor?kCamelotMinor[i]:kCamelotMajor[i])) {
+      r.camelot=camelot; r.key=std::string(kNoteNames[i])+(minor?"m":""); r.keyConfidence=1.0;
+      return;
+    }
+  }
 }
 
 } // namespace
@@ -156,9 +225,11 @@ SmartEngine::~SmartEngine() {
 void SmartEngine::initDb(const std::string& dbPath) {
   std::lock_guard<std::mutex> lk(dbMutex_);
   if (sqlite3_open(dbPath.c_str(), &db_) != SQLITE_OK) {
+    if (db_) sqlite3_close(db_);
     db_ = nullptr;
     return;
   }
+  sqlite3_busy_timeout(db_,100);
   const char* sql =
     "CREATE TABLE IF NOT EXISTS smart_analysis ("
     " track_id TEXT PRIMARY KEY,"
@@ -171,7 +242,7 @@ void SmartEngine::initDb(const std::string& dbPath) {
   sqlite3_exec(db_, sql, nullptr, nullptr, nullptr);
 }
 
-bool SmartEngine::loadCached(const std::string& trackId, const std::string& signature, SmartAnalysisResult& out) {
+bool SmartEngine::loadCached(const std::string& trackId, const std::string& signature, SmartAnalysisResult& out, bool allowLegacyManual) {
   std::lock_guard<std::mutex> lk(dbMutex_);
   if (!db_ || trackId.empty()) return false;
   const char* sql =
@@ -187,7 +258,8 @@ bool SmartEngine::loadCached(const std::string& trackId, const std::string& sign
     const int ver = sqlite3_column_int(st, 2);
     const char* sigPtr = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
     const std::string cachedSig = sigPtr ? sigPtr : "";
-    if (ver == kSmartCacheVersion && (signature.empty() || cachedSig.empty() || cachedSig == signature)) {
+    if ((ver == kSmartCacheVersion || (allowLegacyManual && ver == 2 && sqlite3_column_int(st,3)!=0)) &&
+        (signature.empty() || cachedSig == signature)) {
       out = SmartAnalysisResult{};
       out.trackId = trackId;
       out.name = reinterpret_cast<const char*>(sqlite3_column_text(st, 0)) ? reinterpret_cast<const char*>(sqlite3_column_text(st, 0)) : "";
@@ -214,6 +286,7 @@ bool SmartEngine::loadCached(const std::string& trackId, const std::string& sign
       out.bpmConfidence = sqlite3_column_double(st, 20);
       out.keyConfidence = sqlite3_column_double(st, 21);
       out.fromCache = true;
+      rebuildSuggestions(out);
       found = true;
     }
   }
@@ -263,28 +336,38 @@ SmartAnalysisResult SmartEngine::analyzeSync(
     const std::string& trackId,
     const std::string& name,
     const std::string& signature,
-    bool force) {
-  SmartAnalysisResult res;
-  if (!force && !trackId.empty() && loadCached(trackId, signature, res)) {
-    return res;
-  }
+    bool force, double sourceDurationSec) {
+  SmartAnalysisResult res, legacy;
+  if (!trackId.empty() && loadCached(trackId, signature, legacy,true) &&
+      legacy.cacheVersion==kSmartCacheVersion && !force) return legacy;
+  if (!std::isfinite(sampleRate) || sampleRate<4000 || sampleRate>384000) return res;
 
   const std::size_t n = L.size();
   const std::vector<float>& Rref = R.size() == n ? R : L;
   res.trackId = trackId;
   res.name = name;
   res.signature = signature;
-  res.durationSec = n > 0 ? static_cast<double>(n) / sampleRate : 0.0;
+  const double analyzedSec=static_cast<double>(n)/sampleRate;
+  res.durationSec = std::isfinite(sourceDurationSec) ? std::max(analyzedSec,sourceDurationSec) : analyzedSec;
   if (n == 0) return res;
 
   std::vector<float> mono(n);
-  double sqSum = 0.0;
+  double sqSum = 0.0, leftSq=0.0, rightSq=0.0;
   for (std::size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(L[i]) || !std::isfinite(Rref[i])) return res;
     const float m = 0.5f * (L[i] + Rref[i]);
     mono[i] = m;
     sqSum += static_cast<double>(m * m);
+    leftSq += static_cast<double>(L[i])*L[i];
+    rightSq += static_cast<double>(Rref[i])*Rref[i];
   }
-  res.energy = std::min(1.0, std::sqrt(sqSum / static_cast<double>(n)) * 2.5);
+  const double stereoSq=0.5*(leftSq+rightSq);
+  // Do not classify audible stereo as silence just because L/R cancel in mono.
+  if (sqSum<0.4*stereoSq) {
+    mono=leftSq>=rightSq ? L : Rref;
+    sqSum=std::max(leftSq,rightSq);
+  }
+  res.energy = std::min(1.0, std::sqrt(stereoSq / static_cast<double>(n)) * 2.5);
 
   // Silence bounds (-48 dBFS)
   std::size_t sStart = 0;
@@ -292,7 +375,7 @@ SmartAnalysisResult SmartEngine::analyzeSync(
   std::size_t sEnd = n - 1;
   while (sEnd > sStart && std::abs(mono[sEnd]) < 0.004f) --sEnd;
   res.leadingSilenceSec = static_cast<double>(sStart) / sampleRate;
-  res.trailingSilenceSec = static_cast<double>(n - 1 - sEnd) / sampleRate;
+  res.trailingSilenceSec = openingOnly(res) ? 0.0 : static_cast<double>(n - 1 - sEnd) / sampleRate;
 
   // ITU-R BS.1770 Loudness
   LoudnessMeter meter;
@@ -320,13 +403,14 @@ SmartAnalysisResult SmartEngine::analyzeSync(
   }
 
   // BPM + variable-tempo check across 3 windows
-  res.bpm = detectBpmSlice(mono.data(), n, sampleRate, res.beatOffsetSec);
-  if (res.durationSec >= 9.0) {
+  double rhythmConfidence=0;
+  res.bpm = detectBpmSlice(mono.data(), n, sampleRate, res.beatOffsetSec,rhythmConfidence);
+  if (analyzedSec >= 9.0) {
     std::vector<double> local;
     const std::size_t wLen = n / 3;
     for (std::size_t w = 0; w < 3; ++w) {
-      double dummy = 0.0;
-      const double lb = detectBpmSlice(mono.data() + w * wLen, wLen, sampleRate, dummy);
+      double dummy = 0.0, localConfidence=0.0;
+      const double lb = detectBpmSlice(mono.data() + w * wLen, wLen, sampleRate, dummy,localConfidence);
       if (lb > 0.0) local.push_back(lb);
     }
     if (local.size() >= 2) {
@@ -335,11 +419,10 @@ SmartAnalysisResult SmartEngine::analyzeSync(
       res.isVariableTempo = res.tempoVarianceBpm > 2.5;
     }
   }
-  res.bpmConfidence = res.bpm > 0.0 ? std::max(0.4, 0.96 - res.tempoVarianceBpm * 0.04) : 0.0;
+  res.bpmConfidence = res.bpm > 0.0 ? std::clamp(rhythmConfidence-res.tempoVarianceBpm*0.04,0.0,openingOnly(res)?0.72:0.95) : 0.0;
 
   // Musical Key + Camelot
-  detectKeyMono(mono.data(), n, sampleRate, res.key, res.camelot);
-  res.keyConfidence = !res.camelot.empty() ? (res.energy > 0.08 ? 0.84 : 0.55) : 0.0;
+  res.keyConfidence=detectKeyMono(mono.data(), n, sampleRate, res.key, res.camelot);
 
   // Band presence (Low < 220 Hz vs Vocal Mid 300-3400 Hz)
   BiquadFilter lp, bp;
@@ -356,21 +439,20 @@ SmartAnalysisResult SmartEngine::analyzeSync(
   res.bassPresence = std::sqrt(lowSq / static_cast<double>(n));
   res.vocalPresence = std::clamp(midSq / totSq, 0.0, 1.0);
 
-  // Structure & suggested cues/loops
-  res.introEndSec = std::min(res.durationSec * 0.25, std::max(4.0, res.leadingSilenceSec + 8.0));
-  res.outroStartSec = std::max(res.durationSec * 0.72, res.durationSec - std::max(8.0, res.durationSec * 0.18));
-  const double barSec = res.bpm > 0.0 ? (240.0 / res.bpm) : 2.0;
-  res.suggestedCues = {
-    {"INTRO", res.beatOffsetSec},
-    {"BUILD", res.introEndSec * 0.6},
-    {"DROP", res.introEndSec},
-    {"BREAK", res.durationSec * 0.5},
-    {"OUTRO", res.outroStartSec}
-  };
-  res.suggestedLoops = {
-    {"Intro 4-Bar", res.beatOffsetSec, std::min(res.durationSec, res.beatOffsetSec + barSec * 4.0)},
-    {"Outro 4-Bar", res.outroStartSec, std::min(res.durationSec, res.outroStartSec + barSec * 4.0)}
-  };
+  // Derive only the structures supported by the analyzed coverage.
+  if (!openingOnly(res)) {
+    res.introEndSec=std::min(res.durationSec*0.25,std::max(4.0,res.leadingSilenceSec+8.0));
+    res.outroStartSec=std::max(res.durationSec*0.72,res.durationSec-std::max(8.0,res.durationSec*0.18));
+  }
+  if (legacy.manualOverride) {
+    if (std::isfinite(legacy.bpm) && legacy.bpm>=40 && legacy.bpm<=260) {
+      res.bpm=legacy.bpm; res.bpmConfidence=1.0;
+      res.beatOffsetSec=std::clamp(legacy.beatOffsetSec,0.0,60.0/res.bpm);
+      res.manualOverride=true;
+    }
+    if (legacy.keyConfidence==1.0) { setManualKey(res,legacy.camelot); res.manualOverride=true; }
+  }
+  rebuildSuggestions(res);
 
   if (!trackId.empty()) saveToDb(res);
   return res;
@@ -411,11 +493,12 @@ SmartAnalysisResult SmartEngine::applyManualOverride(
   SmartAnalysisResult r;
   loadCached(trackId, "", r);
   r.trackId = trackId;
-  if (bpm > 0.0) { r.bpm = bpm; r.bpmConfidence = 1.0; }
-  if (!camelot.empty()) { r.camelot = camelot; r.keyConfidence = 1.0; }
-  if (beatOffsetSec >= 0.0) r.beatOffsetSec = beatOffsetSec;
+  if (std::isfinite(bpm) && bpm>=40 && bpm<=260) { r.bpm = bpm; r.bpmConfidence = 1.0; }
+  if (!camelot.empty()) setManualKey(r,camelot);
+  if (std::isfinite(beatOffsetSec) && beatOffsetSec >= 0.0 && r.bpm>0) r.beatOffsetSec = std::min(beatOffsetSec,60.0/r.bpm);
   r.manualOverride = true;
   r.fromCache = false;
+  rebuildSuggestions(r);
   saveToDb(r);
   return r;
 }
@@ -425,9 +508,10 @@ std::vector<SmartAnalysisResult> SmartEngine::listCachedTracks() {
   std::lock_guard<std::mutex> lk(dbMutex_);
   if (!db_) return out;
   sqlite3_stmt* st = nullptr;
-  if (sqlite3_prepare_v2(db_, "SELECT track_id, name, bpm, camelot, energy, lufs FROM smart_analysis;", -1, &st, nullptr) != SQLITE_OK) {
+  if (sqlite3_prepare_v2(db_, "SELECT track_id, name, bpm, camelot, energy, lufs,signature,bpm_conf,key_conf FROM smart_analysis WHERE cache_version=?;", -1, &st, nullptr) != SQLITE_OK) {
     return out;
   }
+  sqlite3_bind_int(st,1,kSmartCacheVersion);
   while (sqlite3_step(st) == SQLITE_ROW) {
     SmartAnalysisResult r;
     const char* id = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
@@ -439,6 +523,8 @@ std::vector<SmartAnalysisResult> SmartEngine::listCachedTracks() {
     r.camelot = cam ? cam : "";
     r.energy = sqlite3_column_double(st, 4);
     r.lufs = sqlite3_column_double(st, 5);
+    const char* sig = reinterpret_cast<const char*>(sqlite3_column_text(st,6));
+    r.signature=sig?sig:""; r.bpmConfidence=sqlite3_column_double(st,7); r.keyConfidence=sqlite3_column_double(st,8);
     out.push_back(std::move(r));
   }
   sqlite3_finalize(st);
@@ -475,10 +561,10 @@ std::vector<NextTrackRecommendation> SmartEngine::recommendNextTracks(
     if (!active.trackId.empty() && c.trackId == active.trackId) continue;
     int score = 0;
     std::string reason;
-    const bool harm = isHarmonicMatch(active.camelot, c.camelot);
+    const bool harm = active.keyConfidence>=0.4 && c.keyConfidence>=0.4 && isHarmonicMatch(active.camelot, c.camelot);
     if (harm) { score += 42; reason += "Harmonic " + c.camelot + "; "; }
     double deltaPct = 100.0;
-    if (active.bpm > 0.0 && c.bpm > 0.0) {
+    if (active.bpm > 0.0 && c.bpm > 0.0 && active.bpmConfidence>=0.38 && c.bpmConfidence>=0.38) {
       for (double mult : {1.0, 2.0, 0.5}) {
         deltaPct = std::min(deltaPct, std::abs(c.bpm * mult - active.bpm) / active.bpm * 100.0);
       }
@@ -496,7 +582,10 @@ std::vector<NextTrackRecommendation> SmartEngine::recommendNextTracks(
     }
     out.push_back({c, std::clamp(score, 0, 100), harm, deltaPct, reason});
   }
-  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.score > b.score; });
+  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+    if (a.score!=b.score) return a.score>b.score;
+    return a.track.trackId<b.track.trackId;
+  });
   return out;
 }
 
@@ -507,7 +596,7 @@ TransitionPlan SmartEngine::planTransition(const SmartAnalysisResult& fromTrack,
   p.durationSec = (240.0 / bpm) * p.bars;
   p.exitSec = fromTrack.outroStartSec > 0.0 ? fromTrack.outroStartSec : std::max(0.0, fromTrack.durationSec - p.durationSec);
   p.entrySec = toTrack.beatOffsetSec;
-  p.harmonic = isHarmonicMatch(fromTrack.camelot, toTrack.camelot);
+  p.harmonic = fromTrack.keyConfidence>=0.4 && toTrack.keyConfidence>=0.4 && isHarmonicMatch(fromTrack.camelot, toTrack.camelot);
   p.vocalCollision = (fromTrack.vocalPresence >= 0.35 && toTrack.vocalPresence >= 0.35);
   p.bassCollision = (fromTrack.bassPresence > 0.12 && toTrack.bassPresence > 0.12);
   p.gainMatchDb = std::clamp(fromTrack.lufs - toTrack.lufs, -6.0, 6.0);

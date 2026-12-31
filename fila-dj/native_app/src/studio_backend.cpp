@@ -827,7 +827,7 @@ bool StudioBackend::openTrack(int id, const QString& file) {
     if (ok) {
       QFileInfo fi(path);
       auto sig=QString("preview8-%1-%2").arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch());
-      analysis=smart_.analyzeSync(src->left,src->right,48000,path.toStdString(),displayName.toStdString(),sig.toStdString());
+      analysis=smart_.analyzeSync(src->left,src->right,48000,path.toStdString(),displayName.toStdString(),sig.toStdString(),false,src->frames()/48000.);
     }
     QMetaObject::invokeMethod(this,[this,id,src,gen,ok,analysis,path,displayName,safImport,file] {
       if (gen!=generation_[id] || linkClientRequested_ || link_.status().value("role") == QLatin1String("client")) return;
@@ -2015,6 +2015,10 @@ QVariantList StudioBackend::smartRecommendations(int deckIdx) {
   for (const auto& r : recs) {
     const QString path = QString::fromStdString(r.track.trackId);
     if (dismissedRecs_.contains(path) || loadedPaths.contains(path)) continue;
+    const QFileInfo media(path);
+    if (!media.isFile()) continue;
+    const QString signature=QString("preview8-%1-%2").arg(media.size()).arg(media.lastModified().toMSecsSinceEpoch());
+    if (QString::fromStdString(r.track.signature)!=signature) continue;
     QVariantMap m;
     m[QStringLiteral("path")] = path;
     m[QStringLiteral("name")] = QString::fromStdString(r.track.name);
@@ -2034,7 +2038,7 @@ QVariantList StudioBackend::smartRecommendations(int deckIdx) {
       if (out.size() >= 3) break;
       const auto e = row.toMap();
       const QString p = e.value("path").toString();
-      if (p.isEmpty() || !e.value("exists", true).toBool() || loadedPaths.contains(p) ||
+      if (p.isEmpty() || !e.value("exists", true).toBool() || !QFileInfo(p).isFile() || loadedPaths.contains(p) ||
           dismissedRecs_.contains(p) || used.contains(p)) continue;
       const double bpm = e.value("bpm").toDouble();
       const double diff = (active.bpm > 0 && bpm > 0) ? std::abs(bpm - active.bpm) : 0.0;
@@ -2045,9 +2049,9 @@ QVariantList StudioBackend::smartRecommendations(int deckIdx) {
         {"path", p},
         {"name", e.value("name").toString()},
         {"bpm", bpm},
-        {"camelot", e.value("key").toString()},
-        {"energy", 0.5},
-        {"score", std::max(0.1, 1.0 - diff / 25.0)},
+        {"camelot", e.value("camelot").toString()},
+        {"energy", e.value("energy").toDouble()},
+        {"score", (active.bpm>0 && bpm>0) ? std::clamp(100.0 - diff * 4.0, 0.0, 100.0) : 0.0},
         {"reason", reason}
       });
       used.insert(p);

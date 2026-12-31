@@ -89,9 +89,9 @@ ScrollView {
                 text: !root.plan.ready ? "Load decks A and B for a transition estimate" :
                       "A → B Transition (" + (root.plan.bars || 8) + " bars · " + Number(root.plan.durationSec || 0).toFixed(1) + "s · " + (root.plan.style || "fade") + ")" +
                       (root.plan.suggestedExit !== undefined ? "\nEstimated 8-bar boundary · " + root.plan.suggestedExit.toFixed(1) + "s" : "") +
-                      "\nHarmonic: " + (root.plan.harmonic ? "YES" : "NO") +
-                      " · Vocal Collision: " + (root.plan.vocalCollision ? "WARNING" : "CLEAR") +
-                      " · Bass Collision: " + (root.plan.bassCollision ? "WARNING" : "CLEAR") +
+                      "\nHarmonic: " + (root.plan.keyConfidence < 0.4 ? "UNKNOWN" : (root.plan.harmonic ? "MATCH ESTIMATE" : "NO MATCH ESTIMATE")) +
+                      " · Vocal Collision: " + (root.plan.vocalCollision ? "POSSIBLE RISK" : "NOT VERIFIED") +
+                      " · Bass Collision: " + (root.plan.bassCollision ? "POSSIBLE RISK" : "NOT VERIFIED") +
                       "\nGain Match: " + Number(root.plan.gainMatchDb || 0).toFixed(1) + " dB" +
                       "\nEQ Advice: " + (root.plan.eqAdvice || "Load tracks on Decks A & B")
             }

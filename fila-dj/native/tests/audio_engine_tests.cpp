@@ -18,6 +18,8 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <random>
+#include <sqlite3.h>
 #include <sstream>
 #include <vector>
 
@@ -300,9 +302,7 @@ void testAll26PluginsRealSignals() {
 
 // 5. Native Smart Engine (SQLite3 versioned cache, async worker, manual override & assistant)
 void testNativeSmartEngine() {
-  const std::string dbPath = "/tmp/djfila_smart_test.sqlite";
-  std::error_code ec;
-  std::filesystem::remove(dbPath, ec);
+  const std::string dbPath = ":memory:";
 
   SmartEngine sm(dbPath);
   const double sr = 8000.0;
@@ -337,9 +337,82 @@ void testNativeSmartEngine() {
   sm.interruptForManualTakeover();
   assert(!sm.canAutomate() && sm.mode() == SmartMode::Assisted);
 
-  std::filesystem::remove(dbPath, ec);
   std::cout << "[PASS] Native C++ Smart Engine (SQLite3 cache, BPM=" << r1.bpm << ", key=" << r1.camelot
             << ", manual override & safety modes)\n";
+}
+
+// Smart analysis should never claim noise is a song or confuse a decode preview with the whole track.
+void testSmartEngineStability() {
+  SmartEngine sm;
+  constexpr int sr=48000, n=8*sr;
+  std::vector<float> pulse(n), opposite(n), noise(n);
+  for (int i=0;i<n;++i) {
+    pulse[i]=(i%(sr/2))<1000 ? 0.7f*std::sin(kTwoPi*100*i/sr) : 0.0f;
+    opposite[i]=-pulse[i];
+  }
+  std::mt19937 rng(29);
+  for (auto& sample:noise) sample=0.5f*static_cast<float>(rng()>>8)/16777215.0f-0.25f;
+  auto fresh=sm.analyzeSync(pulse,pulse,sr,"preview","Track","preview8-123-456",false,180.);
+  assert(std::abs(fresh.bpm-120.)<1. && fresh.durationSec==180.);
+  assert(fresh.suggestedCues.size()==1 && fresh.suggestedCues.front().label=="INTRO");
+  assert(fresh.outroStartSec==0. && fresh.bpmConfidence<=0.72);
+  auto cached=sm.analyzeSync(pulse,pulse,sr,"preview","Track","preview8-123-456",false,180.);
+  assert(cached.fromCache && cached.suggestedCues.size()==fresh.suggestedCues.size());
+  auto manual=sm.applyManualOverride("preview",123,"8A",.01);
+  assert(manual.manualOverride && manual.bpmConfidence==1. && manual.key=="Am");
+  assert(manual.suggestedCues.size()==1 && manual.suggestedCues.front().timeSec==.01);
+  auto white=sm.analyzeSync(noise,noise,sr,"noise","Noise","preview8-noise",false,120.);
+  assert(white.bpm==0. && white.bpmConfidence==0. && white.keyConfidence==0.);
+  auto phase=sm.analyzeSync(pulse,opposite,sr,"phase","Opposite channels","preview8-phase",false,180.);
+  assert(std::abs(phase.bpm-120.)<1. && phase.energy>0.1);
+  sm.analyzeSync(pulse,pulse,sr,"changed","Old");
+  auto changed=sm.analyzeSync(noise,noise,sr,"changed","New","preview8-new",false,160.);
+  assert(!changed.fromCache && changed.name=="New");
+  const auto invalid=sm.analyzeSync(pulse,pulse,0.,"invalid","Invalid");
+  assert(invalid.durationSec==0.);
+  assert(!SmartEngine::isHarmonicMatch("1xA","1A"));
+  // Simulate a v2 cache created before the corrected estimator: preserve a
+  // verified manual grid, never return the stale automatic profile.
+  const auto legacyPath=(std::filesystem::temp_directory_path()/"phantom-smart-legacy-audit.sqlite").string();
+  std::error_code ec; std::filesystem::remove(legacyPath,ec);
+  {
+    SmartEngine old(legacyPath);
+    old.analyzeSync(pulse,pulse,sr,"legacy","Legacy","preview8-legacy",false,180.);
+    old.applyManualOverride("legacy",126,"8A",.02);
+  }
+  sqlite3* db=nullptr;
+  assert(sqlite3_open(legacyPath.c_str(),&db)==SQLITE_OK);
+  assert(sqlite3_exec(db,"UPDATE smart_analysis SET cache_version=2,duration_sec=8;",nullptr,nullptr,nullptr)==SQLITE_OK);
+  assert(sqlite3_close(db)==SQLITE_OK);
+  {
+    SmartEngine migrated(legacyPath);
+    auto old=migrated.analyzeSync(pulse,pulse,sr,"legacy","Legacy","preview8-legacy",false,180.);
+    assert(!old.fromCache && old.manualOverride && old.bpm==126. && old.beatOffsetSec==.02);
+    assert(old.durationSec==180. && old.camelot=="8A" && old.cacheVersion==3);
+  }
+  std::filesystem::remove(legacyPath,ec);
+  std::cout<<"[PASS] Smart Engine truthful preview, noise rejection, stereo, and cache parity\n";
+}
+
+void testReverseBoundaries() {
+  AudioEngine e; e.prepare(48000,256); e.setSafeMode(true);
+  e.setCrossfader(0,CrossfaderCurve::Linear); e.setMasterGain(1);
+  std::vector<float> samples(48000,.5f),left(256),right(256);
+  EngineOutputs out{}; out.masterL=left.data(); out.masterR=right.data();
+  e.loadDeckBuffer(0,samples,samples,120);
+  auto& d=e.deck(0); d.playhead=10; d.playing=true; d.reverse=true;
+  d.volume.reset(1); d.trim.reset(1);
+  e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+  assert(!d.playing && d.playhead==0 && std::abs(left.back())<1e-8);
+  d.playhead=samples.size()-1; d.playing=true;
+  e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+  assert(d.playing && d.playhead==samples.size()-1-256);
+  d.playhead=100.2; d.rate=1.5f;
+  e.setDeckLoop(0,100.,300.,true);
+  e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+  const double expected=100.+std::fmod(std::fmod(100.2-384.-100.,200.)+200.,200.);
+  assert(d.playing && std::abs(d.playhead-expected)<1e-7);
+  std::cout<<"[PASS] Reverse transport stops at boundary and retains loop phase\n";
 }
 
 // 6. Soundcheck Safety & Background Multitrack WAV Recorder (PCM16 + Float32)
@@ -369,7 +442,7 @@ void testSoundcheckAndMultitrackRecorder() {
   vp.name = "Main Club Hall";
   vp.mic0Gain = 0.52f;
   vp.mic0Preset = "Concert Vocals";
-  const std::string vpPath = "/tmp/djfila_venue_test.cfg";
+  const std::string vpPath = (std::filesystem::temp_directory_path()/"djfila_venue_test.cfg").string();
   assert(sc.saveVenueProfile(vpPath, vp));
   VenueProfile loaded;
   assert(sc.loadVenueProfile(vpPath, loaded) && loaded.name == "Main Club Hall");
@@ -377,8 +450,8 @@ void testSoundcheckAndMultitrackRecorder() {
   std::filesystem::remove(vpPath, ec);
 
   // Background multitrack WAV recorder (32-bit Float simultaneous Master + Mic stems)
-  const std::string fMst = "/tmp/djfila_rec_master.wav";
-  const std::string fMic = "/tmp/djfila_rec_mic.wav";
+  const std::string fMst = (std::filesystem::temp_directory_path()/"djfila_rec_master.wav").string();
+  const std::string fMic = (std::filesystem::temp_directory_path()/"djfila_rec_mic.wav").string();
   MultitrackWavRecorder rec;
   assert(rec.start(48000.0, WavFormat::Float32, {{"master", fMst}, {"mic", fMic}}));
   auto tone = makeSine(48000.0, 440.0f, 256, 0.4f);
@@ -703,6 +776,8 @@ int main() {
   testAdvancedFeedbackSuppression();
   testAll26PluginsRealSignals();
   testNativeSmartEngine();
+  testSmartEngineStability();
+  testReverseBoundaries();
   testSoundcheckAndMultitrackRecorder();
   testLongDurationSyntheticStress();
   std::cout << "ALL PHASE 7 NATIVE C++20 AUDIO, SMART, SOUNDCHECK & STRESS TESTS PASSED.\n";

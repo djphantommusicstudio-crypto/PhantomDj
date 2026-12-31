@@ -31,7 +31,7 @@ struct SmartAnalysisResult {
   std::string trackId;
   std::string name;
   std::string signature;
-  int cacheVersion{2};
+  int cacheVersion{3};
   bool fromCache{false};
   bool manualOverride{false};
 
@@ -97,7 +97,8 @@ public:
       const std::string& trackId,
       const std::string& name,
       const std::string& signature = "",
-      bool force = false);
+      bool force = false,
+      double sourceDurationSec = 0.0);
 
   void analyzeAsync(
       std::vector<float> L,
@@ -108,7 +109,8 @@ public:
       std::string signature,
       std::function<void(SmartAnalysisResult)> onDone);
 
-  bool loadCached(const std::string& trackId, const std::string& signature, SmartAnalysisResult& out);
+  bool loadCached(const std::string& trackId, const std::string& signature, SmartAnalysisResult& out,
+                  bool allowLegacyManual = false);
   SmartAnalysisResult applyManualOverride(const std::string& trackId, double bpm, const std::string& camelot, double beatOffsetSec);
   std::vector<SmartAnalysisResult> listCachedTracks();
 

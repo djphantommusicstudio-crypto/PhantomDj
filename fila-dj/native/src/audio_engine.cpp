@@ -351,6 +351,7 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
   }
 
   const float step = d.scratching ? d.scratchVelocity : (d.reverse ? -d.rate : d.rate);
+  const bool validLoop=d.loopEnabled && d.loopEnd>d.loopStart;
   const float keyRatio = (d.keyLock && !d.scratching && std::abs(step) > 0.1f)
                            ? std::clamp(1.0f / std::abs(step), 0.25f, 4.0f)
                            : 1.0f;
@@ -364,8 +365,15 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
       if (d.slipHead >= static_cast<double>(len)) d.slipHead = static_cast<double>(len - 1);
     }
 
-    if (d.playhead < 0.0) d.playhead = 0.0;
-    if (d.playhead >= static_cast<double>(len - 1)) {
+    if (d.playhead < 0.0) {
+      d.playhead=0.0;
+      // Reverse transport has reached the beginning. A held scratch is
+      // different: it may still move forward from the clamped boundary.
+      if (step<0.0f && !d.scratching && !validLoop) { d.playing=false; break; }
+    }
+    if (d.playhead >= static_cast<double>(len - 1) && step<0.0f) {
+      d.playhead=static_cast<double>(len-1);
+    } else if (d.playhead >= static_cast<double>(len - 1)) {
       if (d.loopEnabled && d.loopEnd > d.loopStart) {
         d.playhead = d.loopStart;
       } else {
@@ -386,10 +394,15 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
     }
 
     d.playhead += static_cast<double>(step);
-    if (d.loopEnabled && d.loopEnd > d.loopStart && !d.scratching) {
+    if (validLoop && !d.scratching) {
       if (step > 0.0f && d.playhead >= d.loopEnd) d.playhead = d.loopStart + std::fmod(d.playhead - d.loopStart, d.loopEnd - d.loopStart);
-      if (step < 0.0f && d.playhead < d.loopStart) d.playhead = d.loopEnd - 1.0;
+      if (step < 0.0f && d.playhead < d.loopStart) {
+        const double span=d.loopEnd-d.loopStart;
+        d.playhead=d.loopStart+std::fmod(std::fmod(d.playhead-d.loopStart,span)+span,span);
+      }
     }
+
+    const bool reverseEnd=step<0.0f && d.playhead<0.0 && !d.scratching && !validLoop;
 
     if (d.keyLock && !d.scratching) {
       float kL = 0.0f, kR = 0.0f;
@@ -422,6 +435,7 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
 
     outL[i] += sL * xfade;
     outR[i] += sR * xfade;
+    if (reverseEnd) { d.playhead=0.0; d.playing=false; break; }
   }
   d.peakMeter = pk;
 }
