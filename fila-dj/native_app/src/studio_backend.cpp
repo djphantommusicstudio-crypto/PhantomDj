@@ -177,6 +177,7 @@ qint64 EngineAudioIoDevice::readData(char* data, qint64 maxlen) {
   }
   struct Release { std::atomic_flag& flag; ~Release() { flag.clear(); } } release{processing_};
   outputAdapter_.render(data,n,[this](float* dst,std::size_t frames) { renderFloatFrames(dst,frames); });
+  controlPlane_.publish(*engine_);
   const auto elapsed=std::chrono::steady_clock::now()-started;
   const auto budget=std::chrono::nanoseconds(n*1000000000ULL/outputAdapter_.rate());
   if (elapsed>budget) ++callbackMisses;
@@ -216,7 +217,6 @@ void EngineAudioIoDevice::renderFloatFrames(float* data,std::size_t n) noexcept 
 
   engine_->process(micPtr ? &micPtr : nullptr, micPtr ? 1 : 0, sbPtrL, sbPtrR, nullptr, nullptr, outs, n);
   if (soundcheck_) soundcheck_->renderTestTone(outs, engine_->hardwareCapabilities(), n);
-  controlPlane_.publish(*engine_);
 
   // Publish lock-free mic telemetry snapshot for UI meter polling.
   const auto& m0 = engine_->mic(0);
@@ -2505,6 +2505,7 @@ QVariantMap StudioBackend::diagnosticsMap() const {
   m[QStringLiteral("outputSampleRate")] = audioSink_ ? audioSink_->format().sampleRate() : 0;
   m[QStringLiteral("outputSampleFormat")] = audioSink_ ? int(audioSink_->format().sampleFormat()) : 0;
   m[QStringLiteral("outputBufferBytes")] = audioSink_ ? audioSink_->bufferSize() : 0;
+  m[QStringLiteral("transportBufferFrames")] = audioSink_ ? audioIo_.transportBufferFrames() : 0;
   return m;
 }
 

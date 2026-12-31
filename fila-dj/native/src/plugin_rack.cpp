@@ -446,8 +446,8 @@ public:
   }
   PluginInfo info() const override {
     return deep_
-      ? PluginInfo{"deep_voice", "Deep Voice", PluginCategory::Creative, 0, true}
-      : PluginInfo{"pitch_shift", "Pitch Shift", PluginCategory::Creative, 0, true};
+      ? PluginInfo{"deep_voice", "Deep Voice", PluginCategory::Creative, StereoPitchShifter::kNominalDelay, true}
+      : PluginInfo{"pitch_shift", "Pitch Shift", PluginCategory::Creative, StereoPitchShifter::kNominalDelay, true};
   }
   void prepare(double sr, std::size_t) override {
     warmL_.setParams(BiquadFilter::Type::LowShelf, sr, 180.0f, 0.7f, 4.5f);
@@ -484,7 +484,7 @@ public:
     defineParam("strength", 0.9f);
     defineParam("speed", 0.25f);
   }
-  PluginInfo info() const override { return {"vocal_tune", "Vocal Tuning", PluginCategory::Creative, 0, true}; }
+  PluginInfo info() const override { return {"vocal_tune", "Vocal Tuning", PluginCategory::Creative, StereoPitchShifter::kNominalDelay, true}; }
   void prepare(double sr, std::size_t) override {
     sr_ = sr;
     reset();
@@ -518,26 +518,62 @@ private:
   static constexpr std::size_t kAnaLen = 1024;
   void estimateAndSnapPitch(float strength) noexcept {
     // Energy check
-    double e0 = 0.0;
-    for (std::size_t i = 0; i < kAnaLen; ++i) e0 += static_cast<double>(anaBuf_[i] * anaBuf_[i]);
-    if (e0 < 1e-3) { targetRatio_ = 1.0f; return; }
+    float e0 = 0.0f;
+    for (std::size_t i = 0; i < kAnaLen; ++i) e0 += anaBuf_[i] * anaBuf_[i];
+    if (e0 < 1e-3f) { targetRatio_ = 1.0f; return; }
 
     const std::size_t minLag = std::max<std::size_t>(16, static_cast<std::size_t>(sr_ / 1000.0));
     const std::size_t maxLag = std::min<std::size_t>(kAnaLen / 2, static_cast<std::size_t>(sr_ / 80.0));
-    std::size_t bestLag = 0;
-    double bestCorr = 0.0;
-    for (std::size_t lag = minLag; lag <= maxLag; ++lag) {
-      double c = 0.0, nA = 1e-9, nB = 1e-9;
-      for (std::size_t i = 0; i < kAnaLen - lag; i += 2) {
-        const double a = anaBuf_[i], b = anaBuf_[i + lag];
+
+    // Stage 1: coarse search (lag step 4, sample stride 4, sqrt-free)
+    std::size_t coarseLag = 0;
+    float bestCoarseSq = 0.0f;
+    for (std::size_t lag = minLag; lag <= maxLag; lag += 4) {
+      float c = 0.0f, nA = 1e-9f, nB = 1e-9f;
+      for (std::size_t i = 0; i < kAnaLen - lag; i += 4) {
+        const float a = anaBuf_[i], b = anaBuf_[i + lag];
         c += a * b; nA += a * a; nB += b * b;
       }
-      const double norm = c / std::sqrt(nA * nB);
+      if (c > 0.0f) {
+        const float normSq = (c * c) / (nA * nB);
+        if (normSq > bestCoarseSq) { bestCoarseSq = normSq; coarseLag = lag; }
+      }
+    }
+    if (coarseLag == 0 || bestCoarseSq < 0.35f) { targetRatio_ = 1.0f; return; }
+
+    // Stage 2: fine refinement (±4 around coarseLag, sample stride 2)
+    auto evalNorm = [&](std::size_t lag) noexcept {
+      float c = 0.0f, nA = 1e-9f, nB = 1e-9f;
+      for (std::size_t i = 0; i < kAnaLen - lag; i += 2) {
+        const float a = anaBuf_[i], b = anaBuf_[i + lag];
+        c += a * b; nA += a * a; nB += b * b;
+      }
+      return c > 0.0f ? c / std::sqrt(nA * nB) : 0.0f;
+    };
+
+    const std::size_t loLag = coarseLag > minLag + 4 ? coarseLag - 4 : minLag;
+    const std::size_t hiLag = std::min(maxLag, coarseLag + 4);
+    std::size_t bestLag = coarseLag;
+    float bestCorr = 0.0f;
+    for (std::size_t lag = loLag; lag <= hiLag; ++lag) {
+      const float norm = evalNorm(lag);
       if (norm > bestCorr) { bestCorr = norm; bestLag = lag; }
     }
-    if (bestCorr < 0.72 || bestLag == 0) { targetRatio_ = 1.0f; return; }
+    if (bestCorr < 0.72f || bestLag == 0) { targetRatio_ = 1.0f; return; }
 
-    const double detectedHz = sr_ / static_cast<double>(bestLag);
+    // Parabolic interpolation around bestLag for sub-sample pitch accuracy
+    double refinedLag = static_cast<double>(bestLag);
+    if (bestLag > minLag && bestLag < maxLag) {
+      const float y0 = evalNorm(bestLag - 1);
+      const float y1 = bestCorr;
+      const float y2 = evalNorm(bestLag + 1);
+      const float denom = y0 - 2.0f * y1 + y2;
+      if (std::abs(denom) > 1e-6f) {
+        refinedLag += static_cast<double>(std::clamp(0.5f * (y0 - y2) / denom, -0.5f, 0.5f));
+      }
+    }
+
+    const double detectedHz = sr_ / refinedLag;
     const double midi = 69.0 + 12.0 * std::log2(detectedHz / 440.0);
     const double snappedMidi = std::round(midi);
     const double targetHz = 440.0 * std::pow(2.0, (snappedMidi - 69.0) / 12.0);
@@ -562,7 +598,7 @@ public:
     defineParam("semitones2", 7.0f);  // Perfect 5th
     defineParam("wet", 0.45f);
   }
-  PluginInfo info() const override { return {"harmonizer", "Harmonizer", PluginCategory::Creative, 0, true}; }
+  PluginInfo info() const override { return {"harmonizer", "Harmonizer", PluginCategory::Creative, StereoPitchShifter::kNominalDelay, true}; }
   void prepare(double, std::size_t) override { reset(); }
   void reset() noexcept override { voice1_.reset(); voice2_.reset(); }
   void process(float* L, float* R, std::size_t n) noexcept override {

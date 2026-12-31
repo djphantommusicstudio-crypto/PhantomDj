@@ -156,20 +156,55 @@ public:
     grainPhase_[0] = 0.0;
     grainPhase_[1] = 0.5;
     primed_ = false;
+    bypassFade_ = 0;
   }
 
   inline void processSample(float inL, float inR, float ratio, float& outL, float& outR) noexcept {
     ringL_[writeIdx_] = inL;
     ringR_[writeIdx_] = inR;
 
+    auto readInterp = [&](const std::array<float, kBufSize>& ring, double pos) noexcept {
+      const double wrapped = pos - std::floor(pos / static_cast<double>(kBufSize)) * static_cast<double>(kBufSize);
+      const std::size_t i0 = static_cast<std::size_t>(wrapped) & kBufMask;
+      const std::size_t i1 = (i0 + 1) & kBufMask;
+      const float frac = static_cast<float>(wrapped - std::floor(wrapped));
+      return ring[i0] + (ring[i1] - ring[i0]) * frac;
+    };
+
     if (std::abs(ratio - 1.0f) < 1e-6f) {
-      outL = inL;
-      outR = inR;
+      // Constant-latency (kNominalDelay) exact pass-through avoids the 74.7 ms
+      // jump when pitch crosses unity; short 64-sample crossfade prevents clicks
+      // when returning from an active shifted state.
+      const std::size_t delayIdx = (writeIdx_ + kBufSize - static_cast<std::size_t>(kNominalDelay)) & kBufMask;
+      const float directL = ringL_[delayIdx];
+      const float directR = ringR_[delayIdx];
+      if (!primed_) {
+        outL = directL;
+        outR = directR;
+      } else {
+        float grainL = 0.0f, grainR = 0.0f;
+        for (int h = 0; h < 2; ++h) {
+          const float w = 0.5f * (1.0f - std::cos(kTwoPi * static_cast<float>(grainPhase_[h])));
+          grainL += readInterp(ringL_, headPos_[h]) * w;
+          grainR += readInterp(ringR_, headPos_[h]) * w;
+          headPos_[h] += 1.0;
+          grainPhase_[h] += 1.0 / static_cast<double>(kGrainLen);
+          if (grainPhase_[h] >= 1.0) grainPhase_[h] -= 1.0;
+        }
+        ++bypassFade_;
+        const float mix = static_cast<float>(bypassFade_) / 64.0f;
+        outL = grainL + (directL - grainL) * mix;
+        outR = grainR + (directR - grainR) * mix;
+        if (bypassFade_ >= 64) {
+          primed_ = false;
+          bypassFade_ = 0;
+        }
+      }
       writeIdx_ = (writeIdx_ + 1) & kBufMask;
-      primed_ = false;
       return;
     }
 
+    bypassFade_ = 0;
     const double clamped = static_cast<double>(std::clamp(ratio, 0.25f, 4.0f));
     if (!primed_) {
       const double anchor = static_cast<double>(writeIdx_) - static_cast<double>(kNominalDelay);
@@ -179,14 +214,6 @@ public:
       grainPhase_[1] = 0.5;
       primed_ = true;
     }
-
-    auto readInterp = [&](const std::array<float, kBufSize>& ring, double pos) noexcept {
-      const double wrapped = pos - std::floor(pos / static_cast<double>(kBufSize)) * static_cast<double>(kBufSize);
-      const std::size_t i0 = static_cast<std::size_t>(wrapped) & kBufMask;
-      const std::size_t i1 = (i0 + 1) & kBufMask;
-      const float frac = static_cast<float>(wrapped - std::floor(wrapped));
-      return ring[i0] + (ring[i1] - ring[i0]) * frac;
-    };
 
     const double phaseInc = 1.0 / static_cast<double>(kGrainLen);
     float accL = 0.0f, accR = 0.0f;
@@ -211,34 +238,65 @@ public:
         const double nominalDelay = std::max(static_cast<double>(kNominalDelay), neededAhead + 512.0);
         const double center = static_cast<double>(writeIdx_) - nominalDelay;
 
-        int bestOffset = 0;
-        float bestScore = -1e30f;
-
-        // Coarse search (step 2) then fine refinement (±2) using mono sum L+R
-        auto evalCorr = [&](int offset) noexcept {
-          double num = 0.0, eA = 1e-12, eB = 1e-12;
-          const int cBase = static_cast<int>(std::floor(center)) + offset;
-          const int rBase = static_cast<int>(std::floor(refPos));
-          for (int k = 0; k < kCorrLen; k += 2) {
-            const std::size_t ia = static_cast<std::size_t>(cBase - k) & kBufMask;
-            const std::size_t ib = static_cast<std::size_t>(rBase - k) & kBufMask;
-            const float va = ringL_[ia] + ringR_[ia];
-            const float vb = ringL_[ib] + ringR_[ib];
-            num += static_cast<double>(va * vb);
-            eA += static_cast<double>(va * va);
-            eB += static_cast<double>(vb * vb);
-          }
-          return static_cast<float>(num / std::sqrt(eA * eB));
-        };
-
-        for (int off = -kSearchRadius; off <= kSearchRadius; off += 2) {
-          const float sc = evalCorr(off);
-          if (sc > bestScore) { bestScore = sc; bestOffset = off; }
+        // Precompute mono reference vector once instead of per candidate offset.
+        constexpr int kFineTaps = kCorrLen / 2;
+        std::array<float, kFineTaps> refMono{};
+        const int rBase = static_cast<int>(std::floor(refPos));
+        const int cCenter = static_cast<int>(std::floor(center));
+        for (int idx = 0; idx < kFineTaps; ++idx) {
+          const std::size_t ib = static_cast<std::size_t>(rBase - idx * 2) & kBufMask;
+          refMono[static_cast<std::size_t>(idx)] = ringL_[ib] + ringR_[ib];
         }
+
+        // Stage 1: coarse search (step 4, stride 4) using division/sqrt-free
+        // squared normalized correlation: compare num^2 / eA directly.
+        int bestOffset = 0;
+        float bestNumSq = -1.0f;
+        float bestEnergy = 1.0f;
+        bool foundPositive = false;
+        for (int off = -kSearchRadius; off <= kSearchRadius; off += 4) {
+          float num = 0.0f, eA = 1e-12f;
+          const int cBase = cCenter + off;
+          for (int idx = 0; idx < kFineTaps; idx += 2) {
+            const std::size_t ia = static_cast<std::size_t>(cBase - idx * 2) & kBufMask;
+            const float va = ringL_[ia] + ringR_[ia];
+            num += va * refMono[static_cast<std::size_t>(idx)];
+            eA += va * va;
+          }
+          if (num > 0.0f) {
+            const float numSq = num * num;
+            if (!foundPositive || numSq * bestEnergy > bestNumSq * eA) {
+              foundPositive = true;
+              bestNumSq = numSq;
+              bestEnergy = eA;
+              bestOffset = off;
+            }
+          }
+        }
+
+        // Stage 2: fine refinement (±4, step 1, full stride-2 taps).
         const int coarseBest = bestOffset;
-        for (int off = coarseBest - 2; off <= coarseBest + 2; ++off) {
-          const float sc = evalCorr(off);
-          if (sc > bestScore) { bestScore = sc; bestOffset = off; }
+        bestNumSq = -1.0f;
+        bestEnergy = 1.0f;
+        foundPositive = false;
+        for (int off = coarseBest - 4; off <= coarseBest + 4; ++off) {
+          float num = 0.0f, eA = 1e-12f;
+          const int cBase = cCenter + off;
+          for (int idx = 0; idx < kFineTaps; ++idx) {
+            const std::size_t ia = static_cast<std::size_t>(cBase - idx * 2) & kBufMask;
+            const float va = ringL_[ia] + ringR_[ia];
+            num += va * refMono[static_cast<std::size_t>(idx)];
+            eA += va * va;
+          }
+          if (num > 0.0f) {
+            const float numSq = num * num;
+            if (!foundPositive || numSq * bestEnergy > bestNumSq * eA) {
+              foundPositive = true;
+              bestNumSq = numSq;
+              bestEnergy = eA;
+              bestOffset = off;
+            }
+          }
         }
 
         // Preserve fractional phase alignment with sibling head
@@ -259,6 +317,7 @@ private:
   double headPos_[2]{0.0, 0.0};
   double grainPhase_[2]{0.0, 0.5};
   bool primed_{false};
+  int bypassFade_{0};
 };
 
 // Lock-free single-producer single-consumer ring buffer for audio-to-disk recording.

@@ -67,6 +67,9 @@ private:
   std::atomic<float> freqHz_{1000.0f};
   std::atomic<float> levelDb_{-24.0f};
   float phase_{0.0f};
+  float toneEnv_{0.0f};
+  float toneRampStep_{1.0f / 96.0f};
+  TestToneTarget activeTarget_{TestToneTarget::None};
   float bgNoiseDb_{-70.0f};
   std::uint64_t availBytes_{0};
 };
