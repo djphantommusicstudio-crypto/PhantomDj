@@ -64,6 +64,7 @@ jobs:
           }
 
       - name: Upload Windows artifact
+        if: always() && hashFiles('fila-dj/dist/PHANTOM-Windows-x64.json') != ''
         uses: actions/upload-artifact@v4
         with:
           name: PHANTOM-Windows-x64
@@ -73,6 +74,7 @@ jobs:
             fila-dj/dist/PHANTOM-Setup-x64.exe
             fila-dj/dist/PHANTOM-Windows-x64.sha256
             fila-dj/dist/PHANTOM-Windows-x64.json
+            fila-dj/dist/PHANTOM-startup-*.txt
           if-no-files-found: error
           retention-days: 14
 

@@ -8,6 +8,7 @@
 #include <QDirIterator>
 #include <QJsonDocument>
 #include "studio_backend.hpp"
+#include "startup_trace.hpp"
 #include "recording_export.hpp"
 
 #include <QAudioFormat>
@@ -211,6 +212,7 @@ StudioBackend::StudioBackend(QObject* parent)
       audioIo_(&engine_, &soundcheck_, &recorder_, &soundboard_, this),
       link_(QString::fromStdString(databaseFile()), QString(), this),
       settings_(QStringLiteral("DjFila"), QStringLiteral("Studio")) {
+  phantomStartupTrace("backend: members constructed");
   pool_.setMaxThreadCount(2);
   indexer_.setMaxThreadCount(1);
   QDir dir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
@@ -252,13 +254,17 @@ StudioBackend::StudioBackend(QObject* parent)
   mixerValues_[1] = 0.8;
   for (int d = 0; d < 4; ++d) mixerValues_[2 + d * 4] = 0.85;
 
+  phantomStartupTrace("backend: preparing native audio engine");
   engine_.prepare(48000.0, AudioOutputAdapter::kMaxBlock);
+  phantomStartupTrace("backend: native audio engine prepared");
   soundcheck_.prepare(48000.0);
   soundboard_.prepare(48000.0);
   engine_.setMasterGain(0.8f);
   engine_.setCrossfader(0.5f, CrossfaderCurve::Smooth);
 
+  phantomStartupTrace("backend: enumerating audio devices");
   refreshAudioDevices();
+  phantomStartupTrace("backend: audio devices enumerated");
   connect(&mediaDevices_, &QMediaDevices::audioOutputsChanged, this, &StudioBackend::refreshAudioDevices);
   connect(&mediaDevices_, &QMediaDevices::audioInputsChanged, this, &StudioBackend::refreshAudioDevices);
 
@@ -301,7 +307,9 @@ StudioBackend::StudioBackend(QObject* parent)
     emit linkUpdated();
   });
   connect(&link_, &PhantomLinkService::transferCompleted, this, &StudioBackend::linkTransferDone);
+  phantomStartupTrace("backend: initializing MIDI");
   initMidi();
+  phantomStartupTrace("backend: MIDI initialized");
   connect(&link_, &PhantomLinkService::linkNotice, this, &StudioBackend::problem);
   connect(&link_, &PhantomLinkService::hostRemoteCommand, this, [this](const QString&, const QVariantMap& cmd) {
     perform(cmd);
@@ -401,6 +409,7 @@ StudioBackend::StudioBackend(QObject* parent)
 }
 
 StudioBackend::~StudioBackend() {
+  phantomStartupTrace("backend: destructor begin");
   stopTransitionPreview();
   stopMultitrackRecording();
   enableMicrophone(false);
@@ -410,6 +419,7 @@ StudioBackend::~StudioBackend() {
   pauseIndex_=true; indexer_.clear(); indexer_.waitForDone();
   pool_.clear(); pool_.waitForDone();
   sqlite3_close(catalog_);
+  phantomStartupTrace("backend: destructor body finished");
 }
 
 bool StudioBackend::outputActive() const {
@@ -1088,7 +1098,9 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
   outputError_.clear();
   // DSP is prepared once at 48 kHz with bounded block capacity. Reopening a
   // sink must not reset EQ, effects, samples, deck phase or pending controls.
+  phantomStartupTrace("backend: constructing audio sink");
   audioSink_=std::make_unique<QAudioSink>(device,fmt);
+  phantomStartupTrace("backend: audio sink constructed");
   const auto deviceFrames=static_cast<int>((static_cast<qint64>(activeBufferSize_)*fmt.sampleRate()+47999)/48000);
   audioSink_->setBufferSize(deviceFrames*fmt.bytesPerFrame());
   audioIo_.startStream(activeBufferSize_,channels,fmt.sampleRate(),devicePcm(fmt.sampleFormat()));
@@ -1108,7 +1120,9 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
   },Qt::QueuedConnection);
   refreshAudioDevices();
   if (!audioSink_) return false;
+  phantomStartupTrace("backend: starting audio sink");
   audioSink_->start(&audioIo_);
+  phantomStartupTrace("backend: audio sink start returned");
   if (audioSink_->error()!=QtAudio::NoError || audioSink_->state()==QtAudio::StoppedState) {
     const auto error=audioSink_->error();
     stopOutput(QStringLiteral("Could not start the selected output (error %1).").arg(int(error)));
