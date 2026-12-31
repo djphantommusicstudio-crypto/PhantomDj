@@ -188,6 +188,9 @@ jobs:
           grep -F "org.filadj.studio.fileprovider" "$OUT/manifest.txt"
           grep -F "android.app.lib_name" "$OUT/manifest.txt"
           grep -F "android.permission.REQUEST_INSTALL_PACKAGES" "$OUT/manifest.txt"
+          grep -F "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" "$OUT/manifest.txt"
+          grep -F "org.filadj.studio.PlaybackService" "$OUT/manifest.txt"
+          grep -F "android.app.background_running" "$OUT/manifest.txt"
           unzip -l "$APK" | grep 'lib/arm64-v8a/'
           (cd "$OUT" && sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256")
           export APK SIGNING_MODE
