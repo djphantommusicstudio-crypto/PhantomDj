@@ -1,0 +1,5 @@
+# UI performance integration
+
+Antigravity reviewed commit 0a0e35e50aa8a69d6ab7114c9e0583640a603311; Android and Windows (31 Qt tests, CTest 4/4) passed. Merge onto stabilization commit 80b7000ea00422b34e706851e06540691d0a90c8, preserving ANR recovery, audio service, library permission and Automate monitor safety.
+
+Review corrections: per-deck provisional waveform refresh cadence; remote/local metadata cache invalidation; hidden and suspended refresh guard; manual grid and tempo refinement media revisions; authoritative Automate active-to-idle status timer; local playing deck guard queries authoritative backend and revalidates permissions; full Android library crate target; low-frequency foreground insets fallback. Tests preserve previous gates, extend actual touches, cache/visibility and status expiry assertions using unique synthetic WAV fixtures. Physical ANR resolution, Android audio under screen lock, and desktop hardware performance remain unverified. No DSP algorithm change or main promotion.
