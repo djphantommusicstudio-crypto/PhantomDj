@@ -139,14 +139,24 @@ Rectangle {
         required property var dataNow
         required property int deckId
         property bool overview: false
-        onDataNowChanged: requestPaint()
+        // state() returns a fresh object every poll, even while paused.
+        // Paint only when information that actually changes pixels has changed.
+        readonly property string waveSamples: dataNow ? String((overview && dataNow.smallWave) || dataNow.wave || "") : ""
+        readonly property string paintKey: {
+            const t = dataNow || ({})
+            return [t.count, t.frame, t.rate, t.speed, t.bpm, t.beatFrame,
+                    t.loop, t.start, t.end, String(t.cues || ""), liveView.zoom, overview].join("|")
+        }
+        onPaintKeyChanged: requestPaint()
+        onWaveSamplesChanged: requestPaint()
+        onVisibleChanged: if(visible) requestPaint()
         onWidthChanged: requestPaint()
         onHeightChanged: requestPaint()
         onPaint: {
             let c = getContext("2d"), t = dataNow
             c.fillStyle = overview ? "#0b1018" : "#090d14"
             c.fillRect(0, 0, width, height)
-            if(!t || !t.count || !t.wave || !t.rate || !t.speed) {
+            if(!t || !t.count || !waveSamples || !t.rate || !t.speed) {
                 c.fillStyle = "#1c2533"
                 c.fillRect(0, height/2, width, 1)
                 return
@@ -186,9 +196,9 @@ Rectangle {
             // Real audio-derived 3-band spectral waveform (Electric Blue low, Cyan/Teal mid, Violet/Coral high)
             let colors = deckId === 0 ? ["#2878ff","#20e3d2","#e4a8ff"] : ["#ff7730","#ffc247","#ff85b3"]
             for(let x = 0; x < width; x++){
-                let idx = Math.floor((start + x * span / width) * t.wave.length / t.count)
-                if(idx < 0 || idx >= t.wave.length) continue
-                let v = t.wave.charCodeAt(idx) - 48
+                let idx = Math.floor((start + x * span / width) * waveSamples.length / t.count)
+                if(idx < 0 || idx >= waveSamples.length) continue
+                let v = waveSamples.charCodeAt(idx) - 48
                 let amp = (v % 16) / 15.0
                 let band = Math.min(2, Math.max(0, v >> 4))
                 let h = Math.max(1.5, amp * (height - 4))
@@ -251,6 +261,7 @@ Rectangle {
 
         Scope {
             id: waveA
+            objectName: "phantomWaveA"
             x: 0; y: 0; width: parent.width; height: (parent.height - 8) / 2
             deckId: 0
             dataNow: strips.count > 0 ? strips.itemAt(0).track : ({})
@@ -276,10 +287,20 @@ Rectangle {
             color: "#111824"
             Canvas {
                 id: phaseSeam
+                objectName: "phantomPhaseSeam"
                 anchors.fill: parent
-                property int tickTrigger: (strips.count > 1 && strips.itemAt(0) && strips.itemAt(1))
-                    ? ((strips.itemAt(0).track.frame >> 8) ^ (strips.itemAt(1).track.frame >> 8) ^ liveView.zoom) : 0
-                onTickTriggerChanged: requestPaint()
+                // XOR cancels when synced decks advance by the same amount.
+                // Independent frame/grid keys keep the seam live in that case.
+                readonly property string paintKey: {
+                    const a = liveView.deckTrack(0), b = liveView.deckTrack(1)
+                    return [Math.floor((a.frame || 0)/256), a.count, a.rate, a.speed, a.bpm, a.beatFrame,
+                            Math.floor((b.frame || 0)/256), b.count, b.rate, b.speed, b.bpm, b.beatFrame,
+                            liveView.zoom].join("|")
+                }
+                onPaintKeyChanged: requestPaint()
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
+                onVisibleChanged: if(visible) requestPaint()
                 onPaint: {
                     let c = getContext("2d")
                     c.clearRect(0, 0, width, height)

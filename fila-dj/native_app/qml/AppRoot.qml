@@ -53,6 +53,15 @@ ApplicationWindow {
     readonly property real safeHeight: Math.max(1, height - mobileTopInset - mobileBottomInset)
     readonly property bool remoteController: appWindow.linkInfo.role === "client"
     property bool desktopLibraryOpen: false
+    // Same predicate for the entry point and the actual dock. Reserve space
+    // for the split handle and the live deck controls on short desktops.
+    readonly property bool canDockLibrary: !phone && !remoteController && safeWidth >= 760 && safeHeight >= 500
+    function toggleMusicLibrary() {
+        if(remoteController) return
+        selectWorkspace(0)
+        if(canDockLibrary) desktopLibraryOpen = !desktopLibraryOpen
+        else library.open()
+    }
 
     function refreshInsets() {
         if(phone) {
@@ -80,7 +89,7 @@ ApplicationWindow {
     Shortcut { sequence: "F11"; onActivated: appWindow.visibility === Window.FullScreen ? appWindow.showNormal() : appWindow.showFullScreen() }
     Shortcut { sequence: "Ctrl+4"; enabled: !appWindow.remoteController; onActivated: appWindow.selectWorkspace(6) }
     Shortcut { sequence: "Ctrl+K"; onActivated: appWindow.selectWorkspace(7) }
-    Shortcut { sequence: "Ctrl+L"; enabled: !appWindow.remoteController; onActivated: { appWindow.selectWorkspace(0); if(appWindow.phone || appWindow.width < 760) library.open(); else appWindow.desktopLibraryOpen = !appWindow.desktopLibraryOpen } }
+    Shortcut { sequence: "Ctrl+L"; enabled: !appWindow.remoteController; onActivated: appWindow.toggleMusicLibrary() }
     Shortcut { sequence: "Ctrl+M"; enabled: !appWindow.remoteController; onActivated: midiPanel.visible ? midiPanel.close() : midiPanel.open() }
 
     Timer {
@@ -92,6 +101,7 @@ ApplicationWindow {
 
     Library {
         id: library
+        objectName: "phantomLibraryDrawer"
         y: appWindow.mobileTopInset
         width: Math.min(appWindow.width, 580 + appWindow.mobileLeftInset)
         height: appWindow.safeHeight
@@ -135,11 +145,7 @@ ApplicationWindow {
             objectName: "phantomStudioLibraryEntry"
             text: "Music library"
             enabled: !appWindow.remoteController
-            onTriggered: {
-                appWindow.selectWorkspace(0)
-                if(appWindow.phone || appWindow.width < 760) library.open()
-                else appWindow.desktopLibraryOpen = !appWindow.desktopLibraryOpen
-            }
+            onTriggered: appWindow.toggleMusicLibrary()
         }
         StudioMenuItem { text: "Prepare"; enabled: !appWindow.remoteController; onTriggered: appWindow.selectWorkspace(8) }
         StudioMenuItem { text: "Concert"; enabled: !appWindow.remoteController; onTriggered: appWindow.selectWorkspace(1) }
@@ -459,11 +465,12 @@ ApplicationWindow {
                         onLink: appWindow.selectWorkspace(7)
                     }
                     PrepareLibrary {
-                        visible: appWindow.desktopLibraryOpen && !appWindow.phone && !appWindow.remoteController && djHost.width >= 760 && djHost.height >= 485
+                        objectName: "phantomDesktopLibraryDock"
+                        visible: appWindow.desktopLibraryOpen && appWindow.canDockLibrary
                         docked: true
                         SplitView.preferredHeight: Math.max(145, djHost.height * 0.30)
                         SplitView.minimumHeight: 145
-                        SplitView.maximumHeight: Math.max(145, djHost.height - 340)
+                        SplitView.maximumHeight: Math.max(145, djHost.height - 350)
                         onCloseRequested: appWindow.desktopLibraryOpen = false
                     }
                 }

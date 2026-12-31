@@ -641,11 +641,46 @@ private slots:
     QCOMPARE(window->property("activeWorkspace").toInt(),8);
     QVERIFY(studio.state(0).value("playing").toBool());
     window->setProperty("activeWorkspace",0);
+    // Original library action must work on a wide but short window too.
+    auto* drawer=window->findChild<QObject*>(QStringLiteral("phantomLibraryDrawer"));
+    auto* dock=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomDesktopLibraryDock"));
+    QVERIFY(drawer && dock);
+    window->resize(844,390);
+    window->setProperty("desktopLibraryOpen",false);
+    QTest::qWait(100);
+    QVERIFY(QMetaObject::invokeMethod(window,"toggleMusicLibrary"));
+    QTRY_VERIFY_WITH_TIMEOUT(drawer->property("opened").toBool(),1500);
+    QVERIFY(!dock->isVisible());
+    QVERIFY(QMetaObject::invokeMethod(drawer,"close"));
+    QTRY_VERIFY_WITH_TIMEOUT(!drawer->property("opened").toBool(),1500);
     window->resize(1200,780);
-    window->setProperty("desktopLibraryOpen", true);
-    QTest::qWait(80);
+    QTest::qWait(100);
+    QVERIFY(QMetaObject::invokeMethod(window,"toggleMusicLibrary"));
+    QTRY_VERIFY_WITH_TIMEOUT(dock->isVisible(),1500);
     QVERIFY(studio.state(0).value("playing").toBool());
     window->setProperty("desktopLibraryOpen", false);
+
+    // Equal playhead movement must invalidate the phase seam, not XOR to zero.
+    auto* seam=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomPhaseSeam"));
+    auto* scope=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomWaveA"));
+    auto* live=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomOriginalLive"));
+    QVERIFY(seam && scope && live);
+    studio.audioEngine().deck(0).playhead=48000.;
+    studio.audioEngine().deck(1).playhead=48000.;
+    QTest::qWait(120);
+    const auto seamBefore=seam->property("paintKey").toString();
+    const auto scopeBefore=scope->property("paintKey").toString();
+    QVERIFY(!seamBefore.isEmpty() && !scopeBefore.isEmpty());
+    studio.audioEngine().deck(0).playhead+=1024.;
+    studio.audioEngine().deck(1).playhead+=1024.;
+    QTRY_VERIFY_WITH_TIMEOUT(seam->property("paintKey").toString()!=seamBefore,500);
+    QTRY_VERIFY_WITH_TIMEOUT(scope->property("paintKey").toString()!=scopeBefore,500);
+    const auto scopeAfter=scope->property("paintKey").toString();
+    QTest::qWait(120);
+    QCOMPARE(scope->property("paintKey").toString(),scopeAfter);
+    live->setProperty("zoom",2);
+    QTRY_VERIFY_WITH_TIMEOUT(scope->property("paintKey").toString()!=scopeAfter,500);
+    live->setProperty("zoom",1);
 
     // 2. Also verify untouched build-106 Main.qml compiles & loads cleanly against authoritative StudioBackend
     QQmlApplicationEngine mainEngine;
