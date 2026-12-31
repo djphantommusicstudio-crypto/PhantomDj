@@ -4,7 +4,7 @@ This branch preserves the native mixer, deck transport and QAudioSink. No second
 
 **Not yet device verified.** Before merging/releasing, use a current Pixel with two locally generated WAV test tones:
 - Play A, then B, lock the display for 2 min and 15 min; monitor uninterrupted audio/crossfade and exact progressing transport after unlock. Check both deck pause/stop, natural end, decode failure.
-- Home, reopen, lock/unlock repeatedly, notification Stop and task removal must stop all local decks and release wake lock/notification (no automatic restart). Do not force stop during playback except as an explicit test; no new service after reboot.
+- Rapid Play/Pause or Stop within one service startup (repeat 20 times), Home, reopen, lock/unlock repeatedly, notification Stop and task removal must stop all local decks and release wake lock/notification (no automatic restart). Do not force stop during playback except as an explicit test; no new service after reboot.
 - Deny notification permission; verify Android media-session notification/Stop remains accessible or fail closed. If FGS start is rejected, visible playback can continue but hidden playback stops. 
 - Active mic/recording/soundcheck/preview must cease on background; never auto-enable on return. Incoming call/focus loss and unplug headphone/USB must stop, not redirect to speakers. Verify no background draw crash or ANR and no dead/stuck notification.
 - Windows and controller-only client unchanged. Desktop host must continue independently of phone screen lock; separate Link milestone.

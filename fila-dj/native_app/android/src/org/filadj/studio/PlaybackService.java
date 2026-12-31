@@ -16,15 +16,18 @@ public final class PlaybackService extends Service {
     private static long generation;
     private static Context appContext;
     private static volatile boolean requested, active, stopRequested;
+    private static boolean launchPending, closing;
     private PowerManager.WakeLock wake;
     private MediaSession session;
 
     public static synchronized boolean begin() {
         if (requested) return true;
+        if (launchPending || closing) return false;
         Activity activity = PhantomActivity.activity();
         if (activity == null || !activity.hasWindowFocus() || activity.isFinishing()) return false;
         appContext = activity.getApplicationContext();
         requested = true;
+        launchPending = true;
         stopRequested = false;
         long turn = ++generation;
         try {
@@ -33,6 +36,7 @@ public final class PlaybackService extends Service {
             return true;
         } catch (RuntimeException e) {
             requested = false;
+            launchPending = false;
             Log.w("PhantomPlayback", "Foreground service unavailable", e);
             return false;
         }
@@ -47,15 +51,22 @@ public final class PlaybackService extends Service {
         }
     }
     public static synchronized void end() {
+        final boolean wasActive = active;
         requested = false;
         active = false;
         ++generation;
-        if (appContext != null) appContext.stopService(new Intent(appContext, PlaybackService.class));
+        // A queued startForegroundService must first complete its foreground
+        // handshake. Stopping it early can cause a system FGS timeout crash.
+        if (!launchPending && wasActive && appContext != null) {
+            closing = true;
+            appContext.stopService(new Intent(appContext, PlaybackService.class));
+        }
     }
     private static synchronized void requestStop() {
         requested = false;
         active = false;
         stopRequested = true;
+        closing = true;
         ++generation;
     }
     @Override public IBinder onBind(Intent intent) { return null; }
@@ -66,10 +77,8 @@ public final class PlaybackService extends Service {
             return START_NOT_STICKY;
         }
         synchronized (PlaybackService.class) {
-            if (!requested || intent.getLongExtra("generation", -1) != generation) {
-                stopSelf(startId);
-                return START_NOT_STICKY;
-            }
+            final boolean cancelled = !requested || intent.getLongExtra("generation", -1) != generation;
+            launchPending = false;
             try {
                 if (!active) {
                     NotificationManager nm = getSystemService(NotificationManager.class);
@@ -106,6 +115,11 @@ public final class PlaybackService extends Service {
                     if (Build.VERSION.SDK_INT >= 29) startForeground(71, notice,
                             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
                     else startForeground(71, notice);
+                    if (cancelled) {
+                        closing = true;
+                        stopSelf(startId);
+                        return START_NOT_STICKY;
+                    }
                     PowerManager pm = getSystemService(PowerManager.class);
                     wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PHANTOM:playback");
                     wake.setReferenceCounted(false);
@@ -118,6 +132,7 @@ public final class PlaybackService extends Service {
                 // lifecycle gate will stop it if the app is hidden.
                 requested = false;
                 active = false;
+                closing = true;
                 stopSelf();
             }
         }
@@ -128,10 +143,12 @@ public final class PlaybackService extends Service {
         synchronized (PlaybackService.class) {
             if (requested) requestStop();
             active = false;
+            if (wake != null && wake.isHeld()) wake.release();
+            if (session != null) { session.setActive(false); session.release(); }
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            launchPending = false;
+            closing = false;
         }
-        if (wake != null && wake.isHeld()) wake.release();
-        if (session != null) { session.setActive(false); session.release(); }
-        stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }
 }
