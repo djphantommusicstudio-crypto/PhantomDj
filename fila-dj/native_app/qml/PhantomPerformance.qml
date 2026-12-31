@@ -84,23 +84,36 @@ Item {
         required property var trackInfo
         required property int deckId
         required property color deckColor
-        onTrackInfoChanged: requestPaint()
+        readonly property string waveSamples: trackInfo ? String(trackInfo.wave || "") : ""
+        readonly property string paintKey: {
+            const t = trackInfo || ({})
+            return [t.count, t.frame, t.rate, t.speed, t.bpm, t.beatFrame,
+                    t.loop, t.start, t.end, String(t.cues || ""),
+                    t.suggestedCues ? t.suggestedCues.length : 0, root.waveZoom].join("|")
+        }
+        onPaintKeyChanged: requestPaint()
+        onWaveSamplesChanged: requestPaint()
+        onVisibleChanged: if (visible) requestPaint()
         onWidthChanged: requestPaint()
         onHeightChanged: requestPaint()
 
         onPaint: {
+            if (width <= 0 || height <= 0) return
             const c = getContext("2d")
             c.fillStyle = "#080A12"
             c.fillRect(0, 0, width, height)
             const t = trackInfo
-            if (!t || !t.count || !t.wave) {
+            if (!t || !t.count || !waveSamples || !(t.speed > 0)) {
                 c.fillStyle = "#1E2438"
                 c.fillRect(0, height / 2, width, 1)
                 return
             }
-            const span = Math.max(48000, (10 * (t.rate || 48000) * (t.speed || 1.0)) / root.waveZoom)
+            const span = Math.max(48000, (10 * (t.rate || 48000) * (t.speed || 1.0)) / Math.max(1, root.waveZoom))
             const start = (t.frame || 0) - span / 2
             const px = v => ((v - start) * width) / span
+
+            c.fillStyle = "rgba(255, 255, 255, 0.06)"
+            c.fillRect(0, Math.floor(height / 2), width, 1)
 
             // Active loop highlight
             if (t.loop) {
@@ -128,18 +141,59 @@ Item {
                 }
             }
 
-            // Spectral waveform bars
-            const palette = deckId === 0 ? ["#20D8FF", "#50E3C2", "#9B6DFF"] : ["#FF982E", "#FFC247", "#9B6DFF"]
-            for (let x = 0; x < width; ++x) {
-                const idx = Math.floor(((start + (x * span) / width) * t.wave.length) / t.count)
-                if (idx < 0 || idx >= t.wave.length) continue
-                const v = t.wave.charCodeAt(idx) - 48
-                const amp = (v % 16) / 15.0
-                const band = Math.min(2, Math.max(0, v >> 4))
-                const h = Math.max(1.5, amp * (height - 4))
-                c.fillStyle = palette[band]
-                c.fillRect(x, (height - h) / 2, 1, h)
+            // Spectral waveform bars with multi-bin peak pooling & smooth RGB blending
+            const palR = deckId === 0 ? [32, 80, 155] : [255, 255, 155]
+            const palG = deckId === 0 ? [216, 227, 109] : [152, 194, 109]
+            const palB = deckId === 0 ? [255, 194, 255] : [46, 71, 255]
+            const coreCol = deckId === 0 ? "#c8f6ff" : "#fff1c7"
+            const wLen = waveSamples.length
+            const binsPerPx = (span / width) * (wLen / t.count)
+            const maxBarH = Math.max(2, height - 4)
+            const cols = Math.ceil(width)
+            for (let x = 0; x < cols; ++x) {
+                const f0 = ((start + (x * span) / width) * wLen) / t.count
+                const i0 = Math.floor(f0)
+                if (i0 >= wLen) break
+                const i1 = Math.min(wLen, Math.max(i0 + 1, Math.ceil(f0 + binsPerPx)))
+                if (i1 <= 0) continue
+                const s0 = Math.max(0, i0)
+                const step = Math.max(1, Math.floor((i1 - s0) / 12))
+                let maxAmp = 0, e0 = 0, e1 = 0, e2 = 0
+                for (let k = s0; k < i1; k += step) {
+                    const v = waveSamples.charCodeAt(k) - 48
+                    const a = (v & 15) / 15.0
+                    const b = Math.min(2, Math.max(0, v >> 4))
+                    if (a > maxAmp) maxAmp = a
+                    if (b === 0) { if (a > e0) e0 = a }
+                    else if (b === 1) { if (a > e1) e1 = a }
+                    else { if (a > e2) e2 = a }
+                }
+                if (binsPerPx < 1.0 && s0 > 0 && s0 + 1 < wLen) {
+                    const vn = waveSamples.charCodeAt(s0 + 1) - 48
+                    const an = ((vn & 15) / 15.0) * 0.35
+                    const bn = Math.min(2, Math.max(0, vn >> 4))
+                    if (bn === 0) e0 += an; else if (bn === 1) e1 += an; else e2 += an
+                }
+                const eSum = e0 + e1 + e2
+                let r = palR[0], g = palG[0], bl = palB[0]
+                if (eSum > 0.001) {
+                    r = Math.round((palR[0] * e0 + palR[1] * e1 + palR[2] * e2) / eSum)
+                    g = Math.round((palG[0] * e0 + palG[1] * e1 + palG[2] * e2) / eSum)
+                    bl = Math.round((palB[0] * e0 + palB[1] * e1 + palB[2] * e2) / eSum)
+                }
+                const h = Math.max(1.5, maxAmp * maxBarH)
+                const past = x < width * 0.5
+                c.globalAlpha = past ? 0.76 : 0.98
+                c.fillStyle = "rgb(" + r + "," + g + "," + bl + ")"
+                c.fillRect(x, (height - h) * 0.5, 1, h)
+                if (maxAmp > 0.18) {
+                    const coreH = Math.max(1, h * (0.32 + 0.18 * (e2 / Math.max(0.01, eSum))))
+                    c.globalAlpha = past ? 0.22 : 0.36
+                    c.fillStyle = coreCol
+                    c.fillRect(x, (height - coreH) * 0.5, 1, coreH)
+                }
             }
+            c.globalAlpha = 1.0
 
             // Suggested Phantom Sense cues (electric violet)
             if (t.suggestedCues) {
@@ -180,8 +234,8 @@ Item {
                 startFrac = (trackInfo && trackInfo.count > 0) ? (trackInfo.frame / trackInfo.count) : 0
             }
             onPositionChanged: m => {
-                if (pressed && trackInfo && trackInfo.count > 0) {
-                    const spanFrac = (10 * (trackInfo.rate || 48000) * (trackInfo.speed || 1.0) / root.waveZoom) / trackInfo.count
+                if (pressed && width > 0 && trackInfo && trackInfo.count > 0 && (trackInfo.speed || 0) > 0) {
+                    const spanFrac = (10 * (trackInfo.rate || 48000) * (trackInfo.speed || 1.0) / Math.max(1, root.waveZoom)) / trackInfo.count
                     const target = Math.max(0, Math.min(1, startFrac - ((m.x - startX) / width) * spanFrac))
                     studio.perform({ id: deckId, op: "seek", value: target })
                 }

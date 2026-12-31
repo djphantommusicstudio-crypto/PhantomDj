@@ -23,6 +23,18 @@ test('analysis measures actual channel peaks, rejects silence and detects period
  assert.equal(result.mid.length,4096)
  assert.equal(result.high.length,4096)
 })
+test('analysis isolates low bass from high treble for spectral waveform blending',()=>{
+ const rate=48000,n=rate
+ const bass=new Float32Array(n),treble=new Float32Array(n)
+ for(let i=0;i<n;i++){
+  bass[i]=0.8*Math.sin(2*Math.PI*70*i/rate)
+  treble[i]=0.8*Math.sin(2*Math.PI*9000*i/rate)
+ }
+ const rBass=analyze([bass],rate),rTreble=analyze([treble],rate)
+ const avg=a=>{let s=0;for(let i=200;i<a.length;i++)s+=a[i];return s/(a.length-200)}
+ assert.ok(avg(rBass.low)>avg(rBass.high)*3,'bass should dominate low band')
+ assert.ok(avg(rTreble.high)>avg(rTreble.low)*4,'treble should dominate high band, not leak into low')
+})
 test('worklet clamps both channels, emits silence on disconnect',()=>{
  let Master
  vm.runInNewContext(readFileSync('web/master.js','utf8'),{AudioWorkletProcessor:class{},registerProcessor:(name,c)=>Master=c})
