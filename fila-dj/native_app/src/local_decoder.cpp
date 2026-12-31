@@ -5,12 +5,14 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <vector>
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/mathematics.h>
+#include <libavutil/samplefmt.h>
 #include <libswresample/swresample.h>
 }
 
@@ -130,20 +132,57 @@ struct LocalDecoder::Impl {
     auto status=receive();
     bool flush=status==AVERROR_EOF;
     if (status<0 && !flush) return -1;
-    const int samples=flush ? 0 : decoded->nb_samples;
-    const int capacity=swr_get_out_samples(resampler,samples);
-    if (capacity<0 || capacity>480000) return -1;
+    int samples=flush ? 0 : decoded->nb_samples;
+    const uint8_t** input=flush ? nullptr : const_cast<const uint8_t**>(decoded->extended_data);
+    std::array<const uint8_t*,64> alignedInput{};
     if (!flush && alignTimestamp) {
       auto stream=format->streams[audioStream];
       const auto stamp=decoded->best_effort_timestamp;
       if (stamp==AV_NOPTS_VALUE) return -1;
       const auto origin=stream->start_time==AV_NOPTS_VALUE ? 0 : stream->start_time;
-      cursor=av_rescale_q(stamp-origin,stream->time_base,outputTime);
+      if (codec->codec_id==AV_CODEC_ID_FLAC) {
+        // The resampler starts at phase zero after a seek. FLAC timestamps
+        // are exact native sample positions, but a decoded frame need not
+        // begin on the global 48-kHz sample grid (e.g. 44.1 -> 48 kHz).
+        // Advance to the next common grid boundary before feeding the
+        // resampler. Existing two-second preroll then primes the filter.
+        const AVRational inputTime{1,codec->sample_rate};
+        const qint64 sourceFrame=av_rescale_q(stamp-origin,stream->time_base,inputTime);
+        if (sourceFrame<0 || samples<0) return -1;
+        const int period=codec->sample_rate/std::gcd(codec->sample_rate,48000);
+        const int skip=int((period-(sourceFrame%period))%period);
+        if (sourceFrame>std::numeric_limits<qint64>::max()-skip) return -1;
+        if (skip>=samples) {
+          // This decoded frame ends before the boundary; align on next frame.
+          converted.clear();
+          consumed=0;
+          return 1;
+        }
+        cursor=av_rescale_q(sourceFrame+skip,inputTime,outputTime);
+        if (skip) {
+          const auto sampleFormat=static_cast<AVSampleFormat>(decoded->format);
+          const int bytesPerSample=av_get_bytes_per_sample(sampleFormat);
+          const int channels=decoded->ch_layout.nb_channels;
+          if (bytesPerSample<=0 || channels<=0 || channels>64 || !input) return -1;
+          const bool planar=av_sample_fmt_is_planar(sampleFormat);
+          const int planes=planar ? channels : 1;
+          const size_t byteSkip=size_t(skip)*bytesPerSample*(planar ? 1 : channels);
+          for (int plane=0;plane<planes;++plane) {
+            if (!input[plane]) return -1;
+            alignedInput[plane]=input[plane]+byteSkip;
+          }
+          input=alignedInput.data();
+          samples-=skip;
+        }
+      } else {
+        cursor=av_rescale_q(stamp-origin,stream->time_base,outputTime);
+      }
       alignTimestamp=false;
     }
+    const int capacity=swr_get_out_samples(resampler,samples);
+    if (capacity<0 || capacity>480000) return -1;
     converted.resize(size_t(capacity)*2);
     auto* output=reinterpret_cast<uint8_t*>(converted.data());
-    const auto input=flush ? nullptr : const_cast<const uint8_t**>(decoded->extended_data);
     const int produced=swr_convert(resampler,&output,capacity,input,samples);
     if (produced<0) return -1;
     converted.resize(size_t(produced)*2);

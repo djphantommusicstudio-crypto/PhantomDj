@@ -123,9 +123,14 @@ QString exportWavCopy(const QString& path,bool normalize,QString& error) {
   }
   if (!out.flush() || in.size()!=end) { error="Recording changed or storage failed."; return {}; }
   auto destination=base+".wav";
-  const auto temporary=out.fileName();
-  out.close();
-  if (QFileInfo::exists(destination) || !QFile::rename(temporary,destination)) { error="Cannot save copy. Check for an existing export."; return {}; }
+  // QTemporaryFile keeps its native handle open even after close(). On
+  // Windows an unrelated QFile::rename can then fail with a sharing error.
+  // Use the owning object's atomic same-volume rename, keeping no-overwrite
+  // and auto-cleanup behavior; leave the original untouched.
+  if (QFileInfo::exists(destination) || !out.rename(destination)) {
+    error="Cannot save copy. Check for an existing export. "+out.errorString();
+    return {};
+  }
   out.setAutoRemove(false);
   return destination;
 }
