@@ -40,7 +40,10 @@ try {
 
   Write-Host "=== 2. Qt 6.8 Integration, Phantom Link & Media Decode Suites ===" -ForegroundColor Cyan
   & ctest --test-dir $BuildDir -R "djfila_qt_integration|djfila_phantom_link|djfila_media" --output-on-failure
-  if ($LASTEXITCODE -ne 0) { throw "Native Qt/Phantom Link/Media tests failed." }
+  $CTestExit = $LASTEXITCODE
+  $QtResult = Join-Path $BuildDir "qt-integration-results.txt"
+  if (Test-Path $QtResult) { Get-Content $QtResult }
+  if ($CTestExit -ne 0) { throw "Native Qt/Phantom Link/Media tests failed." }
 
   Write-Host "=== 3. Native PHANTOM.exe Headless Startup Check ===" -ForegroundColor Cyan
   # PHANTOM.exe is a Windows GUI executable: direct invocation can return

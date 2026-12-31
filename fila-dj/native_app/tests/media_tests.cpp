@@ -29,20 +29,30 @@ int main(int argc,char** argv) {
     }
     Media media(file);
     std::cout<<ext.toStdString()<<std::endl;
-    if (!media.prepare() || media.frames()<18*48000 || media.frames()>21*48000) return 3;
+    const bool prepared=media.prepare();
+    if (!prepared || media.frames()<18*48000 || media.frames()>21*48000) {
+      std::cerr<<"prepare/duration failed: "<<ext.toStdString()<<" ready="<<prepared<<" frames="<<media.frames()<<"\n"; return 3;
+    }
     float l{},r{};
-    if (media.sample(17*48000,0,l,r) || !media.stalls) return 4;
+    if (media.sample(17*48000,0,l,r) || !media.stalls) {
+      std::cerr<<"initial cache miss expectation failed: "<<ext.toStdString()<<"\n"; return 4;
+    }
     media.start();
     for (int i=0;i<500 && !media.sample(17*48000+12,0,l,r);++i)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     float peak=0;
     for (int i=0;i<480;++i) {
-      if (!media.sample(17*48000+i,0,l,r) || !std::isfinite(l) || std::abs(l-r)>0.01) return 5;
+      const bool available=media.sample(17*48000+i,0,l,r);
+      if (!available || !std::isfinite(l) || std::abs(l-r)>0.01) {
+        std::cerr<<"sample failed: "<<ext.toStdString()<<" index="<<i<<" available="<<available<<" state="<<int(media.availability(17*48000+i))<<" L="<<l<<" R="<<r<<"\n"; return 5;
+      }
       peak=std::max(peak,std::abs(l));
-      if ((ext=="wav" || ext=="flac") && std::abs(l-media.left[i])>0.001) return 6;
+      if ((ext=="wav" || ext=="flac") && std::abs(l-media.left[i])>0.001) {
+        std::cerr<<"lossless seek phase failed: "<<ext.toStdString()<<" index="<<i<<" measured="<<l<<" reference="<<media.left[i]<<" difference="<<std::abs(l-media.left[i])<<"\n"; return 6;
+      }
     }
-    if (peak<0.03) return 7;
-    if (media.availability(media.frames())!=PlaybackAvailability::EndOfStream) return 14;
+    if (peak<0.03) {std::cerr<<"decoded peak below threshold: "<<ext.toStdString()<<" peak="<<peak<<"\n";return 7;}
+    if (media.availability(media.frames())!=PlaybackAvailability::EndOfStream) {std::cerr<<"EOF state failed: "<<ext.toStdString()<<"\n";return 14;}
   }
   // Sparse 3 GiB PCM file. A whole-file decoder would need multiple GiB.
   QFile large(dir.filePath("large.wav"));

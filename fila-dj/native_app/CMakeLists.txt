@@ -228,7 +228,13 @@ if(NOT ANDROID)
     Qt6::Test
   )
 
+  if(WIN32)
+    # Windows QtTest may write no console output. Preserve full assertion log.
+    add_test(NAME djfila_qt_integration COMMAND djfila_qt_tests
+      -o "${CMAKE_CURRENT_BINARY_DIR}/qt-integration-results.txt,txt")
+  else()
   add_test(NAME djfila_qt_integration COMMAND djfila_qt_tests)
+  endif()
   set_tests_properties(djfila_qt_integration PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
   add_executable(djfila_phantom_link_tests
