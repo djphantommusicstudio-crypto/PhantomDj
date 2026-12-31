@@ -16,8 +16,14 @@ ScrollView {
     property var pending: studio.linkPendingApprovals()
     property var lat: studio.linkLatencyMetrics()
     property var remoteLib: studio.linkRemoteLibrary()
+    property string transferStatus: ""
 
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+
+    function remoteBpmText(t) {
+        if (t && Number(t.bpm) > 0) return Number(t.bpm).toFixed(1) + " BPM"
+        return t && t.bpm !== undefined ? "BPM unknown" : "Not analyzed"
+    }
 
     function refreshAll() {
         root.st = studio.linkState()
@@ -37,6 +43,11 @@ ScrollView {
     Connections {
         target: studio
         function onLinkUpdated() { if (root.visible && root.appForeground) root.refreshAll() }
+        function onLinkRemoteLibraryUpdated() { if (root.visible && root.appForeground) root.remoteLib = studio.linkRemoteLibrary() }
+        function onLinkTransferDone(path, sha256, ok, error) {
+            if (ok) root.transferStatus = "Verified transfer complete: " + String(path || "").split(/[\\/]/).pop() + " (SHA-256 " + String(sha256 || "").slice(0, 12) + "…)"
+            else root.transferStatus = "Transfer failed: " + (error || "unknown error")
+        }
     }
 
     Timer {
@@ -345,6 +356,16 @@ ScrollView {
                             onClicked: studio.linkAssignController(modelData.deviceId, modelData.deckMask, !modelData.allowMixer, modelData.allowLibrary, modelData.allowTransfer)
                         }
                         Button {
+                            text: modelData.allowLibrary ? "Lib: ON" : "Lib: OFF"
+                            highlighted: !!modelData.allowLibrary
+                            onClicked: studio.linkAssignController(modelData.deviceId, modelData.deckMask, modelData.allowMixer, !modelData.allowLibrary, modelData.allowTransfer)
+                        }
+                        Button {
+                            text: modelData.allowTransfer ? "Xfer: ON" : "Xfer: OFF"
+                            highlighted: !!modelData.allowTransfer
+                            onClicked: studio.linkAssignController(modelData.deviceId, modelData.deckMask, modelData.allowMixer, modelData.allowLibrary, !modelData.allowTransfer)
+                        }
+                        Button {
                             text: "Disconnect"
                             onClicked: studio.linkDisconnectController(modelData.deviceId)
                         }
@@ -371,7 +392,7 @@ ScrollView {
                 anchors.margins: 10
                 spacing: 8
 
-                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "FIND DEVICES · SCAN QR · MANUAL CONNECTION"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
+                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "FIND DEVICES · PASTE QR URI · MANUAL CONNECTION"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
 
                 RowLayout {
                     Layout.fillWidth: true
@@ -417,10 +438,10 @@ ScrollView {
                     TextField {
                         id: qrUriField
                         Layout.fillWidth: true
-                        placeholderText: "Scan or paste QR URI (phantomlink://v1?ip=...&port=...&fp=...&pin=...)"
+                        placeholderText: "Paste pairing QR URI (camera scan not built-in) — phantomlink://v1?..."
                     }
                     Button {
-                        text: "Connect QR"
+                        text: "Connect URI"
                         highlighted: true
                         onClicked: studio.linkConnectQr(qrUriField.text, 1)
                     }
@@ -457,13 +478,21 @@ ScrollView {
                             onClicked: studio.linkBrowseRemoteLibrary(remoteQuery.text, 0, 50)
                         }
                     }
+                    Label {
+                        visible: root.transferStatus.length > 0
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        color: root.tok("accentSecondary", "#DFC08E")
+                        font.pixelSize: 11
+                        text: root.transferStatus
+                    }
                     Repeater {
                         model: root.remoteLib
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 6
                             Label {
-                                text: (modelData.name || "") + " — " + (modelData.artist || "") + " (" + Number(modelData.bpm || 0).toFixed(1) + " BPM · " + (modelData.key || "") + ")"
+                                text: (modelData.name || "") + (modelData.artist ? (" — " + modelData.artist) : "") + " (" + root.remoteBpmText(modelData) + (modelData.key ? (" · " + modelData.key) : "") + ")"
                                 color: root.tok("textPrimary", "#F1F3F7")
                                 Layout.fillWidth: true
                                 elide: Text.ElideRight
@@ -472,6 +501,14 @@ ScrollView {
                             Button { text: "B"; enabled: !!(root.st.deckMask & 2); onClicked: studio.linkLoadRemoteTrack(1, modelData.path) }
                             Button { text: "C"; enabled: !!(root.st.deckMask & 4); visible: root.width >= 650 || !!(root.st.deckMask & 4); onClicked: studio.linkLoadRemoteTrack(2, modelData.path) }
                             Button { text: "D"; enabled: !!(root.st.deckMask & 8); visible: root.width >= 650 || !!(root.st.deckMask & 8); onClicked: studio.linkLoadRemoteTrack(3, modelData.path) }
+                            Button {
+                                visible: !!root.st.allowTransfer
+                                text: "Save"
+                                onClicked: {
+                                    root.transferStatus = "Requesting verified transfer…"
+                                    studio.linkRequestTrackTransfer(modelData.path)
+                                }
+                            }
                         }
                     }
                 }

@@ -4,14 +4,23 @@ import QtQuick.Layouts
 
 ColumnLayout {
     id: root
+    objectName: "phantomFourDeckView"
     spacing: 6
     property var theme: null
     function tok(name, fallback) { return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback }
     property bool vertical: false
     property bool seekUnlocked: false
     property real zoom: 1
+    property int mediaMetaFetchCount: 0
     readonly property var deckColors: tok("deckColors", ["#9B6DFF","#DFC08E","#4CC9F0","#34D399"])
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+    function deckBpmText(t) {
+        if (t && Number(t.bpm) > 0) return (Number(t.bpm) * Number(t.speed || 1)).toFixed(1) + " BPM"
+        if (!t || !t.count) return ""
+        if (t.bpmState === "pending" || t.bpmPending) return "Analyzing…"
+        if (t.bpmState === "queued") return "BPM queued"
+        return "BPM unknown"
+    }
     function refreshAllLanes() {
         for (let i=0;i<lanes.count;i++) if (lanes.itemAt(i)) lanes.itemAt(i).refresh()
     }
@@ -22,6 +31,14 @@ ColumnLayout {
         Button { text: root.vertical ? "Vertical" : "Horizontal"; onClicked: root.vertical = !root.vertical }
         Button { text: root.zoom+"×"; onClicked: root.zoom = root.zoom >= 16 ? 1 : root.zoom*2 }
         Button { text: root.seekUnlocked ? "Seek enabled" : "Seek locked"; highlighted: root.seekUnlocked; onClicked: root.seekUnlocked = !root.seekUnlocked }
+        Label {
+            visible: studio.controlsLocked
+            text: "Controls locked"
+            color: root.tok("warning", "#F59E0B")
+            font.bold: true
+            Layout.fillWidth: true
+            horizontalAlignment: Text.AlignRight
+        }
     }
     GridLayout {
         Layout.fillWidth: true
@@ -41,25 +58,56 @@ ColumnLayout {
                 Layout.preferredHeight: 1
                 radius: 5
                 color: root.tok("surface", "#12141E")
-                border.color: root.tok("border", "#272C40")
-                property var track: studio.state(index)
+                border.color: track && track.playing ? root.deckColors[lane.index] : root.tok("border", "#272C40")
+                property var track: ({mediaRev:0, waveProvisional:false, count:0, frame:0, rate:48000, speed:1, bpm:0, bpmState:"empty", playing:false, cues:[]})
+                property var media: ({mediaRev:0, name:"", key:"", wave:"", smallWave:""})
+                property double lastProvisionalMs: 0
                 property var profile: ({})
+                function refreshMedia() {
+                    const m = (typeof studio.deckMediaMeta === "function") ? studio.deckMediaMeta(index) : studio.state(index)
+                    media = m || ({mediaRev:0, name:"", key:"", wave:"", smallWave:""})
+                    root.mediaMetaFetchCount++
+                }
+                function refresh() {
+                    const t = (typeof studio.deckTransportState === "function") ? studio.deckTransportState(index) : studio.state(index)
+                    track = t || ({mediaRev:0, waveProvisional:false, count:0, frame:0, rate:48000, speed:1, bpm:0, bpmState:"empty", playing:false, cues:[]})
+                    const revChanged = Number(track.mediaRev || 0) !== Number((media && media.mediaRev) || 0)
+                    const nowMs = Date.now()
+                    const needsProv = !!track.waveProvisional && (!media || !(media.wave || "").length || (nowMs - lastProvisionalMs) >= 500)
+                    if (revChanged || needsProv) {
+                        if (needsProv) lastProvisionalMs = nowMs
+                        refreshMedia()
+                    }
+                }
                 function updateProfile() { profile=studio.analysisProfile(index) }
-                Component.onCompleted: updateProfile()
+                Component.onCompleted: { refreshMedia(); refresh(); updateProfile() }
                 Connections {
                     target: studio
-                    function onAnalysisReady(deck) { if (deck===lane.index) lane.updateProfile() }
-                    function onLoaded(deck) { if (deck===lane.index) lane.updateProfile() }
+                    function onAnalysisReady(deck) { if (deck===lane.index) { lane.refreshMedia(); lane.updateProfile() } }
+                    function onLoaded(deck) { if (deck===lane.index) { lane.refreshMedia(); lane.updateProfile() } }
                 }
                 ColumnLayout {
                     anchors.fill: parent
                     anchors.margins: 5
                     spacing: 2
-                    Label {
+                    RowLayout {
                         Layout.fillWidth: true
-                        color: root.deckColors[lane.index]
-                        elide: Text.ElideRight
-                        text: "ABCD"[lane.index]+"   "+(lane.track.name || "Empty")
+                        spacing: 6
+                        Label {
+                            Layout.fillWidth: true
+                            color: root.deckColors[lane.index]
+                            font.bold: !!(lane.track && lane.track.playing)
+                            elide: Text.ElideRight
+                            text: "ABCD"[lane.index] + "   " + ((lane.media && lane.media.name) || "Empty")
+                        }
+                        Label {
+                            readonly property string bpmLabel: root.deckBpmText(lane.track)
+                            visible: bpmLabel.length > 0
+                            text: bpmLabel + (lane.media && lane.media.key ? (" · " + lane.media.key) : "")
+                            color: root.tok("textSecondary", "#B5BDD0")
+                            font.pixelSize: 11
+                            font.family: "monospace"
+                        }
                     }
                     Canvas {
                         id: graph
@@ -68,24 +116,24 @@ ColumnLayout {
                         property real span: Math.max(1,(lane.track.count || 1)/Math.max(1, root.zoom))
                         property real start: Math.max(0,Math.min((lane.track.count || 1)-span,(lane.track.frame || 0)-span/2))
                         readonly property string waveSamples: {
-                            const t = lane.track || ({})
-                            return String((root.zoom === 1 && t.smallWave) ? t.smallWave : (t.wave || ""))
+                            const m = lane.media || ({})
+                            return String((root.zoom === 1 && m.smallWave) ? m.smallWave : (m.wave || ""))
                         }
-                        readonly property string paintKey: {
+                        // Pixel-quantized key avoids sub-pixel repaints across all 4 deck lanes.
+                        readonly property string renderKey: {
                             const t = lane.track || ({})
                             const lenPx = Math.max(1, Math.round(root.vertical ? height : width))
-                            const frameKey = root.zoom === 1
-                                ? Math.round((t.frame || 0) * lenPx / Math.max(1, t.count || 1))
-                                : (t.frame || 0)
+                            const framesPerPx = Math.max(1, span / lenPx)
+                            const framePx = Math.round((t.frame || 0) / framesPerPx)
                             const p = lane.profile || ({})
-                            return [t.count, frameKey, t.rate, t.bpm, t.beatFrame, t.loop, t.start, t.end,
+                            return [t.count, framePx, t.rate, t.bpm, t.beatFrame, t.loop, t.start, t.end,
                                     String(t.cues || ""), p.drop, p.breakdown,
                                     root.zoom, root.vertical, root.tok("activeId", "spectre")].join("|")
                         }
                         function safeRequestPaint() {
                             if (root.visible && visible && available && width >= 1 && height >= 1 && root.appForeground) requestPaint()
                         }
-                        onPaintKeyChanged: safeRequestPaint()
+                        onRenderKeyChanged: safeRequestPaint()
                         onWaveSamplesChanged: safeRequestPaint()
                         onWidthChanged: safeRequestPaint()
                         onHeightChanged: safeRequestPaint()
@@ -188,12 +236,12 @@ ColumnLayout {
                     }
                     Button {
                         text: lane.track.playing ? "Pause" : "Play"
+                        highlighted: !!(lane.track && lane.track.playing)
                         enabled: lane.track.count>0 && !studio.controlsLocked
                         Layout.fillWidth: root.vertical
                         onClicked: studio.action(lane.index,1)
                     }
                 }
-                function refresh() { track=studio.state(index) }
             }
         }
     }

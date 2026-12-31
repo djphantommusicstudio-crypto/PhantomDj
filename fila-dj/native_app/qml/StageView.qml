@@ -4,8 +4,49 @@ import QtQuick.Layouts
 
 Item {
     id: root
+    objectName: "phantomStageView"
     property var theme: null
     function tok(name, fallback) { return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback }
+    readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+    property var decks: [{count:0, playing:false, bpm:0, speed:1, bpmState:"empty"}, {count:0, playing:false, bpm:0, speed:1, bpmState:"empty"}]
+    property var metas: [{name:""}, {name:""}]
+
+    function bpmLabel(t) {
+        if (t && Number(t.bpm) > 0) return (Number(t.bpm) * Number(t.speed || 1)).toFixed(1) + " BPM"
+        if (!t || !t.count) return "Empty"
+        if (t.bpmState === "pending" || t.bpmPending) return "Analyzing…"
+        if (t.bpmState === "queued") return "BPM queued"
+        return "BPM unknown"
+    }
+    function refreshDecks() {
+        const nextD = []
+        const nextM = [metas[0] || ({name:""}), metas[1] || ({name:""})]
+        const fast = typeof studio.deckTransportState === "function"
+        for (let i = 0; i < 2; ++i) {
+            const tr = fast ? studio.deckTransportState(i) : studio.state(i)
+            nextD.push(tr || ({count:0, playing:false, bpm:0, speed:1, bpmState:"empty"}))
+            if (!nextM[i] || Number(nextM[i].mediaRev || 0) !== Number((tr && tr.mediaRev) || 0)) {
+                nextM[i] = (typeof studio.deckMediaMeta === "function") ? studio.deckMediaMeta(i) : (tr || ({name:""}))
+            }
+        }
+        decks = nextD
+        metas = nextM
+    }
+    onVisibleChanged: if (visible && appForeground) refreshDecks()
+    onAppForegroundChanged: if (visible && appForeground) refreshDecks()
+    Component.onCompleted: refreshDecks()
+    Timer {
+        interval: 100
+        running: root.visible && root.appForeground
+        repeat: true
+        onTriggered: root.refreshDecks()
+    }
+    Connections {
+        target: studio
+        function onLoaded(deck) { if (root.visible && root.appForeground) root.refreshDecks() }
+        function onChanged() { if (root.visible && root.appForeground) root.refreshDecks() }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: root.width < 520 ? 10 : 18
@@ -34,17 +75,21 @@ Item {
             columnSpacing: root.width < 520 ? 10 : 14
             rowSpacing: root.width < 520 ? 10 : 14
 
-            Button {
-                Layout.fillWidth: true; Layout.fillHeight: true
-                text: "DECK A PLAY / PAUSE"
-                font.pixelSize: Math.max(14, Math.min(20, root.width * 0.032)); font.bold: true
-                onClicked: studio.action(0, 1)
-            }
-            Button {
-                Layout.fillWidth: true; Layout.fillHeight: true
-                text: "DECK B PLAY / PAUSE"
-                font.pixelSize: Math.max(14, Math.min(20, root.width * 0.032)); font.bold: true
-                onClicked: studio.action(1, 1)
+            Repeater {
+                model: 2
+                Button {
+                    required property int index
+                    objectName: "phantomStageDeckBtn" + index
+                    readonly property var trk: root.decks[index] || ({count:0, playing:false, bpm:0, speed:1, bpmState:"empty"})
+                    readonly property var meta: root.metas[index] || ({name:""})
+                    Layout.fillWidth: true; Layout.fillHeight: true
+                    enabled: trk.count > 0 && !studio.controlsLocked
+                    highlighted: !!trk.playing
+                    text: "DECK " + (index === 0 ? "A" : "B") + " · " + (trk.playing ? "PLAYING (PAUSE)" : trk.count > 0 ? "PAUSED (PLAY)" : "EMPTY") +
+                          "\n" + (meta.name || "Load track in DJ Mode") + " · " + root.bpmLabel(trk)
+                    font.pixelSize: Math.max(13, Math.min(18, root.width * 0.028)); font.bold: true
+                    onClicked: studio.action(index, 1)
+                }
             }
             Button {
                 Layout.fillWidth: true; Layout.fillHeight: true
