@@ -42,8 +42,22 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "Native Qt/Phantom Link/Media tests failed." }
 
   Write-Host "=== 3. Native PHANTOM.exe Headless Startup Check ===" -ForegroundColor Cyan
-  & (Join-Path $BuildDir "PHANTOM.exe") --check-startup
-  if ($LASTEXITCODE -ne 0) { throw "PHANTOM.exe --check-startup failed." }
+  # PHANTOM.exe is a Windows GUI executable: direct invocation can return
+  # before the program exits. Wait for the real process, with a bounded timeout.
+  $startup = Start-Process -FilePath (Join-Path $BuildDir "PHANTOM.exe") `
+    -ArgumentList "--check-startup" -WorkingDirectory $BuildDir -PassThru
+  try {
+    if (-not $startup.WaitForExit(120000)) {
+      $startup.Kill()
+      $startup.WaitForExit()
+      throw "PHANTOM.exe --check-startup exceeded 120 seconds."
+    }
+    if ($startup.ExitCode -ne 0) {
+      throw "PHANTOM.exe --check-startup failed with exit code $($startup.ExitCode)."
+    }
+  } finally {
+    $startup.Dispose()
+  }
 } finally {
   $env:PATH = $SavedPath
   Remove-Item Env:\QT_QPA_PLATFORM -ErrorAction SilentlyContinue

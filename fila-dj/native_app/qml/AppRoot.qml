@@ -27,10 +27,10 @@ ApplicationWindow {
     palette.highlightedText: "#090B13"
     palette.toolTipBase: "#182233"
     palette.toolTipText: "#F1F3F7"
-    palette.light: "#3B4862"
-    palette.midlight: "#303A51"
+    palette.light: "#A0B4CA"
+    palette.midlight: "#7C93AB"
     palette.mid: "#293348"
-    palette.dark: "#111422"
+    palette.dark: "#A5B4C9"
     palette.shadow: "#05080D"
     palette.link: "#20D8FF"
     palette.linkVisited: "#9B6DFF"
@@ -337,6 +337,10 @@ ApplicationWindow {
             Button { text: appWindow.remoteController ? "DJ" : "Library"; onClicked: appWindow.remoteController ? appWindow.selectWorkspace(0) : library.open() }
             ComboBox {
                 objectName: "phantomWorkspaceChooser"
+                popup.topMargin: appWindow.mobileTopInset + 6
+                popup.bottomMargin: appWindow.mobileBottomInset + 6
+                popup.leftMargin: appWindow.mobileLeftInset + 6
+                popup.rightMargin: appWindow.mobileRightInset + 6
                 visible: appWindow.width < 1140 && !appWindow.remoteController
                 Layout.fillWidth: true
                 model: ["DJ","Concert","Stage","Soundcheck","Smart","Diagnostics","Four decks","Phantom Link","Prepare"]

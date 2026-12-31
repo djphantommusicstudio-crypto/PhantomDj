@@ -53,14 +53,12 @@ jobs:
           ninja --version
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows-x64.ps1 -SkipTests
 
-      - name: Complete portable runtime bundle
+      - name: Verify final portable runtime bundle
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "fila-dj\build\windows-stage\PHANTOM"
-          $vcpkgBin = Join-Path $env:GITHUB_WORKSPACE "fila-dj\build\vcpkg_installed\x64-windows\bin"
-          if (Test-Path $vcpkgBin) {
-            Get-ChildItem "$vcpkgBin\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stage -Force
-          }
+          # The packaging script has already deployed every dependency before hashing.
+          # Never write to a staged bundle after startup verification and ZIP creation.
           if (-not (Test-Path (Join-Path $stage "PHANTOM.exe"))) {
             throw "PHANTOM.exe was not produced"
           }

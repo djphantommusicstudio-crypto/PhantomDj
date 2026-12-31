@@ -107,8 +107,22 @@ $SavedPath = $env:PATH
 try {
   $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
   $env:QT_QPA_PLATFORM = "offscreen"
-  & (Join-Path $StageDir "PHANTOM.exe") --check-startup
-  if ($LASTEXITCODE -ne 0) { throw "Standalone PHANTOM.exe --check-startup failed with clean PATH (missing DLL!)." }
+  # PHANTOM.exe is a Windows GUI executable: direct invocation can return
+  # before the program exits. Wait for the real process, with a bounded timeout.
+  $startup = Start-Process -FilePath (Join-Path $StageDir "PHANTOM.exe") `
+    -ArgumentList "--check-startup" -WorkingDirectory $StageDir -PassThru
+  try {
+    if (-not $startup.WaitForExit(120000)) {
+      $startup.Kill()
+      $startup.WaitForExit()
+      throw "PHANTOM.exe --check-startup exceeded 120 seconds."
+    }
+    if ($startup.ExitCode -ne 0) {
+      throw "PHANTOM.exe --check-startup failed with exit code $($startup.ExitCode)."
+    }
+  } finally {
+    $startup.Dispose()
+  }
 } finally {
   $env:PATH = $SavedPath
   Remove-Item Env:\QT_QPA_PLATFORM -ErrorAction SilentlyContinue
