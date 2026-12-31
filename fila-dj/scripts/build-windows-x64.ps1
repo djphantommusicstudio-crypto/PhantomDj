@@ -97,6 +97,23 @@ Copy-Item (Join-Path $Root "docs\THIRD_PARTY_LICENSES.txt") (Join-Path $StageDir
   (Join-Path $StageDir "PHANTOM.exe")
 if ($LASTEXITCODE -ne 0) { throw "windeployqt failed." }
 
+# windeployqt deploys qwindows for the desktop executable, but does not
+# automatically deploy the offscreen QPA plugin used by our clean startup
+# verification. Keep the real windows plugin and explicitly add this one.
+$Offscreen = Join-Path $QtDir "plugins\platforms\qoffscreen.dll"
+$StagePlatforms = Join-Path $StageDir "platforms"
+if (-not (Test-Path $Offscreen)) {
+  throw "Qt kit is missing plugins\platforms\qoffscreen.dll; cannot verify offscreen startup."
+}
+if (-not (Test-Path (Join-Path $StagePlatforms "qwindows.dll"))) {
+  throw "windeployqt did not deploy the normal Windows platform plugin."
+}
+Copy-Item $Offscreen $StagePlatforms -Force
+if (-not (Test-Path (Join-Path $StagePlatforms "qoffscreen.dll"))) {
+  throw "Failed to stage qoffscreen.dll for clean startup verification."
+}
+
+
 # Bundle OpenSSL 3, SQLite3 & FFmpeg x64 DLLs from vcpkg/build dir so clean Windows PCs need zero dev tools
 if ($VcpkgInstalled -and (Test-Path (Join-Path $VcpkgInstalled "bin"))) {
   Get-ChildItem (Join-Path $VcpkgInstalled "bin\*.dll") | Copy-Item -Destination $StageDir -Force
