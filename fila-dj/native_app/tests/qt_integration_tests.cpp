@@ -1,3 +1,4 @@
+#include <memory> // Heavy native engine fixtures must not exhaust the Windows thread stack.
 #include "audio_device_policy.hpp"
 #include <bit>
 #include <cstring>
@@ -104,7 +105,8 @@ private slots:
     QCOMPARE(QProcess::execute("ffmpeg",{"-nostdin","-v","error","-f","lavfi","-i",
         "sine=frequency=221:duration=4:sample_rate=48000",first}),0);
     QVERIFY(QFile::copy(first,second));
-    djfila::StudioBackend studio;
+    auto studioStorage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *studioStorage;
     QSignalSpy loaded(&studio,&djfila::StudioBackend::loaded);
     QVERIFY(studio.openTrack(0,first));
     QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),1,12000);
@@ -189,7 +191,8 @@ private slots:
       if (hz>8000) { QVERIFY(voice.sibilance); QVERIFY(!voice.voiced); }
       else { QVERIFY(voice.voiced); QVERIFY(std::abs(voice.pitchHz-hz)<1.5); }
     }
-    djfila::StudioBackend studio;
+    auto studioStorage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *studioStorage;
     QSignalSpy error(&studio,&djfila::StudioBackend::problem);
     QVERIFY(!studio.enableMicrophone(true,0));
     QVERIFY(error.first().first().toString().contains("Confirm"));
@@ -197,7 +200,8 @@ private slots:
   }
 
   void testOutputPairIsolation() {
-    djfila::AudioEngine engine;
+    auto engineStorage = std::make_unique<djfila::AudioEngine>();
+    auto& engine = *engineStorage;
     engine.prepare(48000,256);
     djfila::HardwareCapabilities caps;
     caps.physicalOutputChannels=4;
@@ -228,14 +232,16 @@ private slots:
       }
       QVERIFY(peak>0.001f);
     }
-    djfila::StudioBackend backend;
+    auto backendStorage = std::make_unique<djfila::StudioBackend>();
+    auto& backend = *backendStorage;
     QCOMPARE(io.inputStarved.load(),quint64(512));
     QVERIFY(!backend.mapOutput(0,1,1,false));
   }
   void testNegotiatedDevicePcmAndSplitCue() {
     // 48 kHz engine remains fixed while the QIODevice transports 44.1 kHz
     // stereo Int16. Read in uneven blocks; timing and channel isolation survive.
-    djfila::AudioEngine engine;
+    auto engineStorage = std::make_unique<djfila::AudioEngine>();
+    auto& engine = *engineStorage;
     engine.prepare(48000,256);
     std::vector<float> test(60000), silence(test.size(),0.f);
     for (size_t i=0;i<test.size();++i) test[i]=0.15f*std::sin(6.283185307179586*997*i/48000.0);
@@ -298,11 +304,12 @@ private slots:
   void testLocalMediaAndCatalog() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
-    auto file=dir.filePath("élève.flac");
+    auto file=dir.filePath(QStringLiteral("\u00e9l\u00e8ve.flac"));
     QCOMPARE(QProcess::execute("ffmpeg",{"-nostdin","-v","error","-f","lavfi","-i",
       "sine=frequency=445:duration=3:sample_rate=44100","-metadata","title=Offline","-metadata","artist=Local Artist","-metadata","genre=Fixture",file}),0);
     {
-      djfila::StudioBackend studio;
+      auto studioStorage = std::make_unique<djfila::StudioBackend>();
+      auto& studio = *studioStorage;
       QSignalSpy scan(&studio,&djfila::StudioBackend::catalogChanged);
       studio.scanFolder(QUrl::fromLocalFile(dir.path()));
       QTRY_COMPARE_WITH_TIMEOUT(scan.count(),1,5000);
@@ -331,7 +338,8 @@ private slots:
       QCOMPARE(studio.state(0)["frame"].toLongLong(),72256LL);
       QVERIFY(std::any_of(l,l+256,[](float x){return std::abs(x)>0.001f;}));
     }
-    djfila::StudioBackend restored;
+    auto restoredStorage = std::make_unique<djfila::StudioBackend>();
+    auto& restored = *restoredStorage;
     QCOMPARE(restored.libraryEntries().size(),1);
     auto row=restored.libraryEntries().first().toMap();
     QVERIFY(row["favorite"].toBool());
@@ -342,7 +350,8 @@ private slots:
     QVERIFY(!restored.openTrack(0,file));
     QVERIFY(!restored.libraryEntries().first().toMap()["exists"].toBool());
     QVERIFY(restored.relinkTrack(file,QUrl::fromLocalFile(moved)));
-    djfila::StudioBackend reopened;
+    auto reopenedStorage = std::make_unique<djfila::StudioBackend>();
+    auto& reopened = *reopenedStorage;
     auto events=reopened.performanceHistory();
     QVERIFY(!events.isEmpty());
     QCOMPARE(events.first().toMap()["path"].toString(),moved);
@@ -360,7 +369,8 @@ private slots:
 
   void testNativeQmlLoadsZeroErrorsAndModeSwitchPreservesPlayback() {
     QQuickStyle::setStyle(QStringLiteral("Basic"));
-    djfila::StudioBackend studio;
+    auto studioStorage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *studioStorage;
     QVERIFY(studio.loadDemoTracks());
 
     // Start playback on Deck A through authoritative C++ engine
@@ -577,7 +587,8 @@ private slots:
 
   void testLockFreeLiveEditsAndSoundboardAndScenes() {
     {
-      djfila::StudioBackend studio;
+      auto studioStorage = std::make_unique<djfila::StudioBackend>();
+      auto& studio = *studioStorage;
       QVERIFY(studio.loadDemoTracks());
       studio.applyMicPreset(0, QStringLiteral("Concert Vocals"));
       studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
@@ -668,7 +679,8 @@ private slots:
     }
 
     // 4. Restart StudioBackend and verify Concert Scene recall restores state without stopping playback
-    djfila::StudioBackend restored;
+    auto restoredStorage = std::make_unique<djfila::StudioBackend>();
+    auto& restored = *restoredStorage;
     QVERIFY(restored.loadDemoTracks());
     QVERIFY(restored.concertScenes().contains(QStringLiteral("Festival Main")));
     restored.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
@@ -701,7 +713,8 @@ private slots:
     QVERIFY(QFile::exists(QStringLiteral(":/phantom/assets/Phantom_Logo.png")));
     QVERIFY(QFile::exists(QStringLiteral(":/phantom/assets/Phantom_Emblem.png")));
 
-    djfila::StudioBackend studio;
+    auto studioStorage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *studioStorage;
     // 2. Authoritative readiness guard: unloaded deck MUST NOT report playing == true
     QVERIFY(!studio.state(2).value("ready").toBool());
     studio.action(2, 1);
@@ -885,7 +898,8 @@ private slots:
   }
 
   void testNativeMidiLearnAndControlDispatch() {
-    djfila::StudioBackend studio;
+    auto studioStorage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *studioStorage;
     QVERIFY(studio.loadDemoTracks());
     studio.clearMidiMappings();
 

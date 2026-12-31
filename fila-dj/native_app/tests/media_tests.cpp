@@ -2,6 +2,7 @@
 #include <QCoreApplication>
 #include <QTemporaryDir>
 #include <QProcess>
+#include <QStandardPaths>
 #include <QFile>
 #include <QDataStream>
 #include <cmath>
@@ -11,12 +12,21 @@ int main(int argc,char** argv) {
   QCoreApplication app(argc,argv);
   QTemporaryDir dir;
   if (!dir.isValid()) return 1;
+  const auto ffmpeg=QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+  if (ffmpeg.isEmpty()) { std::cerr<<"ffmpeg fixture generator is missing from PATH\n"; return 2; }
   for (QString ext:QStringList{"wav","mp3","flac","aac","m4a","ogg","opus","aiff"}) {
-    QString file=dir.filePath("音."+ext);
+    QString file=dir.filePath(QStringLiteral("\u97f3.")+ext);
     QStringList args={"-nostdin","-v","error","-f","lavfi","-i",
       "sine=frequency=437:duration=19:sample_rate=44100","-metadata","title=Fixture"};
     if (ext=="mp3") args << "-q:a" << "3";
-    if (QProcess::execute("ffmpeg",args<<file)) return 2;
+    QProcess generator;
+    generator.start(ffmpeg,args<<file);
+    if (!generator.waitForStarted() || !generator.waitForFinished(30000) ||
+        generator.exitStatus()!=QProcess::NormalExit || generator.exitCode()!=0) {
+      std::cerr<<"ffmpeg fixture failed ("<<ext.toStdString()<<"): "<<generator.errorString().toStdString()
+               <<" exit="<<generator.exitCode()<<" "<<generator.readAllStandardError().toStdString()<<"\n";
+      return 2;
+    }
     Media media(file);
     std::cout<<ext.toStdString()<<std::endl;
     if (!media.prepare() || media.frames()<18*48000 || media.frames()>21*48000) return 3;
