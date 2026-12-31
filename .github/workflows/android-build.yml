@@ -103,7 +103,20 @@ jobs:
             --builddir "$BUILD_DIR" \
             --release \
             --aux-mode
-          printf "\nqtGradlePluginType=com.android.application\n" >> "$ANDROID_BUILD_DIR/gradle.properties"
+          cat >> "$ANDROID_BUILD_DIR/gradle.properties" <<EOF
+qtGradlePluginType=com.android.application
+qtAndroidDir=$QT6_ANDROID_ARM64_DIR/src/android/java
+qt5AndroidDir=$QT6_ANDROID_ARM64_DIR/src/android/java
+androidPackageName=org.filadj.studio
+androidCompileSdkVersion=35
+androidBuildToolsVersion=34.0.0
+qtMinSdkVersion=28
+qtTargetSdkVersion=35
+androidNdkVersion=26.1.10909125
+qtTargetAbiList=arm64-v8a
+legacyPackaging=true
+buildDir=build
+EOF
           sed -i "/android.bundle.enableUncompressedNativeLibs/d" "$ANDROID_BUILD_DIR/build.gradle"
           (cd "$ANDROID_BUILD_DIR" && ./gradlew assembleRelease --no-daemon)
 
