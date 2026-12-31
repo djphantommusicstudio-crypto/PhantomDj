@@ -6,6 +6,8 @@ ScrollView {
     id: root
     objectName: "phantomConcertMode"
     contentWidth: availableWidth
+    property var theme: null
+    function tok(name, fallback) { return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback }
     property int activeMic: 0
     property bool liveInput: false
     Dialog {
@@ -70,13 +72,13 @@ ScrollView {
         // Column 1: Dedicated Native Microphone Mixer & Talkover
         Rectangle {
             Layout.fillWidth: true
-            color: "#111620"; radius: 10; border.color: "#253044"
+            color: root.tok("surface", "#12141E"); radius: 10; border.color: root.tok("border", "#272C40")
             implicitHeight: micCol.implicitHeight + 24
 
             ColumnLayout {
                 id: micCol
                 anchors.fill: parent; anchors.margins: 12; spacing: 8
-                Label { text: "NATIVE MICROPHONE MIXER"; color: "#7dd3fc"; font.bold: true }
+                Label { text: "NATIVE MICROPHONE MIXER"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
                 RowLayout {
                     ComboBox { id: input; objectName: "phantomConcertInputSelector"; Layout.fillWidth: true; enabled: !root.liveInput; model: studio.inputDevices() }
                     Button {
@@ -89,9 +91,9 @@ ScrollView {
                     }
                 }
                 RowLayout {
-                    Label { text: root.meters.clipped ? "CLIP" : "IN"; color: root.meters.clipped ? "#ff736f" : "#9ba8bc" }
+                    Label { text: root.meters.clipped ? "CLIP" : "IN"; color: root.meters.clipped ? root.tok("danger", "#EF4444") : root.tok("textMuted", "#8793A8") }
                     ProgressBar { Layout.fillWidth: true; value: root.meters.input || 0 }
-                    Label { text: "OUT"; color: "#9ba8bc" }
+                    Label { text: "OUT"; color: root.tok("textMuted", "#8793A8") }
                     ProgressBar { Layout.fillWidth: true; value: root.meters.output || 0 }
                     Button { text: root.meters.muted ? "Unmute" : "Mute"; onClicked: studio.setMicMute(0,!root.meters.muted) }
                 }
@@ -99,7 +101,7 @@ ScrollView {
                     visible: root.liveInput
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
-                    color: root.meters.clipped || root.meters.feedbackHz ? "#ff8c79" : "#99acc4"
+                    color: root.meters.clipped || root.meters.feedbackHz ? root.tok("danger", "#EF4444") : root.tok("textSecondary", "#B5BDD0")
                     text: root.meters.clipped ? "Clipping · lower the interface gain" :
                           root.meters.feedbackHz ? "Feedback risk near " + Math.round(root.meters.feedbackHz) + " Hz · reduce monitor level" :
                           (root.meters.voice ? "Possible voice · " + Math.round(root.meters.pitch) + " Hz" :
@@ -117,26 +119,26 @@ ScrollView {
                     }
                 }
                 RowLayout {
-                    Label { text: "Gain"; color: "#9ba8bc" }
+                    Label { text: "Gain"; color: root.tok("textMuted", "#8793A8") }
                     Slider { Layout.fillWidth: true; from: 0; to: 0.9; value: 0.5; onMoved: studio.setMicGain(root.activeMic, value) }
                 }
                 RowLayout {
-                    Label { text: "HPF"; color: "#9ba8bc" }
+                    Label { text: "HPF"; color: root.tok("textMuted", "#8793A8") }
                     Slider { id: hpfS; Layout.fillWidth: true; from: 20; to: 240; value: 85; onMoved: studio.setMicEq(root.activeMic, value, lowS.value, midS.value, hiS.value) }
                 }
                 RowLayout {
-                    Label { text: "EQ Lo/Mid/Hi"; color: "#9ba8bc" }
+                    Label { text: "EQ Lo/Mid/Hi"; color: root.tok("textMuted", "#8793A8") }
                     Slider { id: lowS; Layout.fillWidth: true; from: -12; to: 12; value: 0; onMoved: studio.setMicEq(root.activeMic, hpfS.value, value, midS.value, hiS.value) }
                     Slider { id: midS; Layout.fillWidth: true; from: -12; to: 12; value: 1.5; onMoved: studio.setMicEq(root.activeMic, hpfS.value, lowS.value, value, hiS.value) }
                     Slider { id: hiS; Layout.fillWidth: true; from: -12; to: 12; value: 1.5; onMoved: studio.setMicEq(root.activeMic, hpfS.value, lowS.value, midS.value, value) }
                 }
-                Label { text: "INTELLIGENT TALKOVER"; color: "#7dd3fc"; font.bold: true }
+                Label { text: "INTELLIGENT TALKOVER"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
                 RowLayout {
                     CheckBox { id: talkEn; text: "Enable"; onClicked: studio.setTalkover(checked, -28, talkDepth.value, 15, 450, talkMid.checked, false) }
                     CheckBox { id: talkMid; text: "Mid-Duck"; onClicked: studio.setTalkover(talkEn.checked, -28, talkDepth.value, 15, 450, checked, false) }
                 }
                 RowLayout {
-                    Label { text: "Depth"; color: "#9ba8bc" }
+                    Label { text: "Depth"; color: root.tok("textMuted", "#8793A8") }
                     Slider { id: talkDepth; Layout.fillWidth: true; from: -24; to: -2; value: -12; onMoved: studio.setTalkover(talkEn.checked, -28, value, 15, 450, talkMid.checked, false) }
                 }
             }
@@ -145,13 +147,13 @@ ScrollView {
         // Column 2: Reorderable Native 26-Plugin DSP Rack
         Rectangle {
             Layout.fillWidth: true
-            color: "#111620"; radius: 10; border.color: "#253044"
+            color: root.tok("surface", "#12141E"); radius: 10; border.color: root.tok("border", "#272C40")
             implicitHeight: rackCol.implicitHeight + 24
 
             ColumnLayout {
                 id: rackCol
                 anchors.fill: parent; anchors.margins: 12; spacing: 8
-                Label { text: "NATIVE DSP PLUGIN RACK (" + root.rackModel.length + ")"; color: "#7dd3fc"; font.bold: true }
+                Label { text: "NATIVE DSP PLUGIN RACK (" + root.rackModel.length + ")"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
                 RowLayout {
                     ComboBox {
                         id: pluginPicker
@@ -189,21 +191,21 @@ ScrollView {
         // Column 3: Hardware Outputs (Honest) & Emergency Controls
         Rectangle {
             Layout.fillWidth: true
-            color: "#111620"; radius: 10; border.color: "#253044"
+            color: root.tok("surface", "#12141E"); radius: 10; border.color: root.tok("border", "#272C40")
             implicitHeight: busCol.implicitHeight + 24
 
             ColumnLayout {
                 id: busCol
                 anchors.fill: parent; anchors.margins: 12; spacing: 8
-                Label { text: "LIVE SAFETY & HARDWARE BUSES"; color: "#7dd3fc"; font.bold: true }
+                Label { text: "LIVE SAFETY & HARDWARE BUSES"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
                 Label {
-                    Layout.fillWidth: true; wrapMode: Text.Wrap; color: "#cbd5e1"
+                    Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.tok("textSecondary", "#B5BDD0")
                     text: "Output: " + root.hwCaps.outputDevice + " (" + root.hwCaps.outputChannels + " ch)\nInput: " + root.hwCaps.inputDevice
                 }
                 Label {
                     visible: !root.hwCaps.hasBoothBus
                     text: "Stereo output only. Independent monitor and booth sends unavailable."
-                    color: "#94a3b8"; wrapMode: Text.Wrap; Layout.fillWidth: true
+                    color: root.tok("textMuted", "#8793A8"); wrapMode: Text.Wrap; Layout.fillWidth: true
                 }
                 Button { visible: root.hwCaps.hasBoothBus; text: "Booth Bus Active"; highlighted: true }
                 Button { visible: root.hwCaps.hasStageBus; text: "Stage Monitor Bus Active"; highlighted: true }
@@ -211,9 +213,9 @@ ScrollView {
                 Button { text: studio.emergencyMicMute ? "RELEASE MIC MUTE" : "EMERGENCY MIC MUTE"; Layout.fillWidth: true; highlighted: studio.emergencyMicMute; onClicked: studio.emergencyMicMute = !studio.emergencyMicMute }
                 Button { text: studio.safeMode ? "DISABLE SAFE MODE" : "ENABLE SAFE MODE"; Layout.fillWidth: true; highlighted: studio.safeMode; onClicked: studio.safeMode = !studio.safeMode }
 
-                Label { text: "LIVE SOUNDBOARD"; color: "#7dd3fc"; font.bold: true }
+                Label { text: "LIVE SOUNDBOARD"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
                 RowLayout {
-                    Label { text: "Vol"; color: "#9ba8bc" }
+                    Label { text: "Vol"; color: root.tok("textMuted", "#8793A8") }
                     Slider { Layout.fillWidth: true; from: 0; to: 1; value: studio.soundboardVolume(); onMoved: studio.setSoundboardVolume(value) }
                 }
                 GridLayout {
@@ -232,7 +234,7 @@ ScrollView {
                     }
                 }
 
-                Label { text: "CONCERT SCENES"; color: "#7dd3fc"; font.bold: true }
+                Label { text: "CONCERT SCENES"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
                 RowLayout {
                     TextField { id: sceneName; Layout.fillWidth: true; placeholderText: "Scene name" }
                     Button { text: "Save"; onClicked: { if (studio.saveConcertScene(sceneName.text)) sceneName.text = "" } }

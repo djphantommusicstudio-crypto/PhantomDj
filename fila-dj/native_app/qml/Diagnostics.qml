@@ -6,6 +6,8 @@ import QtQuick.Dialogs
 ScrollView {
     id: root
     contentWidth: availableWidth
+    property var theme: null
+    function tok(name, fallback) { return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback }
     property var diag: studio.diagnosticsMap()
     property var rec: studio.recorderStatus()
     property bool exporting: false
@@ -119,16 +121,16 @@ ScrollView {
         width: root.availableWidth - 24
         x: 12; y: 12; spacing: 12
 
-        Label { text: "AUDIO ENGINE DIAGNOSTICS & MULTITRACK RECORDING"; color: "#20d8ff"; font.bold: true; font.pixelSize: 18; Layout.fillWidth: true; wrapMode: Text.Wrap }
-        OutputMatrix { Layout.fillWidth: true }
+        Label { text: "AUDIO ENGINE DIAGNOSTICS & MULTITRACK RECORDING"; color: root.tok("accent", "#9B6DFF"); font.bold: true; font.pixelSize: 18; Layout.fillWidth: true; wrapMode: Text.Wrap }
+        OutputMatrix { Layout.fillWidth: true; theme: root.theme }
         Rectangle {
             Layout.fillWidth: true
-            color: "#111620"; radius: 10; border.color: "#253044"
+            color: root.tok("surface", "#12141E"); radius: 10; border.color: root.tok("border", "#272C40")
             implicitHeight: diagTxt.implicitHeight + 20
             Label {
                 id: diagTxt
                 anchors.fill: parent; anchors.margins: 10
-                color: "#e2e8f0"; font.family: "monospace"; wrapMode: Text.Wrap
+                color: root.tok("textPrimary", "#F1F3F7"); font.family: "monospace"; wrapMode: Text.Wrap
                 text: "Sample Rate: " + root.diag.sampleRate + " Hz  |  Buffer: " + root.diag.bufferSize + " frames" +
                       "\nBlock Budget: " + Number(root.diag.estimatedLatencyMs).toFixed(2) + " ms  |  Last Process: " + Number(root.diag.lastProcessMs).toFixed(3) + " ms" +
                       "\nDSP CPU Load: " + Number(root.diag.dspLoadPercent).toFixed(2) + "%  |  Peak Block: " + Number(root.diag.peakProcessMs).toFixed(3) + " ms" +
@@ -157,7 +159,7 @@ ScrollView {
             }
         }
         Label {
-            color: "#94a3b8"
+            color: root.tok("textMuted", "#8793A8")
             Layout.fillWidth: true; wrapMode: Text.Wrap
             text: "Recorder: " + (root.rec.active ? "RECORDING" : "IDLE") +
                   " · Frames: " + root.rec.framesWritten +
@@ -186,6 +188,6 @@ ScrollView {
                 onClicked: studio.preparePrivateRecordingExport(recordingPicker.currentValue)
             }
         }
-        Label { id: result; Layout.fillWidth: true; wrapMode: Text.Wrap; color: "#99acc4" }
+        Label { id: result; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.tok("textSecondary", "#B5BDD0") }
     }
 }

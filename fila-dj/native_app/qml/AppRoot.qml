@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
 import "components"
+import "themes"
 
 ApplicationWindow {
     id: appWindow
@@ -10,33 +11,46 @@ ApplicationWindow {
     width: 1200
     height: 780
     title: "PHANTOM 0.7.0 — Command the Sound"
-    color: "#090B13"
+    color: phantomTheme.bg
+
+    PhantomTheme {
+        id: phantomTheme
+        themeId: normalizeThemeId(studio.screenValue("theme", "spectre"))
+    }
+    readonly property alias theme: phantomTheme
+    readonly property string activeThemeId: phantomTheme.activeId
+    function setTheme(id) {
+        const next = phantomTheme.normalizeThemeId(id)
+        if (phantomTheme.themeId === next) return
+        phantomTheme.themeId = next
+        studio.setScreenValue("theme", next)
+    }
 
     // Set all roles used by Basic controls, including popups whose text uses
     // windowText rather than text/buttonText. No platform light-palette fallback.
-    palette.window: "#090B13"
-    palette.windowText: "#F1F3F7"
-    palette.base: "#10151E"
-    palette.alternateBase: "#151B29"
-    palette.button: "#1A2030"
-    palette.buttonText: "#E8F0FA"
-    palette.text: "#F1F3F7"
+    palette.window: phantomTheme.bg
+    palette.windowText: phantomTheme.textPrimary
+    palette.base: phantomTheme.surface
+    palette.alternateBase: phantomTheme.surfaceRaised
+    palette.button: phantomTheme.controlBg
+    palette.buttonText: phantomTheme.textPrimary
+    palette.text: phantomTheme.textPrimary
     palette.brightText: "#FFFFFF"
-    palette.placeholderText: "#909FB6"
-    palette.highlight: "#20D8FF"
-    palette.highlightedText: "#090B13"
-    palette.toolTipBase: "#182233"
-    palette.toolTipText: "#F1F3F7"
-    palette.light: "#A0B4CA"
-    palette.midlight: "#7C93AB"
-    palette.mid: "#293348"
-    palette.dark: "#A5B4C9"
-    palette.shadow: "#05080D"
-    palette.link: "#20D8FF"
-    palette.linkVisited: "#9B6DFF"
-    palette.disabled.windowText: "#8793A8"
-    palette.disabled.buttonText: "#8793A8"
-    palette.disabled.text: "#8793A8"
+    palette.placeholderText: phantomTheme.textMuted
+    palette.highlight: phantomTheme.accent
+    palette.highlightedText: phantomTheme.bg
+    palette.toolTipBase: phantomTheme.surfaceRaised
+    palette.toolTipText: phantomTheme.textPrimary
+    palette.light: phantomTheme.textSecondary
+    palette.midlight: phantomTheme.textMuted
+    palette.mid: phantomTheme.border
+    palette.dark: phantomTheme.textSecondary
+    palette.shadow: phantomTheme.shadow
+    palette.link: phantomTheme.accent
+    palette.linkVisited: phantomTheme.accentSecondary
+    palette.disabled.windowText: phantomTheme.textMuted
+    palette.disabled.buttonText: phantomTheme.textMuted
+    palette.disabled.text: phantomTheme.textMuted
 
     // Mode: 0 = DJ Mode, 1 = Concert, 2 = Stage, 3 = Soundcheck, 4 = Smart, 5 = Diagnostics, 6 = Four decks, 7 = Phantom Link
     property int activeWorkspace: 0
@@ -81,6 +95,7 @@ ApplicationWindow {
         // Recovery is modal and may have pending asynchronous work. Only the
         // explicit recovery buttons can restore, keep or discard the checkpoint.
         if (recoveryDialog && recoveryDialog.visible) return true
+        if (settingsDialog.visible) { settingsDialog.close(); return true }
         if (aboutDialog.visible) { aboutDialog.close(); return true }
         if (studioMenu.visible) { studioMenu.close(); return true }
         if (library.visible) { library.close(); return true }
@@ -137,6 +152,7 @@ ApplicationWindow {
         height: Math.min(480, Math.max(1, appWindow.safeHeight - 16))
         x: appWindow.mobileLeftInset + (appWindow.safeWidth-width)/2
         y: appWindow.mobileTopInset + (appWindow.safeHeight-height)/2
+        background: Rectangle { color: phantomTheme.surface; border.color: phantomTheme.borderStrong; radius: 10 }
         contentItem: ColumnLayout {
             spacing: 8
             Label {
@@ -186,9 +202,209 @@ ApplicationWindow {
             }
         }
     }
+
+    Dialog {
+        id: settingsDialog
+        objectName: "phantomSettingsDialog"
+        title: "PHANTOM Settings"
+        parent: Overlay.overlay
+        modal: true
+        width: Math.min(540, Math.max(260, appWindow.safeWidth - 20))
+        height: Math.min(560, Math.max(240, appWindow.safeHeight - 24))
+        x: appWindow.mobileLeftInset + (appWindow.safeWidth - width) / 2
+        y: appWindow.mobileTopInset + (appWindow.safeHeight - height) / 2
+        standardButtons: Dialog.Close
+        background: Rectangle {
+            color: phantomTheme.surface
+            radius: 12
+            border.color: phantomTheme.borderStrong
+        }
+        property bool keepAwakeOn: !!studio.screenValue("awake", false)
+        onOpened: keepAwakeOn = !!studio.screenValue("awake", false)
+
+        ScrollView {
+            id: settingsScroll
+            anchors.fill: parent
+            clip: true
+            contentWidth: availableWidth
+            contentHeight: settingsCol.implicitHeight + 12
+            ColumnLayout {
+                id: settingsCol
+                width: Math.max(0, settingsScroll.availableWidth)
+                spacing: 10
+
+                Label {
+                    text: "APPEARANCE · OFFLINE THEMES"
+                    color: phantomTheme.accent
+                    font.bold: true
+                    font.pixelSize: 12
+                    font.letterSpacing: 1.1
+                }
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    color: phantomTheme.textMuted
+                    font.pixelSize: 11
+                    text: "Switches immediately without interrupting audio, decks, tempo, MIDI or Phantom Link."
+                }
+
+                Repeater {
+                    model: phantomTheme.availableThemes
+                    Rectangle {
+                        id: themeCard
+                        required property var modelData
+                        readonly property bool active: phantomTheme.activeId === modelData.id
+                        objectName: "phantomThemeCard_" + modelData.id
+                        Layout.fillWidth: true
+                        implicitHeight: Math.max(54, cardRow.implicitHeight + 16)
+                        radius: 8
+                        color: active ? phantomTheme.surfaceRaised : phantomTheme.controlBg
+                        border.width: active ? 2 : 1
+                        border.color: active ? phantomTheme.accent : phantomTheme.border
+
+                        RowLayout {
+                            id: cardRow
+                            anchors.fill: parent
+                            anchors.margins: 8
+                            spacing: 10
+
+                            // Live swatch chip showing canvas + Deck A + Deck B + accent
+                            Rectangle {
+                                Layout.preferredWidth: 46
+                                Layout.preferredHeight: 34
+                                radius: 6
+                                color: modelData.previewBg
+                                border.color: themeCard.active ? phantomTheme.accent : phantomTheme.borderStrong
+                                Row {
+                                    anchors.centerIn: parent
+                                    spacing: 3
+                                    Rectangle { width: 10; height: 18; radius: 3; color: modelData.previewDeckA }
+                                    Rectangle { width: 10; height: 18; radius: 3; color: modelData.previewDeckB }
+                                    Rectangle { width: 10; height: 18; radius: 3; color: modelData.previewAccent }
+                                }
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+                                Label {
+                                    text: modelData.name
+                                    color: phantomTheme.textPrimary
+                                    font.bold: true
+                                    font.pixelSize: 13
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: modelData.subtitle
+                                    color: phantomTheme.textMuted
+                                    font.pixelSize: 11
+                                    elide: Text.ElideRight
+                                }
+                            }
+
+                            Label {
+                                visible: themeCard.active
+                                text: "ACTIVE"
+                                color: phantomTheme.accent
+                                font.bold: true
+                                font.pixelSize: 10
+                            }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: appWindow.setTheme(themeCard.modelData.id)
+                        }
+                    }
+                }
+
+                Rectangle { Layout.fillWidth: true; height: 1; color: phantomTheme.border }
+
+                Label {
+                    text: "DISPLAY"
+                    color: phantomTheme.accent
+                    font.bold: true
+                    font.pixelSize: 12
+                    font.letterSpacing: 1.1
+                }
+                CheckBox {
+                    text: "Keep screen awake during live performance"
+                    checked: settingsDialog.keepAwakeOn
+                    onToggled: {
+                        settingsDialog.keepAwakeOn = checked
+                        studio.setKeepAwake(checked)
+                    }
+                }
+
+                Rectangle { Layout.fillWidth: true; height: 1; color: phantomTheme.border }
+
+                Label {
+                    text: "UPCOMING MILESTONES (HONEST STATUS)"
+                    color: phantomTheme.textSecondary
+                    font.bold: true
+                    font.pixelSize: 11
+                    font.letterSpacing: 1.0
+                }
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: vocalsCol.implicitHeight + 14
+                    radius: 7
+                    color: phantomTheme.controlBg
+                    border.color: phantomTheme.border
+                    opacity: 0.78
+                    ColumnLayout {
+                        id: vocalsCol
+                        anchors.fill: parent
+                        anchors.margins: 7
+                        spacing: 2
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Label { text: "Dedicated Vocals / Stems"; color: phantomTheme.textPrimary; font.bold: true; font.pixelSize: 12; Layout.fillWidth: true }
+                            Label { text: "UNAVAILABLE"; color: phantomTheme.textMuted; font.bold: true; font.pixelSize: 10 }
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            color: phantomTheme.textMuted
+                            font.pixelSize: 11
+                            text: "No validated offline stem-separation model/runtime is installed. EQ is not substituted for stems."
+                        }
+                    }
+                }
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: autoCol.implicitHeight + 14
+                    radius: 7
+                    color: phantomTheme.controlBg
+                    border.color: phantomTheme.border
+                    opacity: 0.78
+                    ColumnLayout {
+                        id: autoCol
+                        anchors.fill: parent
+                        anchors.margins: 7
+                        spacing: 2
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Label { text: "One-Tap Automate"; color: phantomTheme.textPrimary; font.bold: true; font.pixelSize: 12; Layout.fillWidth: true }
+                            Label { text: "PLANNED"; color: phantomTheme.textMuted; font.bold: true; font.pixelSize: 10 }
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            color: phantomTheme.textMuted
+                            font.pixelSize: 11
+                            text: "Approved future milestone — not active in this build."
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Library {
         id: library
         objectName: "phantomLibraryDrawer"
+        theme: phantomTheme
         y: appWindow.mobileTopInset
         width: Math.min(appWindow.width, 580 + appWindow.mobileLeftInset)
         height: appWindow.safeHeight
@@ -198,6 +414,7 @@ ApplicationWindow {
     MidiPanel {
         id: midiPanel
         objectName: "phantomMidiDrawer"
+        theme: phantomTheme
         y: appWindow.mobileTopInset
         height: appWindow.safeHeight
         leftPadding: 6 + appWindow.mobileLeftInset
@@ -209,12 +426,12 @@ ApplicationWindow {
         contentItem: Text {
             text: entry.text
             font: entry.font
-            color: !entry.enabled ? "#8793A8" : entry.highlighted ? "#20D8FF" : "#F1F3F7"
+            color: !entry.enabled ? phantomTheme.textMuted : entry.highlighted ? phantomTheme.accent : phantomTheme.textPrimary
             verticalAlignment: Text.AlignVCenter
             elide: Text.ElideRight
         }
         background: Rectangle {
-            color: entry.highlighted ? "#24364A" : "transparent"
+            color: entry.highlighted ? phantomTheme.controlPressed : "transparent"
             radius: 4
         }
     }
@@ -228,12 +445,17 @@ ApplicationWindow {
         height: Math.min(implicitHeight, Math.max(1, appWindow.safeHeight - 16))
         x: appWindow.width - appWindow.mobileRightInset - width - 8
         y: appWindow.height - appWindow.mobileBottomInset - height - 8
-        background: Rectangle { color: "#111422"; border.color: "#35425A"; radius: 6 }
+        background: Rectangle { color: phantomTheme.surface; border.color: phantomTheme.borderStrong; radius: 6 }
         StudioMenuItem {
             objectName: "phantomStudioLibraryEntry"
             text: "Music library"
             enabled: !appWindow.remoteController
             onTriggered: appWindow.toggleMusicLibrary()
+        }
+        StudioMenuItem {
+            objectName: "phantomStudioSettingsEntry"
+            text: "Settings & Themes"
+            onTriggered: settingsDialog.open()
         }
         StudioMenuItem { text: "Prepare"; enabled: !appWindow.remoteController; onTriggered: appWindow.selectWorkspace(8) }
         StudioMenuItem { text: "Concert"; enabled: !appWindow.remoteController; onTriggered: appWindow.selectWorkspace(1) }
@@ -257,8 +479,8 @@ ApplicationWindow {
         property bool docked: false
         property var rows: []
         signal closeRequested()
-        color: "#101620"
-        border.color: "#2b3648"
+        color: phantomTheme.surface
+        border.color: phantomTheme.border
         radius: 6
         function refresh() { rows = studio.libraryEntries() }
         Component.onCompleted: refresh()
@@ -272,17 +494,19 @@ ApplicationWindow {
                 studio.setPlatformPickerActive(false)
             }
             onRejected: studio.setPlatformPickerActive(false)
+            onVisibleChanged: if (!visible) studio.setPlatformPickerActive(false)
         }
         FolderDialog {
             id: importFolder
             onAccepted: { studio.scanFolder(selectedFolder); studio.setPlatformPickerActive(false) }
             onRejected: studio.setPlatformPickerActive(false)
+            onVisibleChanged: if (!visible) studio.setPlatformPickerActive(false)
         }
         ColumnLayout {
             anchors.fill: parent; anchors.margins: 6; spacing: 4
             RowLayout {
                 Layout.fillWidth: true
-                Label { text: panel.docked ? "LIBRARY" : "PREPARE"; color: "#20D8FF"; font.bold: true }
+                Label { text: panel.docked ? "LIBRARY" : "PREPARE"; color: phantomTheme.accent; font.bold: true }
                 Item { Layout.fillWidth: true }
                 ComboBox { id: deckSelect; model:["Deck A","Deck B"]; Layout.preferredWidth: 88 }
                 Button { text:"Import"; onClicked:{ studio.setPlatformPickerActive(true); importFile.open() } }
@@ -316,7 +540,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 CheckBox { id: favorite; text:"★"; }
                 ComboBox { id: sortBy; model:["Title","Artist","BPM","Key","Playlist"]; Layout.preferredWidth: 115 }
-                Label { text: tracks.count + " tracks"; color:"#99acc4"; Layout.fillWidth:true }
+                Label { text: tracks.count + " tracks"; color: phantomTheme.textSecondary; Layout.fillWidth:true }
                 Button { text:"Filters / playlists"; onClicked:library.open() }
             }
             ListView {
@@ -346,7 +570,7 @@ ApplicationWindow {
                     width: Math.min(parent.width - 24, 360)
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
-                    color: "#8899ad"
+                    color: phantomTheme.textMuted
                     text: panel.rows.length === 0 ? "No tracks in library — click Import or Scan folder." : "No tracks match your search."
                 }
                 delegate: ItemDelegate {
@@ -360,11 +584,11 @@ ApplicationWindow {
                     onDoubleClicked: if(deckSelect.currentIndex >= 0 && modelData && modelData.path && modelData.exists !== false) studio.openTrack(deckSelect.currentIndex,modelData.path)
                     RowLayout {
                         anchors.fill:parent; anchors.leftMargin: 6; anchors.rightMargin: 6; spacing: 6
-                        Label { text:modelData ? ((modelData.favorite ? "★ " : "") + (modelData.name||"")) : ""; color:"#F1F3F7"; elide:Text.ElideRight; Layout.fillWidth:true }
-                        Label { text:(modelData && modelData.artist)||""; color:"#99acc4"; elide:Text.ElideRight; visible: panel.width >= 580; Layout.preferredWidth:panel.width*0.17 }
-                        Label { text:modelData && modelData.bpm ? Number(modelData.bpm).toFixed(1)+" BPM" : "—"; color:"#99acc4"; visible:panel.width>=580; Layout.preferredWidth:70 }
-                        Label { text:(modelData && modelData.key)||"—"; color:"#99acc4"; visible:panel.width>=700; Layout.preferredWidth:42 }
-                        Label { text:(modelData && modelData.playlist)||""; color:"#99acc4"; visible:panel.width>=900; elide:Text.ElideRight; Layout.preferredWidth:110 }
+                        Label { text:modelData ? ((modelData.favorite ? "★ " : "") + (modelData.name||"")) : ""; color: phantomTheme.textPrimary; elide:Text.ElideRight; Layout.fillWidth:true }
+                        Label { text:(modelData && modelData.artist)||""; color: phantomTheme.textSecondary; elide:Text.ElideRight; visible: panel.width >= 580; Layout.preferredWidth:panel.width*0.17 }
+                        Label { text:modelData && modelData.bpm ? Number(modelData.bpm).toFixed(1)+" BPM" : "—"; color: phantomTheme.textSecondary; visible:panel.width>=580; Layout.preferredWidth:70 }
+                        Label { text:(modelData && modelData.key)||"—"; color: phantomTheme.textSecondary; visible:panel.width>=700; Layout.preferredWidth:42 }
+                        Label { text:(modelData && modelData.playlist)||""; color: phantomTheme.textSecondary; visible:panel.width>=900; elide:Text.ElideRight; Layout.preferredWidth:110 }
                         Button { text: "A"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:!!modelData && modelData.exists!==false; onClicked:if(modelData && modelData.path) studio.openTrack(0,modelData.path); Accessible.name:"Load Deck A" }
                         Button { text: "B"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:!!modelData && modelData.exists!==false; onClicked:if(modelData && modelData.path) studio.openTrack(1,modelData.path); Accessible.name:"Load Deck B" }
                     }
@@ -384,9 +608,9 @@ ApplicationWindow {
         title: "About PHANTOM"
         standardButtons: Dialog.Close
         background: Rectangle {
-            color: "#111422"
+            color: phantomTheme.surface
             radius: 12
-            border.color: "#9B6DFF"
+            border.color: phantomTheme.accent
         }
 
         ColumnLayout {
@@ -403,7 +627,7 @@ ApplicationWindow {
             Label {
                 Layout.alignment: Qt.AlignHCenter
                 text: "PHANTOM " + studio.version() + " · Command the Sound."
-                color: "#F1F3F7"
+                color: phantomTheme.textPrimary
                 font.bold: true
                 font.pixelSize: 15
             }
@@ -412,14 +636,14 @@ ApplicationWindow {
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap
                 text: "Phantom Core (C++20 Audio Engine) · Quantum DSP · Phantom FX · Phantom Link\n100% offline-first native DJ & live concert workstation."
-                color: "#9B6DFF"
+                color: phantomTheme.accent
             }
             Label {
                 Layout.fillWidth: true
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap
                 text: "Preserves existing DjFila libraries, cues, playlists, Concert Scenes, and preferences."
-                color: "#9099B0"
+                color: phantomTheme.textMuted
                 font.pixelSize: 12
             }
         }
@@ -448,10 +672,10 @@ ApplicationWindow {
         y: Math.max(appWindow.mobileTopInset + 8,
                     Math.min(appWindow.mobileTopInset + 48, appWindow.height - appWindow.mobileBottomInset - height - 8))
         contentItem: Text {
-            text: notice.text; font: notice.font; color: "#F1F3F7"
+            text: notice.text; font: notice.font; color: phantomTheme.textPrimary
             wrapMode: Text.Wrap
         }
-        background: Rectangle { color: "#182233"; border.color: "#52627C"; radius: 6 }
+        background: Rectangle { color: phantomTheme.surfaceRaised; border.color: phantomTheme.borderStrong; radius: 6 }
     }
 
     header: ToolBar {
@@ -459,7 +683,7 @@ ApplicationWindow {
         visible: appWindow.activeWorkspace !== 0
         width: parent ? parent.width : appWindow.width
         implicitHeight: visible ? 54 + appWindow.mobileTopInset : 0
-        background: Rectangle { color: "#111422"; border.color: "#252B42" }
+        background: Rectangle { color: phantomTheme.surface; border.color: phantomTheme.border }
         RowLayout {
             anchors.fill: parent
             anchors.topMargin: appWindow.mobileTopInset
@@ -504,7 +728,7 @@ ApplicationWindow {
                 }
                 Label {
                     text: "PHANTOM"
-                    color: "#F1F3F7"
+                    color: phantomTheme.textPrimary
                     font.bold: true
                     font.letterSpacing: 1.8
                 }
@@ -532,6 +756,12 @@ ApplicationWindow {
             }
             Button {
                 visible: appWindow.safeWidth >= 680
+                text: "Themes"
+                highlighted: settingsDialog.visible
+                onClicked: settingsDialog.open()
+            }
+            Button {
+                visible: appWindow.safeWidth >= 760
                 text: "About"
                 onClicked: aboutDialog.open()
             }
@@ -581,8 +811,8 @@ ApplicationWindow {
                     property bool markers: true
                     property bool grooves: true
                     property string art: ""
-                    // Distinct Deck A cyan & Deck B amber identities, Deck C violet, Deck D emerald
-                    property var colors: ["#20D8FF", "#FF982E", "#9B6DFF", "#32E2A0"]
+                    // Shared theme-driven Deck A/B/C/D identities
+                    property var colors: phantomTheme.deckColors
                 }
                 // Use the original Phantom Live interface shown in the approved reference screenshots.
                 // It owns the mirrored A/B layout, portrait behavior, waveform arena, platters,
@@ -595,6 +825,7 @@ ApplicationWindow {
                         SplitView.fillHeight: true
                         SplitView.minimumHeight: Math.min(djHost.height, 340)
                         prefs: djPrefs
+                        theme: phantomTheme
                         onDesk: studioMenu.open()
                         onLink: appWindow.selectWorkspace(7)
                     }
@@ -611,25 +842,25 @@ ApplicationWindow {
             }
 
             // 1: Native Concert Mode Dashboard
-            ConcertMode {}
+            ConcertMode { theme: phantomTheme }
 
             // 2: Simplified Stage View
-            StageView {}
+            StageView { theme: phantomTheme }
 
             // 3: Soundcheck Workflow
-            Soundcheck {}
+            Soundcheck { theme: phantomTheme }
 
             // 4: Native Quantum DSP Smart Engine Panel
-            SmartPanel {}
+            SmartPanel { theme: phantomTheme }
 
             // 5: Real Measured Audio Diagnostics & Multitrack Recording
-            Diagnostics {}
+            Diagnostics { theme: phantomTheme }
 
             // 6: Four-Deck Overview
-            FourDeckView {}
+            FourDeckView { theme: phantomTheme }
 
             // 7: Native Offline Phantom Link
-            PhantomLink {}
+            PhantomLink { theme: phantomTheme }
             // 8: Full-window local library / track preparation without changing playback
             PrepareLibrary { onCloseRequested: appWindow.selectWorkspace(0) }
         }
@@ -638,7 +869,7 @@ ApplicationWindow {
         Rectangle {
             id: startupSplash
             anchors.fill: parent
-            color: "#090B13"
+            color: phantomTheme.bg
             opacity: appWindow.splashVisible ? 1.0 : 0.0
             visible: opacity > 0.01
             Behavior on opacity { NumberAnimation { duration: 260 } }
@@ -657,7 +888,7 @@ ApplicationWindow {
                 Label {
                     Layout.alignment: Qt.AlignHCenter
                     text: "Command the Sound."
-                    color: "#9B6DFF"
+                    color: phantomTheme.accent
                     font.pixelSize: 14
                     font.letterSpacing: 1.2
                 }

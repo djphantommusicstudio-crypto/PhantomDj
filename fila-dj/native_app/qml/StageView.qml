@@ -4,6 +4,8 @@ import QtQuick.Layouts
 
 Item {
     id: root
+    property var theme: null
+    function tok(name, fallback) { return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback }
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: root.width < 520 ? 10 : 18
@@ -13,7 +15,7 @@ Item {
             Layout.fillWidth: true
             Label {
                 text: "PHANTOM STAGE VIEW — LIVE TOUCH CONTROLS"
-                color: "#9B6DFF"; font.bold: true
+                color: root.tok("accent", "#9B6DFF"); font.bold: true
                 font.pixelSize: root.width < 520 ? 14 : 18
                 elide: Text.ElideRight
                 Layout.fillWidth: true

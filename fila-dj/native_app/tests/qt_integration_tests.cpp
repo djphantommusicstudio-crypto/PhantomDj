@@ -2057,6 +2057,221 @@ private slots:
     QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings during UI crash & stability stress test");
   }
 
+  void testThemeSystemLiveSwitchAndPersistence() {
+    QVERIFY(QFile::exists(QStringLiteral(":/phantom/themes/PhantomTheme.qml")));
+
+    auto studioStorage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *studioStorage;
+    // Start from default Spectre theme cleanly.
+    studio.setScreenValue(QStringLiteral("theme"), QStringLiteral("spectre"));
+    QVERIFY(studio.loadDemoTracks());
+
+    // Configure non-default tempos on both decks, a MIDI mapping, and a Phantom Link host session
+    // to prove theme switching never reloads tracks, resets transport/tempo, or disturbs MIDI/Link.
+    studio.perform({{"id", 0}, {"op", "tempo"}, {"value", 1.06}});
+    studio.perform({{"id", 1}, {"op", "tempo"}, {"value", 0.97}});
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 1}});
+    QVERIFY(studio.state(0).value(QStringLiteral("playing")).toBool());
+    QVERIFY(studio.state(1).value(QStringLiteral("playing")).toBool());
+
+    studio.clearMidiMappings();
+    studio.startMidiLearn(QStringLiteral("mixer.crossfader"), QStringLiteral("fader"));
+    studio.injectMidiMessage(0xB0, 12, 64, QStringLiteral("theme-test-midi"));
+    QTest::qWait(20);
+    QCOMPARE(studio.midiMappings().size(), 1);
+
+    const bool linkStarted = studio.linkStartHost(1, QStringLiteral("ThemeTestBooth"), 0, false);
+    const QString initialLinkRole = studio.linkState().value(QStringLiteral("role")).toString();
+    struct LinkCleanup {
+      djfila::StudioBackend& s;
+      bool active;
+      ~LinkCleanup() {
+        if (active) s.linkStopSession();
+        s.setScreenValue(QStringLiteral("theme"), QStringLiteral("spectre"));
+      }
+    } linkCleanup{studio, linkStarted};
+
+    QSignalSpy loadedSpy(&studio, &djfila::StudioBackend::loaded);
+
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+      warnings.append(w);
+    });
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "AppRoot.qml failed to load in theme test");
+    auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+    window->setProperty("splashVisible", false);
+
+    auto findVisual = [](auto&& self, QQuickItem* root, const QString& name) -> QQuickItem* {
+      if (!root) return nullptr;
+      if (root->objectName() == name) return root;
+      for (auto* child : root->childItems()) {
+        if (auto* found = self(self, child, name)) return found;
+      }
+      return nullptr;
+    };
+    auto* live = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomOriginalLive"));
+    auto* waveA = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomWaveA"));
+    auto* phaseSeam = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomPhaseSeam"));
+    auto* settingsDialog = window->findChild<QObject*>(QStringLiteral("phantomSettingsDialog"));
+    QObject* themeObj = window->property("theme").value<QObject*>();
+    QVERIFY(live && waveA && phaseSeam && settingsDialog && themeObj);
+
+    QCOMPARE(window->property("activeThemeId").toString(), QStringLiteral("spectre"));
+    QVERIFY(QMetaObject::invokeMethod(settingsDialog, "open"));
+    QTRY_VERIFY_WITH_TIMEOUT(settingsDialog->property("visible").toBool(), 1000);
+
+    // All 5 theme cards must be instantiated in Settings.
+    const QStringList allThemes = {
+      QStringLiteral("spectre"),
+      QStringLiteral("club_classic"),
+      QStringLiteral("ice"),
+      QStringLiteral("ember"),
+      QStringLiteral("mono")
+    };
+    for (const QString& tid : allThemes) {
+      const QString cardName = QStringLiteral("phantomThemeCard_") + tid;
+      QObject* card = findVisual(findVisual, window->contentItem(), cardName);
+      if (!card) card = window->findChild<QObject*>(cardName);
+      QVERIFY2(card != nullptr, qPrintable(QStringLiteral("Missing theme card: ") + tid));
+    }
+
+    // Back navigation must close Settings dialog cleanly.
+    QVariant backRet;
+    QVERIFY(QMetaObject::invokeMethod(window, "handleBackNavigation", Q_RETURN_ARG(QVariant, backRet)));
+    QVERIFY(backRet.toBool());
+    QTRY_VERIFY_WITH_TIMEOUT(!settingsDialog->property("visible").toBool(), 1000);
+
+    // Start live dual-deck audio pull while cycling all 5 themes across desktop + phone layouts.
+    auto& io = studio.audioIo();
+    io.startStream(256, 2);
+    io.setRealtimeActive(true);
+    std::atomic<bool> stopAudio{false};
+    std::atomic<int> blocksPulled{0};
+    std::atomic<int> nonFinite{0};
+    std::atomic<int> silentBlocks{0};
+    std::thread audioPull([&] {
+      while (!stopAudio.load(std::memory_order_relaxed)) {
+        const QByteArray blk = io.read(256 * 2 * sizeof(float));
+        if (blk.size() == static_cast<qsizetype>(256 * 2 * sizeof(float))) {
+          const auto* f = reinterpret_cast<const float*>(blk.constData());
+          float pk = 0.0f;
+          for (int i = 0; i < 512; ++i) {
+            if (!std::isfinite(f[i])) ++nonFinite;
+            pk = std::max(pk, std::abs(f[i]));
+          }
+          if (pk < 1e-4f) ++silentBlocks;
+          ++blocksPulled;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      }
+    });
+    struct PullGuard {
+      djfila::EngineAudioIoDevice& io;
+      std::atomic<bool>& stop;
+      std::thread& worker;
+      bool done = false;
+      void finish() {
+        if (done) return;
+        done = true;
+        stop.store(true, std::memory_order_relaxed);
+        if (worker.joinable()) worker.join();
+        io.setRealtimeActive(false);
+        io.stopStream();
+      }
+      ~PullGuard() { finish(); }
+    } pullGuard{io, stopAudio, audioPull};
+
+    const qint64 initialFrameA = studio.state(0).value(QStringLiteral("frame")).toLongLong();
+    const qint64 initialFrameB = studio.state(1).value(QStringLiteral("frame")).toLongLong();
+    const QList<QSize> layouts = {
+      QSize(1200, 780),
+      QSize(390, 844),
+      QSize(844, 390),
+      QSize(1200, 780)
+    };
+    const QStringList switchOrder = {
+      QStringLiteral("club_classic"),
+      QStringLiteral("ice"),
+      QStringLiteral("ember"),
+      QStringLiteral("mono"),
+      QStringLiteral("spectre"),
+      QStringLiteral("ember")
+    };
+
+    for (int i = 0; i < switchOrder.size(); ++i) {
+      const QString& tid = switchOrder[i];
+      window->resize(layouts[i % layouts.size()]);
+      live->setProperty("touchMixer", (i % 2) == 1);
+      live->setProperty("hubOpen", (i % 3) == 1);
+      QVERIFY(QMetaObject::invokeMethod(window, "setTheme", Q_ARG(QVariant, tid)));
+      QTest::qWait(45);
+
+      QCOMPARE(window->property("activeThemeId").toString(), tid);
+      QCOMPARE(studio.screenValue(QStringLiteral("theme"), QStringLiteral("spectre")).toString(), tid);
+      QVERIFY(waveA->property("paintKey").toString().endsWith(QStringLiteral("|") + tid));
+      QVERIFY(phaseSeam->property("paintKey").toString().endsWith(QStringLiteral("|") + tid));
+      // Red clipping indicator MUST remain invariant across all 5 themes.
+      QCOMPARE(themeObj->property("meterClip").value<QColor>(), QColor(QStringLiteral("#EF4444")));
+      QCOMPARE(themeObj->property("danger").value<QColor>(), QColor(QStringLiteral("#EF4444")));
+      // Zero track reloads, zero transport resets, unchanged tempo, preserved MIDI & Link.
+      QCOMPARE(loadedSpy.count(), 0);
+      QVERIFY(studio.state(0).value(QStringLiteral("playing")).toBool());
+      QVERIFY(studio.state(1).value(QStringLiteral("playing")).toBool());
+      QVERIFY(std::abs(studio.state(0).value(QStringLiteral("speed")).toDouble() - 1.06) < 1e-3);
+      QVERIFY(std::abs(studio.state(1).value(QStringLiteral("speed")).toDouble() - 0.97) < 1e-3);
+      QCOMPARE(studio.midiMappings().size(), 1);
+      QCOMPARE(studio.linkState().value(QStringLiteral("role")).toString(), initialLinkRole);
+    }
+
+    live->setProperty("hubOpen", false);
+    QTest::qWait(40);
+    pullGuard.finish();
+
+    QVERIFY(blocksPulled.load() > 15);
+    QCOMPARE(nonFinite.load(), 0);
+    QCOMPARE(silentBlocks.load(), 0);
+    QVERIFY(studio.state(0).value(QStringLiteral("frame")).toLongLong() > initialFrameA + 2048);
+    QVERIFY(studio.state(1).value(QStringLiteral("frame")).toLongLong() > initialFrameB + 2048);
+
+    // Offline persistence across relaunch: "ember" was last selected above.
+    {
+      QQmlApplicationEngine reloadEngine;
+      reloadEngine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+      reloadEngine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+      connect(&reloadEngine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+        warnings.append(w);
+      });
+      reloadEngine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+      QVERIFY(!reloadEngine.rootObjects().isEmpty());
+      QCOMPARE(reloadEngine.rootObjects().first()->property("activeThemeId").toString(), QStringLiteral("ember"));
+    }
+
+    // Corrupt/unknown persisted theme ID must fall back cleanly to default "spectre".
+    studio.setScreenValue(QStringLiteral("theme"), QStringLiteral("invalid_theme_id"));
+    {
+      QQmlApplicationEngine fallbackEngine;
+      fallbackEngine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+      fallbackEngine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+      connect(&fallbackEngine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+        warnings.append(w);
+      });
+      fallbackEngine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+      QVERIFY(!fallbackEngine.rootObjects().isEmpty());
+      QCOMPARE(fallbackEngine.rootObjects().first()->property("activeThemeId").toString(), QStringLiteral("spectre"));
+    }
+
+    if (!warnings.isEmpty()) {
+      for (const auto& w : warnings) qWarning() << "Theme QML warning:" << w.toString();
+    }
+    QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings across all 5 themes and responsive layouts");
+  }
+
 };
 
 QTEST_MAIN(DjFilaQtIntegrationTests)
