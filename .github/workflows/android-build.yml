@@ -86,9 +86,23 @@ jobs:
 
           "$QT6_ANDROID_ARM64_DIR/bin/qt-cmake"             -S "$GITHUB_WORKSPACE/fila-dj/native_app"             -B "$BUILD_DIR"             -G Ninja             -DCMAKE_BUILD_TYPE=Release             -DQT_HOST_PATH="$QT6_HOST_DIR"             -DANDROID_NDK="$ANDROID_NDK_ROOT"             -DANDROID_SDK_ROOT="$ANDROID_HOME"             -DANDROID_ABI=arm64-v8a             -DANDROID_PLATFORM=android-28             -DCMAKE_PREFIX_PATH="$QT6_ANDROID_ARM64_DIR;$DEPS_DIR"             -DCMAKE_FIND_ROOT_PATH="$DEPS_DIR"             -DOPENSSL_ROOT_DIR="$DEPS_DIR"             -DPHANTOM_ANDROID_DEPS_DIR="$DEPS_DIR"             -DDJFILA_LIBAV=ON
 
-          cmake --build "$BUILD_DIR" --target apk --parallel 2
+          cmake --build "$BUILD_DIR" --target djfila_studio --parallel 2
 
-          RAW_APK="$(find "$BUILD_DIR/android-build" -type f -name '*.apk' | head -n 1)"
+          ANDROID_BUILD_DIR="$BUILD_DIR/android-build"
+          DEPLOY_SETTINGS="$BUILD_DIR/android-djfila_studio-deployment-settings.json"
+          test -f "$DEPLOY_SETTINGS"
+          "$QT6_HOST_DIR/bin/androiddeployqt" \
+            --input "$DEPLOY_SETTINGS" \
+            --output "$ANDROID_BUILD_DIR" \
+            --apk "$ANDROID_BUILD_DIR/djfila_studio.apk" \
+            --depfile "$ANDROID_BUILD_DIR/djfila_studio.d" \
+            --builddir "$BUILD_DIR" \
+            --release \
+            --no-build
+          sed -i "/android.bundle.enableUncompressedNativeLibs/d" "$ANDROID_BUILD_DIR/build.gradle"
+          (cd "$ANDROID_BUILD_DIR" && ./gradlew assembleRelease --no-daemon)
+
+          RAW_APK="$(find "$ANDROID_BUILD_DIR" -type f -path "*/outputs/apk/*/*.apk" | head -n 1)"
           test -n "$RAW_APK"
           mkdir -p "$GITHUB_WORKSPACE/fila-dj/dist/android"
           echo "RAW_APK=$RAW_APK" >> "$GITHUB_ENV"
