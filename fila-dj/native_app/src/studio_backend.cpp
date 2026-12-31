@@ -177,6 +177,7 @@ qint64 EngineAudioIoDevice::readData(char* data, qint64 maxlen) {
   }
   struct Release { std::atomic_flag& flag; ~Release() { flag.clear(); } } release{processing_};
   outputAdapter_.render(data,n,[this](float* dst,std::size_t frames) { renderFloatFrames(dst,frames); });
+  controlPlane_.publish(*engine_);
   const auto elapsed=std::chrono::steady_clock::now()-started;
   const auto budget=std::chrono::nanoseconds(n*1000000000ULL/outputAdapter_.rate());
   if (elapsed>budget) ++callbackMisses;
@@ -216,7 +217,6 @@ void EngineAudioIoDevice::renderFloatFrames(float* data,std::size_t n) noexcept 
 
   engine_->process(micPtr ? &micPtr : nullptr, micPtr ? 1 : 0, sbPtrL, sbPtrR, nullptr, nullptr, outs, n);
   if (soundcheck_) soundcheck_->renderTestTone(outs, engine_->hardwareCapabilities(), n);
-  controlPlane_.publish(*engine_);
 
   // Publish lock-free mic telemetry snapshot for UI meter polling.
   const auto& m0 = engine_->mic(0);
@@ -822,21 +822,44 @@ void StudioBackend::toggleFavorite(const QString& path) {
 void StudioBackend::rebuildWaveSummary(int deckIdx) {
   const auto& d = engine_.deck(static_cast<std::size_t>(deckIdx));
   const std::size_t n = d.audioL.size();
-  QString out;
-  if (!n) { deckMeta_[deckIdx].waveSummary = out; return; }
-  constexpr int kBins = 512;
-  out.reserve(kBins);
-  const double step = static_cast<double>(n) / kBins;
-  for (int b = 0; b < kBins; ++b) {
-    const std::size_t s = static_cast<std::size_t>(b * step);
-    const std::size_t e = std::min(n, static_cast<std::size_t>((b + 1) * step) + 1);
-    float pk = 0.0f;
-    for (std::size_t i = s; i < e; ++i) pk = std::max(pk, std::abs(d.audioL[i]));
-    const int amp = std::clamp(static_cast<int>(std::round(pk * 15.0f)), 0, 15);
-    const int band = (b % 3);
-    out.append(QChar(48 + (band << 4) + amp));
+  if (!n) {
+    deckMeta_[deckIdx].waveSummary.clear();
+    deckMeta_[deckIdx].smallWave.clear();
+    return;
   }
-  deckMeta_[deckIdx].waveSummary = out;
+  const std::size_t bins = std::clamp<std::size_t>(n / 480, 1, 65536);
+  QString out(static_cast<qsizetype>(bins), QChar(48));
+  const bool hasRight = d.audioR.size() >= n;
+  float low = 0.0f, mid = 0.0f;
+  for (std::size_t i = 0; i < n; ++i) {
+    const float l = d.audioL[i];
+    const float r = hasRight ? d.audioR[i] : l;
+    if (!std::isfinite(l) || !std::isfinite(r)) continue;
+    const float mono = 0.5f * (l + r);
+    const float peak = std::max(std::abs(l), std::abs(r));
+    const float x = (std::abs(mono) < 0.25f * peak) ? (std::abs(l) >= std::abs(r) ? l : r) : mono;
+    low += 0.028f * (x - low);
+    mid += 0.33f * (x - mid);
+    const float a = std::abs(low), b = std::abs(mid - low), c = std::abs(x - mid);
+    const int band = (a > b && a > c) ? 0 : (b > c ? 1 : 2);
+    const auto bin = std::min<qsizetype>(static_cast<qsizetype>(bins - 1),
+        static_cast<qsizetype>((static_cast<std::uint64_t>(i) * static_cast<std::uint64_t>(bins)) / static_cast<std::uint64_t>(n)));
+    const int amp = static_cast<int>(std::min(15.0f, peak * 22.0f));
+    if (amp > ((out.at(bin).unicode() - 48) & 15)) {
+      out[bin] = QChar(48 + 16 * band + amp);
+    }
+  }
+  QString small;
+  small.reserve((out.size() + 15) / 16);
+  for (qsizetype i = 0; i < out.size(); i += 16) {
+    QChar best(48);
+    for (qsizetype j = i; j < std::min(i + 16, out.size()); ++j) {
+      if (((out[j].unicode() - 48) & 15) > ((best.unicode() - 48) & 15)) best = out[j];
+    }
+    small.append(best);
+  }
+  deckMeta_[deckIdx].waveSummary = std::move(out);
+  deckMeta_[deckIdx].smallWave = std::move(small);
 }
 
 bool StudioBackend::saveEntry(const QVariantMap& entry) {
@@ -2505,6 +2528,7 @@ QVariantMap StudioBackend::diagnosticsMap() const {
   m[QStringLiteral("outputSampleRate")] = audioSink_ ? audioSink_->format().sampleRate() : 0;
   m[QStringLiteral("outputSampleFormat")] = audioSink_ ? int(audioSink_->format().sampleFormat()) : 0;
   m[QStringLiteral("outputBufferBytes")] = audioSink_ ? audioSink_->bufferSize() : 0;
+  m[QStringLiteral("transportBufferFrames")] = audioSink_ ? audioIo_.transportBufferFrames() : 0;
   return m;
 }
 

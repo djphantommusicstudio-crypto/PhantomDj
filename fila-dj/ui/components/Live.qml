@@ -23,6 +23,9 @@ Rectangle {
     readonly property var emptyTrack: ({name:"", key:"", wave:"", smallWave:"", cover:"", count:0,
         frame:0, rate:48000, speed:1, bpm:0, beatFrame:0, playing:false, cues:[],
         cueMask:0, keyLock:false, pfl:false, loop:false, peak:0, syncState:0, syncLabel:"Off"})
+    property var trackA: emptyTrack
+    property var trackB: emptyTrack
+    property int stateTick: 0
     // Match the native engine's deck ownership, not the obsolete assignment=19 constant.
     function deckAllowed(i){ return ready && (!remote || !!(Number(session.deckMask) & (1 << i))) }
     function refreshState(){
@@ -30,12 +33,16 @@ Rectangle {
         liveView.session = studio.linkState()
         liveView.remoteState = liveView.remote && liveView.session.state === 4 ? studio.linkRemoteState() : ({})
         for(let i=0; i<2; ++i){
-            const item = strips.itemAt(i)
-            if(item) item.track = liveView.remote ?
+            const nextTrack = liveView.remote ?
                 (liveView.ready && liveView.remoteState.decks[i] ? liveView.remoteState.decks[i] : liveView.emptyTrack)
                 : studio.state(i)
+            if(i === 0) liveView.trackA = nextTrack
+            else liveView.trackB = nextTrack
+            const item = strips.itemAt(i)
+            if(item) item.track = nextTrack
         }
         if(!cross.pressed && liveView.ready) cross.value = liveView.value(0)
+        if(liveView.hubOpen) liveView.stateTick = (liveView.stateTick + 1) & 0x7fffffff
         if(library.opened && liveView.remote && !liveView.libraryAllowed && library.rows.length) library.rows = []
     }
     property int zoom: 1
@@ -62,7 +69,7 @@ Rectangle {
     readonly property var cuePalette: ["#e53945","#fb8c00","#2962ff","#d81b60","#2eb85c","#00acc1","#ffb300","#8e24aa"]
     readonly property var padFxNames: ["Echo 1/2","Echo 1","Dub 3/4","LP Sweep","HP Sweep","Half Spd","Back 2b","FX Off"]
     readonly property var samplerNames: ["Air Horn","Sub Drop","Siren","Riser","Scratch","Clap","Kick","Hi-Hat"]
-    readonly property var primaryTrack: deckTrack(0)
+    readonly property var primaryTrack: trackA
     readonly property bool splitCueOn: !!primaryTrack.splitCue
     readonly property real cueMixVal: primaryTrack.cueMix !== undefined ? primaryTrack.cueMix : 0.25
     readonly property bool autoMixOn: !!primaryTrack.automix
@@ -76,7 +83,7 @@ Rectangle {
     function sendWheel(i,frame,bend,drag){
         if(deckAllowed(i)) studio.perform({op:"wheel",id:i,value:frame,bend:bend,drag:drag})
     }
-    function deckTrack(i){ return strips.itemAt(i) ? strips.itemAt(i).track : emptyTrack }
+    function deckTrack(i){ return i === 0 ? liveView.trackA : (i === 1 ? liveView.trackB : emptyTrack) }
     function isSynced(i){ return Number(deckTrack(i).syncState || 0) >= 2 }
     function syncLabel(i){ const st=Number(deckTrack(i).syncState||0); return st===3 ? "PHRASE" : st===2 ? "BEAT" : st===1 ? "BPM" : "SYNC" }
     function camelotCode(key){
@@ -144,7 +151,10 @@ Rectangle {
         readonly property string waveSamples: dataNow ? String((overview && dataNow.smallWave) || dataNow.wave || "") : ""
         readonly property string paintKey: {
             const t = dataNow || ({})
-            return [t.count, t.frame, t.rate, t.speed, t.bpm, t.beatFrame,
+            const frameKey = overview
+                ? Math.round((t.frame || 0) * Math.max(1, Math.round(width)) / Math.max(1, t.count || 1))
+                : (t.frame || 0)
+            return [t.count, frameKey, t.rate, t.speed, t.bpm, t.beatFrame,
                     t.loop, t.start, t.end, String(t.cues || ""), liveView.zoom, overview].join("|")
         }
         onPaintKeyChanged: requestPaint()
@@ -153,17 +163,23 @@ Rectangle {
         onWidthChanged: requestPaint()
         onHeightChanged: requestPaint()
         onPaint: {
+            if(width <= 0 || height <= 0) return
             let c = getContext("2d"), t = dataNow
             c.fillStyle = overview ? "#0b1018" : "#090d14"
             c.fillRect(0, 0, width, height)
-            if(!t || !t.count || !waveSamples || !t.rate || !t.speed) {
+            if(!t || !t.count || !waveSamples || !t.rate || !(t.speed > 0)) {
                 c.fillStyle = "#1c2533"
                 c.fillRect(0, height/2, width, 1)
                 return
             }
-            let span = overview ? t.count : (10 * t.rate * t.speed / liveView.zoom)
+            let span = overview ? t.count : (10 * t.rate * t.speed / Math.max(1, liveView.zoom))
+            if(!(span > 0)) return
             let start = overview ? 0 : (t.frame - span / 2)
             function px(v){ return (v - start) * width / span }
+
+            // Subtle horizon hairline anchoring quiet passages
+            c.fillStyle = "rgba(255, 255, 255, 0.06)"
+            c.fillRect(0, Math.floor(height / 2), width, 1)
 
             if(t.loop){
                 c.fillStyle = "rgba(32, 216, 255, 0.18)"
@@ -193,18 +209,59 @@ Rectangle {
                 }
             }
 
-            // Real audio-derived 3-band spectral waveform (Electric Blue low, Cyan/Teal mid, Violet/Coral high)
-            let colors = deckId === 0 ? ["#2878ff","#20e3d2","#e4a8ff"] : ["#ff7730","#ffc247","#ff85b3"]
-            for(let x = 0; x < width; x++){
-                let idx = Math.floor((start + x * span / width) * waveSamples.length / t.count)
-                if(idx < 0 || idx >= waveSamples.length) continue
-                let v = waveSamples.charCodeAt(idx) - 48
-                let amp = (v % 16) / 15.0
-                let band = Math.min(2, Math.max(0, v >> 4))
-                let h = Math.max(1.5, amp * (height - 4))
-                c.globalAlpha = (overview && x < px(t.frame)) ? 0.38 : 0.95
-                c.fillStyle = colors[band]
-                c.fillRect(x, (height - h) / 2, 1, h)
+            // Real audio-derived 3-band spectral waveform with multi-bin peak pooling & smooth RGB blending
+            const palR = deckId === 0 ? [40, 32, 228] : [255, 255, 255]
+            const palG = deckId === 0 ? [120, 227, 168] : [119, 194, 133]
+            const palB = deckId === 0 ? [255, 210, 255] : [48, 71, 179]
+            const coreCol = deckId === 0 ? "#c8f6ff" : "#fff1c7"
+            const wLen = waveSamples.length
+            const binsPerPx = (span / width) * (wLen / t.count)
+            const playX = overview ? px(t.frame) : (width * 0.5)
+            const maxBarH = Math.max(2, height - 4)
+            const cols = Math.ceil(width)
+            for(let x = 0; x < cols; x++){
+                const f0 = (start + x * span / width) * wLen / t.count
+                const i0 = Math.floor(f0)
+                if(i0 >= wLen) break
+                const i1 = Math.min(wLen, Math.max(i0 + 1, Math.ceil(f0 + binsPerPx)))
+                if(i1 <= 0) continue
+                const s0 = Math.max(0, i0)
+                const step = Math.max(1, Math.floor((i1 - s0) / 12))
+                let maxAmp = 0, e0 = 0, e1 = 0, e2 = 0
+                for(let k = s0; k < i1; k += step){
+                    const v = waveSamples.charCodeAt(k) - 48
+                    const a = (v & 15) / 15.0
+                    const b = Math.min(2, Math.max(0, v >> 4))
+                    if(a > maxAmp) maxAmp = a
+                    if(b === 0){ if(a > e0) e0 = a }
+                    else if(b === 1){ if(a > e1) e1 = a }
+                    else { if(a > e2) e2 = a }
+                }
+                // Light neighbor spectral blend when zoomed in past 1 bin/px
+                if(binsPerPx < 1.0 && s0 > 0 && s0 + 1 < wLen){
+                    const vn = waveSamples.charCodeAt(s0 + 1) - 48
+                    const an = ((vn & 15) / 15.0) * 0.35
+                    const bn = Math.min(2, Math.max(0, vn >> 4))
+                    if(bn === 0) e0 += an; else if(bn === 1) e1 += an; else e2 += an
+                }
+                const eSum = e0 + e1 + e2
+                let r = palR[0], g = palG[0], bl = palB[0]
+                if(eSum > 0.001){
+                    r = Math.round((palR[0]*e0 + palR[1]*e1 + palR[2]*e2) / eSum)
+                    g = Math.round((palG[0]*e0 + palG[1]*e1 + palG[2]*e2) / eSum)
+                    bl = Math.round((palB[0]*e0 + palB[1]*e1 + palB[2]*e2) / eSum)
+                }
+                const h = Math.max(1.5, maxAmp * maxBarH)
+                const past = x < playX
+                c.globalAlpha = overview ? (past ? 0.38 : 0.95) : (past ? 0.76 : 0.98)
+                c.fillStyle = "rgb(" + r + "," + g + "," + bl + ")"
+                c.fillRect(x, (height - h) * 0.5, 1, h)
+                if(!overview && maxAmp > 0.18){
+                    const coreH = Math.max(1, h * (0.32 + 0.18 * (e2 / Math.max(0.01, eSum))))
+                    c.globalAlpha = past ? 0.22 : 0.36
+                    c.fillStyle = coreCol
+                    c.fillRect(x, (height - coreH) * 0.5, 1, coreH)
+                }
             }
             c.globalAlpha = 1.0
 
@@ -264,7 +321,7 @@ Rectangle {
             objectName: "phantomWaveA"
             x: 0; y: 0; width: parent.width; height: (parent.height - 8) / 2
             deckId: 0
-            dataNow: strips.count > 0 ? strips.itemAt(0).track : ({})
+            dataNow: liveView.trackA
             MouseArea {
                 anchors.fill: parent
                 enabled: liveView.deckAllowed(0)
@@ -273,8 +330,8 @@ Rectangle {
                 onPressed: m => { startX = m.x; let t = waveA.dataNow; startFrac = t.count ? t.frame / t.count : 0 }
                 onPositionChanged: m => {
                     let t = waveA.dataNow
-                    if(pressed && t.count > 0){
-                        let spanFrac = (10 * t.rate * t.speed / liveView.zoom) / t.count
+                    if(pressed && width > 0 && t.count > 0 && t.rate > 0 && t.speed > 0){
+                        let spanFrac = (10 * t.rate * t.speed / Math.max(1, liveView.zoom)) / t.count
                         liveView.send(0, "seek", 0, Math.max(0, Math.min(1, startFrac - ((m.x - startX) / width) * spanFrac)))
                     }
                 }
@@ -290,9 +347,11 @@ Rectangle {
                 objectName: "phantomPhaseSeam"
                 anchors.fill: parent
                 // XOR cancels when synced decks advance by the same amount.
-                // Independent frame/grid keys keep the seam live in that case.
+                // Bind directly to liveView.trackA/trackB so initialization order
+                // never stalls paintKey invalidation.
                 readonly property string paintKey: {
-                    const a = liveView.deckTrack(0), b = liveView.deckTrack(1)
+                    const a = liveView.trackA || liveView.emptyTrack
+                    const b = liveView.trackB || liveView.emptyTrack
                     return [Math.floor((a.frame || 0)/256), a.count, a.rate, a.speed, a.bpm, a.beatFrame,
                             Math.floor((b.frame || 0)/256), b.count, b.rate, b.speed, b.bpm, b.beatFrame,
                             liveView.zoom].join("|")
@@ -302,24 +361,38 @@ Rectangle {
                 onHeightChanged: requestPaint()
                 onVisibleChanged: if(visible) requestPaint()
                 onPaint: {
+                    if(width <= 0 || height <= 0) return
                     let c = getContext("2d")
                     c.clearRect(0, 0, width, height)
+                    const tracks = [liveView.trackA, liveView.trackB]
+                    let phaseErr = [null, null]
                     for(let dIdx = 0; dIdx < 2; dIdx++){
-                        let item = strips.itemAt(dIdx)
-                        if(!item) continue
-                        let t = item.track
-                        if(!t || !t.count || !t.bpm) continue
-                        let span = 10 * t.rate * t.speed / liveView.zoom
+                        let t = tracks[dIdx]
+                        if(!t || !t.count || !t.bpm || !(t.rate > 0) || !(t.speed > 0)) continue
+                        let span = 10 * t.rate * t.speed / Math.max(1, liveView.zoom)
                         let start = t.frame - span / 2
                         let beat = t.rate * 60 / t.bpm
                         let bf = t.beatFrame || 0
+                        const phase = (((t.frame - bf) / beat) % 1 + 1) % 1
+                        phaseErr[dIdx] = phase > 0.5 ? phase - 1 : phase
                         c.fillStyle = liveView.prefs.colors[dIdx]
                         for(let n = Math.ceil((start - bf) / beat); bf + n * beat < start + span; n++){
                             let pos = bf + n * beat
                             if(pos < 0) continue
                             let x = (pos - start) * width / span
-                            c.fillRect(x, dIdx === 0 ? 0 : 4, 2, 4)
+                            let downbeat = ((n % 4) + 4) % 4 === 0
+                            c.globalAlpha = downbeat ? 1.0 : 0.72
+                            c.fillRect(x - (downbeat ? 1.25 : 0.75), dIdx === 0 ? 0 : 4, downbeat ? 2.5 : 1.5, 4)
                         }
+                    }
+                    c.globalAlpha = 1.0
+                    if(phaseErr[0] !== null && phaseErr[1] !== null){
+                        let delta = phaseErr[1] - phaseErr[0]
+                        if(delta > 0.5) delta -= 1
+                        else if(delta < -0.5) delta += 1
+                        const locked = Math.abs(delta) <= 0.12
+                        c.fillStyle = locked ? "rgba(74, 225, 118, 0.35)" : "rgba(255, 181, 46, 0.22)"
+                        c.fillRect(width / 2 - (locked ? 10 : 6), 0, locked ? 20 : 12, height)
                     }
                 }
             }
@@ -329,7 +402,7 @@ Rectangle {
             id: waveB
             x: 0; y: (parent.height + 8) / 2; width: parent.width; height: (parent.height - 8) / 2
             deckId: 1
-            dataNow: strips.count > 1 ? strips.itemAt(1).track : ({})
+            dataNow: liveView.trackB
             MouseArea {
                 anchors.fill: parent
                 enabled: liveView.deckAllowed(1)
@@ -338,8 +411,8 @@ Rectangle {
                 onPressed: m => { startX = m.x; let t = waveB.dataNow; startFrac = t.count ? t.frame / t.count : 0 }
                 onPositionChanged: m => {
                     let t = waveB.dataNow
-                    if(pressed && t.count > 0){
-                        let spanFrac = (10 * t.rate * t.speed / liveView.zoom) / t.count
+                    if(pressed && width > 0 && t.count > 0 && t.rate > 0 && t.speed > 0){
+                        let spanFrac = (10 * t.rate * t.speed / Math.max(1, liveView.zoom)) / t.count
                         liveView.send(1, "seek", 0, Math.max(0, Math.min(1, startFrac - ((m.x - startX) / width) * spanFrac)))
                     }
                 }
@@ -492,8 +565,8 @@ Rectangle {
                 overview: true
                 MouseArea {
                     anchors.fill: parent
-                    onPressed: m => d.cmd("seek", 0, Math.max(0, Math.min(1, m.x / width)))
-                    onPositionChanged: m => { if(pressed) d.cmd("seek", 0, Math.max(0, Math.min(1, m.x / width))) }
+                    onPressed: m => { if(width > 0 && d.track.count > 0) d.cmd("seek", 0, Math.max(0, Math.min(1, m.x / width))) }
+                    onPositionChanged: m => { if(pressed && width > 0 && d.track.count > 0) d.cmd("seek", 0, Math.max(0, Math.min(1, m.x / width))) }
                 }
             }
 
@@ -761,18 +834,21 @@ Rectangle {
                                 text: modelData; color: chRow.col; font.pixelSize: 9; font.bold: true
                             }
                             Dial {
+                                id: hubDial
                                 width: Math.min(parent.width, parent.height - 14); height: width
                                 anchors.horizontalCenter: parent.horizontalCenter
                                 property int kKnob: 2 + chRow.index * 4 + (index === 6 ? 0 : (index - 1))
                                 from: index === 4 ? -1 : (index === 7 ? 0.5 : 0)
                                 to: (index === 5 || index === 6 || index === 4) ? 1 : 2
-                                value: !liveView.ready ? 0
+                                readonly property real engineValue: (!liveView.hubOpen || !liveView.ready) ? -999
                                     : index === 0 ? (chRow.trk.trim ?? 1)
-                                    : (index >= 1 && index <= 3) ? liveView.value(2 + chRow.index * 4 + index)
+                                    : (index >= 1 && index <= 3) ? (liveView.stateTick >= 0 ? liveView.value(2 + chRow.index * 4 + index) : 0)
                                     : index === 4 ? (chRow.trk.filter ?? 0)
                                     : index === 5 ? (chRow.trk.echo ?? 0)
-                                    : index === 6 ? liveView.value(2 + chRow.index * 4)
+                                    : index === 6 ? (liveView.stateTick >= 0 ? liveView.value(2 + chRow.index * 4) : 0)
                                     : (chRow.trk.speed ?? 1)
+                                onEngineValueChanged: if(engineValue > -998 && !pressed) value = engineValue
+                                onPressedChanged: if(!pressed && engineValue > -998) value = engineValue
                                 enabled: liveView.deckAllowed(chRow.index) && ((index >= 1 && index <= 3) || index === 6 ? liveView.mixerAllowed : true)
                                 onMoved: {
                                     if(index === 0) liveView.send(chRow.index, "trim", 0, value)
@@ -793,8 +869,12 @@ Rectangle {
                 Key { width: 54; height: 30; text: "▼ Hub"; tint: "#20d8ff"; onClicked: liveView.hubOpen = false }
                 Text { text: "Mst"; color: "#cbd5e1"; font.pixelSize: 10; height: 26; verticalAlignment: Text.AlignVCenter }
                 Slider {
+                    id: masterHubSlider
                     width: parent.width * 0.18; height: 26
-                    value: liveView.ready ? liveView.value(1) : 0.45
+                    readonly property real engineValue: (!liveView.hubOpen || !liveView.ready) ? -999
+                        : (liveView.stateTick >= 0 ? liveView.value(1) : 0.45)
+                    onEngineValueChanged: if(engineValue > -998 && !pressed) value = engineValue
+                    onPressedChanged: if(!pressed && engineValue > -998) value = engineValue
                     enabled: liveView.mixerAllowed
                     onMoved: liveView.send(4, "level", 1, value)
                 }
@@ -805,9 +885,13 @@ Rectangle {
                     onClicked: liveView.send(4, "splitCue", 0, liveView.splitCueOn ? 0 : 1)
                 }
                 Slider {
+                    id: cueMixSlider
                     width: parent.width * 0.14; height: 26
                     enabled: liveView.mixerAllowed && liveView.splitCueOn
-                    from: 0; to: 1; value: liveView.cueMixVal
+                    from: 0; to: 1
+                    readonly property real engineValue: !liveView.hubOpen ? -999 : liveView.cueMixVal
+                    onEngineValueChanged: if(engineValue > -998 && !pressed) value = engineValue
+                    onPressedChanged: if(!pressed && engineValue > -998) value = engineValue
                     onMoved: liveView.send(4, "cueMix", 0, value)
                 }
                 Key {
@@ -885,7 +969,7 @@ Rectangle {
         background: Rectangle { radius: 14; color: "#f2080b11"; border.color: "#2b3648" }
         Platter {
             anchors.fill: parent
-            info: liveView.big >= 0 ? liveView.deckTrack(liveView.big) : studio.state(0)
+            info: liveView.big >= 0 ? liveView.deckTrack(liveView.big) : liveView.trackA
             prefs: liveView.prefs
             accent: liveView.prefs.colors[Math.max(0, liveView.big)]
             synced: liveView.isSynced(Math.max(0, liveView.big))
@@ -902,12 +986,14 @@ Rectangle {
         standardButtons: Dialog.Save | Dialog.Reset | Dialog.Cancel
         TextField { id: labelEdit; maximumLength: 12; placeholderText: "Intro, Drop, Break…" }
         onAccepted: {
+            if(!strip) return
             let copy = strip.labels.slice()
             copy[pad] = labelEdit.text.trim() || ("Cue " + (pad + 1))
             strip.labels = copy
             studio.setScreenValue("liveLabels" + strip.index, copy)
         }
         onReset: {
+            if(!strip) return
             strip.cmd("clearCue", pad)
             rename.close()
         }

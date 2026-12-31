@@ -895,10 +895,113 @@ void testDecoderRecovery() {
   std::cout << "[DECODER] transient recovery, EOF, failure, timeout and independent deck playback OK\n";
 }
 
+void testP1AudioEngineHardening() {
+  using namespace djfila;
+  const double sr = 48000.0;
+
+  // 1. Diagnostics reflects actual rendered block size (not maxBlockSize_)
+  {
+    AudioEngine eng;
+    eng.prepare(sr, 512);
+    std::vector<float> mL(256), mR(256);
+    EngineOutputs out{}; out.masterL = mL.data(); out.masterR = mR.data();
+    eng.process(nullptr, 0, nullptr, nullptr, nullptr, nullptr, out, 256);
+    const auto d = eng.diagnostics();
+    assert(d.bufferSize == 256);
+    assert(std::abs(d.estimatedLatencyMs - (256.0 / sr) * 1000.0) < 1e-4);
+  }
+
+  // 2. Soft-knee envelope master limiter enforces ceiling & smooth release
+  {
+    AudioEngine eng;
+    eng.prepare(sr, 256);
+    eng.setSafeMode(true);
+    eng.setCrossfader(0.0f, CrossfaderCurve::Linear);
+    eng.setMasterGain(1.0f);
+    eng.setLimiterCeiling(0.95f);
+    // Hot burst (256 samples @ 1.8) followed by quiet signal (512 samples @ 0.2)
+    std::vector<float> sig(1024, 0.2f);
+    for (std::size_t i = 0; i < 256; ++i) sig[i] = 1.8f;
+    eng.loadDeckBuffer(0, sig, sig, 120.0f);
+    eng.deck(0).volume.reset(1.0f);
+    eng.deck(0).trim.reset(1.0f);
+    eng.deck(0).playing = true;
+    std::vector<float> mL(256), mR(256);
+    EngineOutputs out{}; out.masterL = mL.data(); out.masterR = mR.data();
+    // Prime masterGain smoother
+    eng.process(nullptr, 0, nullptr, nullptr, nullptr, nullptr, out, 256);
+    eng.deck(0).playhead = 0.0;
+    eng.process(nullptr, 0, nullptr, nullptr, nullptr, nullptr, out, 256);
+    float hotPeak = 0.0f;
+    for (float v : mL) hotPeak = std::max(hotPeak, std::abs(v));
+    assert(hotPeak <= 0.9501f && hotPeak > 0.85f);
+    assert(eng.diagnostics().limiterGainReduction > 0.25f);
+    // Next quiet block: release envelope must start attenuated and smoothly recover
+    eng.process(nullptr, 0, nullptr, nullptr, nullptr, nullptr, out, 256);
+    assert(std::abs(mL[0]) < 0.16f);
+    assert(std::abs(mL[255]) > std::abs(mL[0]));
+  }
+
+  // 3. Constant-latency unity pass-through & smooth ratio sweep (0.99 -> 1.00 -> 1.01)
+  {
+    StereoPitchShifter sh;
+    sh.reset();
+    int impulseAt = -1;
+    for (int i = 0; i < StereoPitchShifter::kNominalDelay + 64; ++i) {
+      const float in = (i == 0) ? 0.75f : 0.0f;
+      float oL = 0.0f, oR = 0.0f;
+      sh.processSample(in, in, 1.0f, oL, oR);
+      if (std::abs(oL - 0.75f) < 1e-6f) impulseAt = i;
+    }
+    assert(impulseAt == StereoPitchShifter::kNominalDelay);
+
+    sh.reset();
+    float prev = 0.0f, maxJump = 0.0f;
+    for (int i = 0; i < 16000; ++i) {
+      const float in = 0.4f * std::sin(kTwoPi * 440.0f * i / static_cast<float>(sr));
+      const float ratio = (i < 6000) ? 0.99f : ((i < 10000) ? 1.0f : 1.01f);
+      float oL = 0.0f, oR = 0.0f;
+      sh.processSample(in, in, ratio, oL, oR);
+      assert(isFiniteSample(oL) && isFiniteSample(oR));
+      if (i > StereoPitchShifter::kNominalDelay + 256) {
+        maxJump = std::max(maxJump, std::abs(oL - prev));
+      }
+      prev = oL;
+    }
+    assert(maxJump < 0.25f);
+  }
+
+  // 4. Pitch/WSOLA plugins report true latencySamples
+  for (const char* id : {"pitch_shift", "deep_voice", "vocal_tune", "harmonizer"}) {
+    auto p = createBuiltInPlugin(id);
+    assert(p != nullptr);
+    assert(p->info().latencySamples == StereoPitchShifter::kNominalDelay);
+  }
+
+  // 5. Soundcheck click-free fade-in and fade-out ramp
+  {
+    SoundcheckEngine sc;
+    sc.prepare(sr);
+    HardwareCapabilities caps;
+    std::vector<float> mL(256, 0.0f), mR(256, 0.0f);
+    EngineOutputs out{}; out.masterL = mL.data(); out.masterR = mR.data();
+    sc.activateTestTone(TestToneTarget::Left, 1000.0f, -12.0f);
+    sc.renderTestTone(out, caps, 256);
+    assert(std::abs(mL[0]) < 0.01f); // Fade-in starts near zero
+    assert(measureRms(mL, 128) > 0.12f);
+    sc.stopTestTone();
+    std::fill(mL.begin(), mL.end(), 0.0f);
+    sc.renderTestTone(out, caps, 256);
+    assert(std::abs(mL[255]) == 0.0f); // Smoothly faded to exact zero within 256 samples
+  }
+
+  std::cout << "[PASS] P1 hardening: envelope limiter, WSOLA constant latency/sweep, plugin latency, diagnostics & soundcheck ramp\n";
+}
+
 int main(int argc,char** argv) {
   if(argc==2 && std::string_view(argv[1])=="--stability-only") {
     testSmartEngineStability();testRealtimeControlOwnership();testPluginFaultQuarantine();
-    testMalformedPcmGuard();testReverseBoundaries();testDecoderRecovery();
+    testMalformedPcmGuard();testReverseBoundaries();testDecoderRecovery();testP1AudioEngineHardening();
     std::cout<<"PHANTOM focused stability regressions passed.\n";return 0;
   }
   testMidiControllerAndLearn();
@@ -916,6 +1019,7 @@ int main(int argc,char** argv) {
   testMalformedPcmGuard();
   testReverseBoundaries();
   testDecoderRecovery();
+  testP1AudioEngineHardening();
   testSoundcheckAndMultitrackRecorder();
   testLongDurationSyntheticStress();
   std::cout << "ALL PHASE 7 NATIVE C++20 AUDIO, SMART, SOUNDCHECK & STRESS TESTS PASSED.\n";

@@ -14,6 +14,7 @@ AudioEngine::AudioEngine() {
 void AudioEngine::prepare(double sampleRate, std::size_t maxBlockSize) {
   sampleRate_ = std::max(8000.0, sampleRate);
   maxBlockSize_ = std::max<std::size_t>(64, maxBlockSize);
+  lastBlockFrames_ = maxBlockSize_;
 
   bufMusicL_.assign(maxBlockSize_, 0.0f);
   bufMusicR_.assign(maxBlockSize_, 0.0f);
@@ -35,6 +36,8 @@ void AudioEngine::prepare(double sampleRate, std::size_t maxBlockSize) {
   masterGain_.prepare(sampleRate_, 12.0f);
   masterBalance_.prepare(sampleRate_, 12.0f);
   masterMeter_.prepare(sampleRate_);
+  limiterGain_ = 1.0f;
+  limiterRelCoeff_ = static_cast<float>(1.0 - std::exp(-1.0 / (0.065 * sampleRate_)));
   setMasterEq(0.0f, 0.0f, 0.0f);
 
   mbLowL_.setParams(BiquadFilter::Type::LowPass, sampleRate_, 220.0f, 0.707f);
@@ -556,6 +559,7 @@ void AudioEngine::process(
     std::size_t numFrames) noexcept {
   const auto t0 = std::chrono::steady_clock::now();
   const std::size_t n = std::min(numFrames, maxBlockSize_);
+  if (n > 0) lastBlockFrames_ = n;
 
   if (!deviceConnected_.load(std::memory_order_relaxed)) {
     underruns_.fetch_add(1, std::memory_order_relaxed);
@@ -642,7 +646,10 @@ void AudioEngine::process(
   // 4. Sum Music + Mic into Master bus + Master EQ, Balance, Mono, Optional Multiband, Limiter
   const bool safe = safeMode_.load(std::memory_order_relaxed);
   float rawPeakBlock = 0.0f;
+  float minLimiterGain = 1.0f;
   bool clippedNow = false;
+  const float kneeStart = limiterCeiling_ * 0.88f;
+  const float kneeHead = std::max(1e-4f, limiterCeiling_ - kneeStart);
 
   for (std::size_t i = 0; i < n; ++i) {
     float L = bufMusicL_[i] + bufMicL_[i];
@@ -683,13 +690,23 @@ void AudioEngine::process(
 
     const float rp = std::max(std::abs(L), std::abs(R));
     if (rp > rawPeakBlock) rawPeakBlock = rp;
-    if (rp > limiterCeiling_) {
-      clippedNow = true;
-      // Soft-knee limiting + hard safety ceiling
-      const float scale = limiterCeiling_ / rp;
-      L *= scale;
-      R *= scale;
+    if (rp > limiterCeiling_) clippedNow = true;
+    // C1 soft-knee envelope limiter: instantaneous attack enforces strict
+    // limiterCeiling_ while smooth 65 ms release prevents hard-clipping buzz.
+    float targetGain = 1.0f;
+    if (rp > kneeStart) {
+      const float excess = rp - kneeStart;
+      const float softOut = kneeStart + kneeHead * (excess / (excess + kneeHead));
+      targetGain = softOut / rp;
     }
+    if (targetGain < limiterGain_) {
+      limiterGain_ = targetGain;
+    } else {
+      limiterGain_ += limiterRelCoeff_ * (targetGain - limiterGain_);
+    }
+    L *= limiterGain_;
+    R *= limiterGain_;
+    if (limiterGain_ < minLimiterGain) minLimiterGain = limiterGain_;
 
     if (out.masterL && out.masterR) {
       out.masterL[i] = L;
@@ -739,9 +756,7 @@ void AudioEngine::process(
   }
 
   if (clippedNow) clippingEvents_.fetch_add(1, std::memory_order_relaxed);
-  lastLimiterGr_ = rawPeakBlock > limiterCeiling_
-                     ? std::min(1.0f, (rawPeakBlock - limiterCeiling_) / rawPeakBlock)
-                     : 0.0f;
+  lastLimiterGr_ = std::clamp(1.0f - minLimiterGain, 0.0f, 1.0f);
 
   if (out.masterL && out.masterR) {
     masterMeter_.processBlock(out.masterL, out.masterR, n);
@@ -759,8 +774,9 @@ AudioDiagnostics AudioEngine::diagnostics() const noexcept {
   AudioDiagnostics d;
   d.backend = caps_.backend;
   d.sampleRate = sampleRate_;
-  d.bufferSize = maxBlockSize_;
-  d.estimatedLatencyMs = (static_cast<double>(maxBlockSize_) / sampleRate_) * 1000.0;
+  const std::size_t activeBlock = lastBlockFrames_ ? lastBlockFrames_ : maxBlockSize_;
+  d.bufferSize = activeBlock;
+  d.estimatedLatencyMs = (static_cast<double>(activeBlock) / sampleRate_) * 1000.0;
   d.lastProcessMs = lastProcessMs_;
   d.peakProcessMs = peakProcessMs_;
   d.dspLoadPercent = d.estimatedLatencyMs > 0.0 ? (lastProcessMs_ / d.estimatedLatencyMs) * 100.0 : 0.0;

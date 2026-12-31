@@ -57,18 +57,38 @@ ColumnLayout {
                         id: graph
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        property real span: Math.max(1,(lane.track.count || 1)/root.zoom)
+                        property real span: Math.max(1,(lane.track.count || 1)/Math.max(1, root.zoom))
                         property real start: Math.max(0,Math.min((lane.track.count || 1)-span,(lane.track.frame || 0)-span/2))
+                        readonly property string waveSamples: {
+                            const t = lane.track || ({})
+                            return String((root.zoom === 1 && t.smallWave) ? t.smallWave : (t.wave || ""))
+                        }
+                        readonly property string paintKey: {
+                            const t = lane.track || ({})
+                            const lenPx = Math.max(1, Math.round(root.vertical ? height : width))
+                            const frameKey = root.zoom === 1
+                                ? Math.round((t.frame || 0) * lenPx / Math.max(1, t.count || 1))
+                                : (t.frame || 0)
+                            const p = lane.profile || ({})
+                            return [t.count, frameKey, t.rate, t.bpm, t.beatFrame, t.loop, t.start, t.end,
+                                    String(t.cues || ""), p.drop, p.breakdown,
+                                    root.zoom, root.vertical].join("|")
+                        }
+                        onPaintKeyChanged: requestPaint()
+                        onWaveSamplesChanged: requestPaint()
+                        onWidthChanged: requestPaint()
+                        onHeightChanged: requestPaint()
+                        onVisibleChanged: if (visible) requestPaint()
                         onPaint: {
                             const ctx=getContext("2d")
                             ctx.clearRect(0,0,width,height)
                             const track=lane.track
-                            if (!track.count || width<1 || height<1) return
+                            if (!track || !track.count || width<1 || height<1 || !(span>0)) return
                             const vertical=root.vertical
                             const length=vertical ? height : width
                             const depth=vertical ? width : height
-                            const wave=root.zoom===1 && track.smallWave ? track.smallWave : track.wave
-                            const colors=["#2589be","#24d1c1","#a788f0"]
+                            const wave=waveSamples
+                            const palR=[37, 36, 167], palG=[137, 209, 136], palB=[190, 193, 240]
                             function rect(at,cross,w,h) {
                                 if (vertical) ctx.fillRect(cross,at,h,w)
                                 else ctx.fillRect(at,cross,w,h)
@@ -79,33 +99,67 @@ ColumnLayout {
                                 ctx.fillStyle=color
                                 rect(at,0,size,depth)
                             }
+                            ctx.fillStyle="rgba(255,255,255,0.06)"
+                            rect(0,Math.floor(depth/2),length,1)
                             if (track.loop) {
-                                ctx.fillStyle="#24453b"
+                                ctx.fillStyle="rgba(36,69,59,0.55)"
                                 rect((track.start-start)*length/span,0,(track.end-track.start)*length/span,depth)
                             }
-                            for (let pos=0;wave && pos<length;pos++) {
-                                const bin=Math.min(wave.length-1,Math.floor((start+span*pos/length)*wave.length/track.count))
-                                const value=wave.charCodeAt(bin)-48
-                                const amp=(value&15)*depth/15
-                                ctx.fillStyle=colors[Math.max(0,Math.min(2,value>>4))]
-                                rect(pos,(depth-amp)/2,1,Math.max(1,amp))
-                            }
-                            const beat=track.bpm>0 ? 60*track.rate/track.bpm : 0
+                            const beat=track.bpm>0 && track.rate>0 ? 60*track.rate/track.bpm : 0
                             if (beat && beat*length/span>6) {
-                                let number=Math.ceil((start-track.beatFrame)/beat)
-                                for (let frame=track.beatFrame+number*beat;frame<start+span;frame+=beat,number++)
-                                    mark(frame,number%4===0 ? "#91a0b3" : "#354455",1)
+                                let number=Math.ceil((start-(track.beatFrame || 0))/beat)
+                                for (let frame=(track.beatFrame || 0)+number*beat;frame<start+span;frame+=beat,number++)
+                                    mark(frame,((number%4)+4)%4===0 ? "#91a0b3" : "#354455",1)
+                            }
+                            if (wave.length>0) {
+                                const playPos=(track.frame-start)*length/span
+                                const binsPerPx=(span/length)*(wave.length/track.count)
+                                const cols=Math.ceil(length)
+                                for (let pos=0;pos<cols;pos++) {
+                                    const f0=(start+span*pos/length)*wave.length/track.count
+                                    const i0=Math.floor(f0)
+                                    if (i0>=wave.length) break
+                                    const i1=Math.min(wave.length,Math.max(i0+1,Math.ceil(f0+binsPerPx)))
+                                    if (i1<=0) continue
+                                    const s0=Math.max(0,i0)
+                                    const step=Math.max(1,Math.floor((i1-s0)/12))
+                                    let maxAmp=0,e0=0,e1=0,e2=0
+                                    for (let k=s0;k<i1;k+=step) {
+                                        const value=wave.charCodeAt(k)-48
+                                        const a=(value&15)/15.0
+                                        const b=Math.max(0,Math.min(2,value>>4))
+                                        if (a>maxAmp) maxAmp=a
+                                        if (b===0) { if (a>e0) e0=a }
+                                        else if (b===1) { if (a>e1) e1=a }
+                                        else { if (a>e2) e2=a }
+                                    }
+                                    const eSum=e0+e1+e2
+                                    let r=palR[0],g=palG[0],bl=palB[0]
+                                    if (eSum>0.001) {
+                                        r=Math.round((palR[0]*e0+palR[1]*e1+palR[2]*e2)/eSum)
+                                        g=Math.round((palG[0]*e0+palG[1]*e1+palG[2]*e2)/eSum)
+                                        bl=Math.round((palB[0]*e0+palB[1]*e1+palB[2]*e2)/eSum)
+                                    }
+                                    const amp=Math.max(1,maxAmp*(depth-2))
+                                    ctx.globalAlpha=pos<playPos ? 0.55 : 0.96
+                                    ctx.fillStyle="rgb("+r+","+g+","+bl+")"
+                                    rect(pos,(depth-amp)/2,1,amp)
+                                }
+                                ctx.globalAlpha=1.0
                             }
                             for (let cue of (track.cues || [])) if (cue>=0) mark(cue,"#ffc96b",2)
                             for (let key of ["drop","breakdown"])
-                                if (lane.profile[key]!==undefined) mark(lane.profile[key]*track.rate,"#d980da",2)
+                                if (lane.profile[key]!==undefined && track.rate>0) mark(lane.profile[key]*track.rate,"#d980da",2)
                             mark(track.frame,"white",2)
                         }
                         TapHandler {
                             enabled: root.seekUnlocked && !studio.controlsLocked && lane.track.count>0
                             onTapped: (eventPoint) => {
-                                const fraction=root.vertical ? eventPoint.position.y/graph.height : eventPoint.position.x/graph.width
-                                studio.perform({id:lane.index,op:"seek",value:(graph.start+fraction*graph.span)/lane.track.count})
+                                const dim=root.vertical ? graph.height : graph.width
+                                if (dim<=0 || !lane.track.count) return
+                                const fraction=(root.vertical ? eventPoint.position.y : eventPoint.position.x)/dim
+                                const target=Math.max(0,Math.min(1,(graph.start+fraction*graph.span)/lane.track.count))
+                                studio.perform({id:lane.index,op:"seek",value:target})
                             }
                         }
                     }
@@ -116,7 +170,7 @@ ColumnLayout {
                         onClicked: studio.action(lane.index,1)
                     }
                 }
-                function refresh() { track=studio.state(index); graph.requestPaint() }
+                function refresh() { track=studio.state(index) }
             }
         }
     }

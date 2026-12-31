@@ -7,7 +7,9 @@
 #if !defined(Q_OS_ANDROID)
 #include <QProcess>
 #endif
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 
 namespace djfila {
@@ -121,18 +123,25 @@ PlaybackAvailability Media::fill(size_t index) {
   // Build peaks off the callback. Unseen regions stay empty.
   QString peaks=waveform();
   const size_t total=frames();
-  float low=0,mid=0;
-  for (size_t i=0;i<n && index*chunk+i<total;++i) {
-    float x=slot.pcm[2*i];
-    low+=0.028f*(x-low);
-    mid+=0.33f*(x-mid);
-    float a=std::abs(low),b=std::abs(mid-low),c=std::abs(x-mid);
-    int band=a>b && a>c ? 0 : (b>c ? 1 : 2);
-    int bin=(index*chunk+i)*peaks.size()/total;
-    int amp=int(std::min(15.f,std::abs(x)*22));
-    if (amp>((peaks.at(bin).unicode()-48)&15)) peaks[bin]=QChar(48+band*16+amp);
+  if (!peaks.isEmpty() && total>0) {
+    float low=0,mid=0;
+    const auto pSize=static_cast<std::uint64_t>(peaks.size());
+    for (size_t i=0;i<n && index*chunk+i<total;++i) {
+      const float l=slot.pcm[2*i], r=slot.pcm[2*i+1];
+      if (!std::isfinite(l) || !std::isfinite(r)) continue;
+      const float mono=0.5f*(l+r);
+      const float peak=std::max(std::abs(l),std::abs(r));
+      const float x=(std::abs(mono)<0.25f*peak) ? (std::abs(l)>=std::abs(r) ? l : r) : mono;
+      low+=0.028f*(x-low);
+      mid+=0.33f*(x-mid);
+      const float a=std::abs(low),b=std::abs(mid-low),c=std::abs(x-mid);
+      const int band=a>b && a>c ? 0 : (b>c ? 1 : 2);
+      const auto bin=std::min<qsizetype>(peaks.size()-1,static_cast<qsizetype>((static_cast<std::uint64_t>(index*chunk+i)*pSize)/static_cast<std::uint64_t>(total)));
+      const int amp=int(std::min(15.f,peak*22.f));
+      if (amp>((peaks.at(bin).unicode()-48)&15)) peaks[bin]=QChar(48+band*16+amp);
+    }
+    { std::lock_guard lock(waveMutex); wave=std::move(peaks); }
   }
-  { std::lock_guard lock(waveMutex); wave=std::move(peaks); }
   return PlaybackAvailability::Ready;
 }
 

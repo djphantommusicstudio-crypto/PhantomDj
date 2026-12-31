@@ -358,51 +358,75 @@ function buildPerformanceChrome() {
   if (swEl) mo.observe(swEl, { childList: true, characterData: true })
   syncIcons()
 
-  // Draw the central beat-phase alignment strip between Deck A & Deck B waveforms
-  function drawPhaseStrip(now) {
+  // Draw the central beat-phase alignment strip synced pixel-for-pixel with Deck A & Deck B waveforms
+  function drawPhaseStrip() {
     if (!phaseCanvas) return
     const w = phaseCanvas.clientWidth
     const h = phaseCanvas.clientHeight
     if (!w || !h) return
-    if (phaseCanvas.width !== w || phaseCanvas.height !== h) {
-      phaseCanvas.width = w
-      phaseCanvas.height = h
+    const dpr = Math.min(2, window.devicePixelRatio || 1)
+    const bw = Math.max(1, Math.round(w * dpr))
+    const bh = Math.max(1, Math.round(h * dpr))
+    if (phaseCanvas.width !== bw || phaseCanvas.height !== bh) {
+      phaseCanvas.width = bw
+      phaseCanvas.height = bh
     }
     const c = phaseCanvas.getContext('2d')
+    if (typeof c.setTransform === 'function') c.setTransform(dpr, 0, 0, dpr, 0, 0)
     c.clearRect(0, 0, w, h)
 
     // Subtle center baseline
     c.fillStyle = 'rgba(255,255,255,0.08)'
     c.fillRect(0, Math.floor(h / 2), w, 1)
 
-    const playA = $('#slot-a [data-act="play"]')?.classList.contains('playing')
-    const playB = $('#slot-b [data-act="play"]')?.classList.contains('playing')
-    const bpmA = parseFloat($('#slot-a .jog-bpm')?.textContent) || 0
-    const bpmB = parseFloat($('#slot-b .jog-bpm')?.textContent) || 0
+    const waveState = window.__phantomWaveState || []
     const synced = $('#slot-a [data-act="match"]')?.classList.contains('active') ||
                    $('#slot-b [data-act="match"]')?.classList.contains('active')
 
     const midX = w / 2
-    const drawTicks = (bpm, playing, isBottom, color) => {
-      const rate = bpm > 0 ? bpm / 60 : 0
-      const stepPx = 28
-      const phase = playing && rate > 0 ? ((now / 1000) * rate) % 1 : 0
-      const y = isBottom ? h * 0.56 : h * 0.12
+    const phaseErr = [null, null]
+    const drawDeckGrid = (idx, isBottom, color) => {
+      const s = waveState[idx]
+      if (!s || !(s.bpm > 0) || !(s.duration > 0) || !(s.rate > 0)) return
+      const zoom = Math.max(1, s.zoom || 1)
+      const windowSec = (12 * s.rate) / zoom
+      if (!(windowSec > 0)) return
+      const tStart = s.pos - windowSec / 2
+      const tEnd = s.pos + windowSec / 2
+      const beat = 60 / s.bpm
+      const offset = s.beatOffset || 0
+      const phase = (((s.pos - offset) / beat) % 1 + 1) % 1
+      phaseErr[idx] = phase > 0.5 ? phase - 1 : phase
+      const y = isBottom ? h * 0.56 : h * 0.10
       const barH = h * 0.34
-      for (let k = -8; k <= 8; k++) {
-        const x = midX + (k - phase) * stepPx
-        if (x < 0 || x > w) continue
-        const isDownbeat = ((k % 4) + 4) % 4 === 0
-        c.fillStyle = isDownbeat ? color : 'rgba(180,196,220,0.35)'
-        c.fillRect(Math.round(x), y, isDownbeat ? 2.5 : 1.5, barH)
+      const first = Math.ceil((tStart - offset) / beat)
+      for (let b = first; ; b++) {
+        const bt = offset + b * beat
+        if (bt > tEnd) break
+        if (bt < 0) continue
+        const x = ((bt - tStart) / windowSec) * w
+        if (x < -2 || x > w + 2) continue
+        const isDownbeat = ((b % 4) + 4) % 4 === 0
+        c.fillStyle = isDownbeat ? color : 'rgba(180,196,220,0.42)'
+        c.fillRect(Math.round(x - (isDownbeat ? 1.25 : 0.75)), y, isDownbeat ? 2.5 : 1.5, barH)
       }
     }
 
-    drawTicks(bpmA, playA, false, '#20d8ff')
-    drawTicks(bpmB, playB, true, '#ff982e')
+    drawDeckGrid(0, false, '#20d8ff')
+    drawDeckGrid(1, true, '#ff982e')
 
-    // Center phase-lock diamond
-    c.fillStyle = synced ? '#46e065' : '#ffffff'
+    let phaseLocked = Boolean(synced)
+    if (phaseErr[0] !== null && phaseErr[1] !== null) {
+      let delta = phaseErr[1] - phaseErr[0]
+      if (delta > 0.5) delta -= 1
+      else if (delta < -0.5) delta += 1
+      phaseLocked = Math.abs(delta) <= 0.12
+      c.fillStyle = phaseLocked ? 'rgba(70,224,101,0.28)' : 'rgba(255,181,46,0.20)'
+      c.fillRect(midX - (phaseLocked ? 12 : 7), 0, phaseLocked ? 24 : 14, h)
+    }
+
+    // Center phase-lock marker
+    c.fillStyle = phaseLocked ? '#46e065' : '#ffffff'
     c.fillRect(midX - 1.5, 0, 3, h)
   }
 
@@ -446,7 +470,7 @@ function buildPerformanceChrome() {
             if (segs[i].className !== cls) segs[i].className = cls
           }
         }
-        drawPhaseStrip(now)
+        drawPhaseStrip()
       }
     }
     requestAnimationFrame(tick)

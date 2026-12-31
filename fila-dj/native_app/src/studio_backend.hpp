@@ -67,6 +67,7 @@ public:
                    DevicePcm sampleFormat=DevicePcm::Float32,int transportFrames=0);
   bool setPair(int pair,int bus,float level);
   int channels() const { return outputAdapter_.channels(); }
+  int transportBufferFrames() const noexcept { return transportFrames_ ? transportFrames_ : blockFrames_; }
   int routeBus(int pair) const;
   float routeLevel(int pair) const;
   bool hasRoute(int bus) const;

@@ -14,6 +14,7 @@
 #include <QUrl>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 
 namespace djfila {
@@ -66,15 +67,19 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
     const int got = dec.read(qint64(framePos), buf.data(), 4096);
     if (got <= 0) break;
     for (int i = 0; i < got && framePos < frames; ++i, ++framePos) {
-      const float x = 0.5f * (buf[2 * i] + buf[2 * i + 1]);
-      if (!std::isfinite(x)) continue;
+      const float l = buf[2 * i], r = buf[2 * i + 1];
+      if (!std::isfinite(l) || !std::isfinite(r)) continue;
+      const float mono = 0.5f * (l + r);
+      const float peak = std::max(std::abs(l), std::abs(r));
+      const float x = (std::abs(mono) < 0.25f * peak) ? (std::abs(l) >= std::abs(r) ? l : r) : mono;
       low += 0.028f * (x - low);
       mid += 0.33f * (x - mid);
       const float a = std::abs(low), b = std::abs(mid - low), c = std::abs(x - mid);
       const int band = a > b && a > c ? 0 : (b > c ? 1 : 2);
-      const auto bin = std::min(bins - 1, framePos * bins / frames);
-      const int amp = int(std::min(15.f, std::abs(x) * 22.f));
-      if (amp > (detail.at(bin).unicode() & 15)) detail[bin] = QChar(48 + 16 * band + amp);
+      const auto bin = std::min<qsizetype>(static_cast<qsizetype>(bins - 1),
+          static_cast<qsizetype>((static_cast<std::uint64_t>(framePos) * static_cast<std::uint64_t>(bins)) / static_cast<std::uint64_t>(frames)));
+      const int amp = int(std::min(15.f, peak * 22.f));
+      if (amp > ((detail.at(bin).unicode() - 48) & 15)) detail[bin] = QChar(48 + 16 * band + amp);
     }
   }
   if (!cancel && framePos > 0) {
@@ -122,12 +127,13 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
       std::memcpy(&x,residual.constData()+pos,4);
       if (!std::isfinite(x)) continue;
       low+=0.1f*(x-low);
-      mid+=0.68f*(x-mid);
+      mid+=0.66f*(x-mid);
       float a=std::abs(low),b=std::abs(mid-low),c=std::abs(x-mid);
       int band=a>b && a>c ? 0 : (b>c ? 1 : 2);
-      auto bin=std::min(bins-1,n*4*bins/frames);
+      const auto bin=std::min<qsizetype>(static_cast<qsizetype>(bins-1),
+          static_cast<qsizetype>((static_cast<std::uint64_t>(n)*4ULL*static_cast<std::uint64_t>(bins))/static_cast<std::uint64_t>(frames)));
       int amp=int(std::min(15.f,std::abs(x)*22));
-      if (amp>(detail.at(bin).unicode()&15)) detail[bin]=QChar(48+16*band+amp);
+      if (amp>((detail.at(bin).unicode()-48)&15)) detail[bin]=QChar(48+16*band+amp);
     }
     residual.remove(0,pos);
   }
