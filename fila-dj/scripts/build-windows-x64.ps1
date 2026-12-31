@@ -251,9 +251,31 @@ try {
       }
       throw "PHANTOM.exe --check-startup failed with exit code $OffscreenExit."
     }
-    $StartupResult = "passed"
   } finally {
     $startup.Dispose()
+  }
+  # The traced offscreen gate must succeed. Also verify the actual Windows
+  # platform plugin without the temporary logging handler. Neither gate
+  # substitutes for the physical audio/MIDI acceptance test.
+  $env:QT_QPA_PLATFORM = "windows"
+  Remove-Item Env:\PHANTOM_STARTUP_TRACE,Env:\QT_DEBUG_PLUGINS -ErrorAction SilentlyContinue
+  $nativeStartup = Start-Process -FilePath (Join-Path $StageDir "PHANTOM.exe") `
+    -ArgumentList "--check-startup" -WorkingDirectory $StageDir -PassThru `
+    -RedirectStandardOutput (Join-Path $DistDir "PHANTOM-startup-native-stdout.txt") `
+    -RedirectStandardError (Join-Path $DistDir "PHANTOM-startup-native-stderr.txt")
+  try {
+    if (-not $nativeStartup.WaitForExit(120000)) {
+      $nativeStartup.Kill()
+      $nativeStartup.WaitForExit()
+      throw "PHANTOM.exe normal Windows startup exceeded 120 seconds."
+    }
+    if ($nativeStartup.ExitCode -ne 0) {
+      throw "PHANTOM.exe normal Windows startup exited $($nativeStartup.ExitCode)."
+    }
+    Write-Host "Both traced offscreen and native Windows platform startup checks exited 0."
+    $StartupResult = "passed"
+  } finally {
+    $nativeStartup.Dispose()
   }
 } finally {
   $env:PATH = $SavedPath

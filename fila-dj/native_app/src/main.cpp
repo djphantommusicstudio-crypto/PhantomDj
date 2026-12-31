@@ -21,10 +21,24 @@ int main(int argc, char* argv[]) {
     qInfo().noquote()<<destination;
     return 0;
   }
-  const bool traceStartup=std::getenv("PHANTOM_STARTUP_TRACE")!=nullptr;
-  if(traceStartup)qInstallMessageHandler([](QtMsgType,const QMessageLogContext&,const QString& text){
-      const auto bytes=text.toUtf8();phantomStartupTrace(bytes.constData());
-  });
+  // Qt can emit plugin-unload messages from DLL static destructors after
+  // main returns. Restore the prior handler before the executable's CRT
+  // teardown; the trace handler uses std::ofstream/locale and is no longer
+  // safe once that teardown begins (Windows CDB verified this crash path).
+  struct ScopedStartupMessageHandler {
+    const bool enabled = std::getenv("PHANTOM_STARTUP_TRACE") != nullptr;
+    QtMessageHandler previous = nullptr;
+    ScopedStartupMessageHandler() {
+      if (enabled) previous = qInstallMessageHandler(
+          [](QtMsgType, const QMessageLogContext&, const QString& text) {
+            const auto bytes = text.toUtf8();
+            phantomStartupTrace(bytes.constData());
+          });
+    }
+    ~ScopedStartupMessageHandler() {
+      if (enabled) qInstallMessageHandler(previous);
+    }
+  } traceHandler; // Declared before app: restored after all local teardown.
   phantomStartupTrace("main: before QGuiApplication");
   PhantomStartupTraceEnd appEnd{"main: QGuiApplication destroyed"};
   QGuiApplication app(argc, argv);
