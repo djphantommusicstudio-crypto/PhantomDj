@@ -1394,6 +1394,12 @@ Rectangle {
         }
         onRejected: studio.setPlatformPickerActive(false)
     }
+    FolderDialog {
+        id: musicFolderPicker
+        currentFolder: studio.musicFolder()
+        onAccepted: { studio.scanFolder(selectedFolder); studio.setPlatformPickerActive(false) }
+        onRejected: studio.setPlatformPickerActive(false)
+    }
     Popup {
         id: library
         objectName: "phantomLiveLibraryPopup"
@@ -1431,6 +1437,18 @@ Rectangle {
                     Keys.onEscapePressed: if(text.length > 0) text = ""; else library.close()
                 }
                 Key {
+                    visible: !liveView.remote
+                    Layout.preferredWidth: 96
+                    Layout.preferredHeight: 44
+                    text: studio.libraryScanning ? "Cancel scan" : (Qt.platform.os === "android" ? "Find music" : "Scan folder")
+                    enabled: studio.libraryScanning || !studio.concertMode
+                    onClicked: {
+                        if (studio.libraryScanning) studio.cancelLibraryScan()
+                        else if (Qt.platform.os === "android") studio.discoverMusic()
+                        else { studio.setPlatformPickerActive(true); musicFolderPicker.open() }
+                    }
+                }
+                Key {
                     visible: searchField.text.length > 0
                     Layout.preferredWidth: 40
                     Layout.preferredHeight: 44
@@ -1439,6 +1457,13 @@ Rectangle {
                 }
             }
             Timer { id: searchDelay; interval: 250; onTriggered: if (library.opened) library.refreshRows() }
+            Label {
+                visible: !liveView.remote && studio.libraryScanStatus.length > 0
+                Layout.fillWidth: true
+                text: studio.libraryScanStatus
+                wrapMode: Text.Wrap
+                color: "#99acc4"
+            }
             Label {
                 visible: liveView.remote && !liveView.libraryAllowed
                 text: "Host library unavailable"

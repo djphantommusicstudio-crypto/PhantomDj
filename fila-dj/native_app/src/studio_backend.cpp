@@ -1,6 +1,7 @@
 #include <QTimer>
 #include <chrono>
 #include "android_saf.hpp"
+#include "local_music_discovery.hpp"
 #include "audio_device_policy.hpp"
 #include "mic_input_adapter.hpp"
 #include "track_profile.hpp"
@@ -23,6 +24,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QUrl>
 
 #include <algorithm>
@@ -298,7 +300,15 @@ StudioBackend::StudioBackend(QObject* parent)
     if (sqlite3_prepare_v2(catalog_,"SELECT data FROM library_v1 ORDER BY path",-1,&stmt,nullptr)==SQLITE_OK) {
       while (sqlite3_step(stmt)==SQLITE_ROW) {
         auto entry=QJsonDocument::fromJson(reinterpret_cast<const char*>(sqlite3_column_text(stmt,0))).toVariant().toMap();
-        entry["exists"]=QFileInfo::exists(entry["path"].toString());
+        const QString storedPath=entry["path"].toString();
+        const bool localCopy=QFileInfo(entry.value("localCopy").toString()).isFile();
+        const bool discovered=entry.value("sourceKind").toString()==QLatin1String("mediastore") &&
+            isMusicSourceUri(entry.value("sourceUri").toString());
+        // Do not block startup querying each provider item. A fresh scan or
+        // explicit deck load validates the live URI. Permission loss is not deletion.
+        entry["exists"]=localCopy || (discovered
+            ? musicPermissionState()==1 && entry.value("exists",true).toBool()
+            : QFileInfo::exists(storedPath));
         library_.append(entry);
       }
     }
@@ -506,6 +516,8 @@ StudioBackend::~StudioBackend() {
   PlatformAudioSession::abandonAudioFocus();
   if (audioSink_) audioSink_->stop();
   audioIo_.stopStream();
+  ++libraryScanGeneration_;
+  cancelAndroidMusicScan();
   pauseIndex_=true; indexer_.clear(); indexer_.waitForDone();
   pool_.clear(); pool_.waitForDone();
   sqlite3_close(catalog_);
@@ -676,114 +688,6 @@ void StudioBackend::setCurve(int idx) {
   emit changed();
 }
 
-void StudioBackend::scanFolder(const QUrl& url) {
-  if (!url.isLocalFile() || !QDir(url.toLocalFile()).exists() || pauseIndex_) {
-    emit problem("Indexing needs a local folder, no active recording and stable audio outside Concert Mode.");
-    return;
-  }
-  const auto existingSnapshot = library_;
-  const auto dbPath = QString::fromStdString(databaseFile());
-  indexer_.start([this, root = url.toLocalFile(), existingSnapshot, dbPath] {
-    QHash<QString, QVariantMap> byPath;
-    for (const auto& row : existingSnapshot) {
-      auto entry = row.toMap();
-      byPath.insert(entry["path"].toString(), entry);
-    }
-
-    QDirIterator it(root,{"*.mp3","*.wav","*.flac","*.aac","*.m4a","*.ogg","*.opus","*.aif","*.aiff"},
-                    QDir::Files|QDir::Readable,QDirIterator::Subdirectories);
-    QSet<QString> paths;
-    QVariantList mergedWrites;
-    while (!pauseIndex_ && it.hasNext()) {
-      QFileInfo file(it.next());
-      auto path=file.canonicalFilePath();
-      if (path.isEmpty() || paths.contains(path)) continue;
-      paths.insert(path);
-      auto signature=QString::number(file.size())+"-"+QString::number(file.lastModified().toMSecsSinceEpoch());
-      if (byPath.contains(path) && byPath.value(path)["indexSignature"].toString()==signature) continue;
-      auto info=Media::probe(path);
-      auto entry=info.value("tags").toMap();
-      entry["path"]=path;
-      entry["name"]=entry.value("title",file.fileName());
-      entry["indexSignature"]=signature;
-      entry["exists"]=true;
-      entry["status"]=info.isEmpty() ? "Unreadable media" : "Unanalyzed";
-      if (byPath.contains(path)) {
-        auto prior=byPath.value(path);
-        if (prior.contains("bpm") && entry["status"]=="Unanalyzed") entry.remove("status");
-        for (auto field:{"title","artist","genre","album"}) prior.remove(field);
-        prior.insert(entry);
-        entry=prior;
-      } else {
-        entry["favorite"]=false;
-      }
-      byPath.insert(path,entry);
-      mergedWrites.append(entry);
-    }
-    if (pauseIndex_) return;
-
-    // Perform SQLite batch transaction on the background indexer thread (WAL mode)
-    // so large folder scans never block the Qt UI thread.
-    bool dbOk = true;
-    if (!mergedWrites.isEmpty()) {
-      sqlite3* workerDb{};
-      if (sqlite3_open(dbPath.toUtf8(), &workerDb)==SQLITE_OK) {
-        sqlite3_busy_timeout(workerDb, 1500);
-        sqlite3_exec(workerDb, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nullptr, nullptr, nullptr);
-        dbOk = sqlite3_exec(workerDb, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr)==SQLITE_OK;
-        sqlite3_stmt* stmt{};
-        if (dbOk) {
-          dbOk = sqlite3_prepare_v2(workerDb, "INSERT OR REPLACE INTO library_v1 VALUES(?,?)", -1, &stmt, nullptr)==SQLITE_OK;
-        }
-        if (dbOk) {
-          for (const auto& item : mergedWrites) {
-            if (pauseIndex_) { dbOk = false; break; }
-            auto entry = item.toMap();
-            sqlite3_reset(stmt);
-            sqlite3_clear_bindings(stmt);
-            sqlite3_bind_text(stmt, 1, entry["path"].toString().toUtf8(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(stmt, 2, QJsonDocument::fromVariant(entry).toJson(QJsonDocument::Compact), -1, SQLITE_TRANSIENT);
-            if (sqlite3_step(stmt)!=SQLITE_DONE) { dbOk = false; break; }
-          }
-        }
-        sqlite3_finalize(stmt);
-        if (dbOk) dbOk = sqlite3_exec(workerDb, "COMMIT", nullptr, nullptr, nullptr)==SQLITE_OK;
-        if (!dbOk) sqlite3_exec(workerDb, "ROLLBACK", nullptr, nullptr, nullptr);
-        sqlite3_close(workerDb);
-      } else {
-        dbOk = false;
-      }
-    }
-    if (pauseIndex_) return;
-
-    QMetaObject::invokeMethod(this,[this,paths,root,mergedWrites,dbOk] {
-      if (pauseIndex_) return;
-      if (!dbOk) {
-        emit problem("Index write failed. Scan again when storage is available.");
-        return;
-      }
-      const QDir folder(root);
-      QHash<QString,int> positions;
-      for (int i=0;i<library_.size();++i) {
-        auto entry=library_[i].toMap();
-        auto path=entry["path"].toString();
-        positions.insert(path,i);
-        const auto relative=folder.relativeFilePath(path);
-        if (relative.startsWith("../") || QDir::isAbsolutePath(relative)) continue;
-        entry["exists"]=paths.contains(path);
-        library_[i]=entry;
-      }
-      for (const auto& item:mergedWrites) {
-        auto entry=item.toMap();
-        auto path=entry["path"].toString();
-        if (positions.contains(path)) library_[positions.value(path)]=entry;
-        else library_.append(entry);
-      }
-      emit catalogChanged();
-    },Qt::QueuedConnection);
-  });
-}
-
 QVariantList StudioBackend::libraryEntries() const {
   return library_;
 }
@@ -912,13 +816,28 @@ void StudioBackend::saveCues(int id,const RealtimeDeckSnapshot* stateOverride) {
 }
 
 bool StudioBackend::openTrack(int id, const QString& file) {
+  return openTrackInternal(id,file,false);
+}
+
+bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitImport) {
   if (id<0 || id>=4 || linkClientRequested_ || link_.status().value("role") == QLatin1String("client")) return false;
   if (recoveryRestoring_ && !recoveryOpening_) cancelRecoveryRestore();
-  const bool safImport = PlatformAudioSession::isAndroidPlatform() && file.startsWith(QLatin1String("content://"));
+  QVariantMap previous;
+  for (const auto& item:library_) {
+    const auto row=item.toMap();
+    if (row.value("path").toString()==file) { previous=row;break; }
+  }
+  const bool android=PlatformAudioSession::isAndroidPlatform();
+  const QString localCopy=previous.value("localCopy").toString();
+  const bool usePrivateCopy=!explicitImport && android && QFileInfo(localCopy).isFile();
+  const bool discovered=!explicitImport && android && !usePrivateCopy &&
+      previous.value("sourceKind").toString()==QLatin1String("mediastore") &&
+      isMusicSourceUri(previous.value("sourceUri").toString());
+  const QString requestedSource=usePrivateCopy ? localCopy :
+      (discovered ? previous.value("sourceUri").toString() : file);
+  const bool safImport=android && requestedSource.startsWith(QLatin1String("content://"));
   QString displayName, resolveError;
-  // Desktop paths retain their synchronous existence check. Android document
-  // provider I/O and copying may take seconds and must run off the UI thread.
-  const QString resolved = safImport ? QString() : resolveMediaSourcePath(file, displayName, resolveError);
+  const QString resolved=safImport ? QString() : resolveMediaSourcePath(requestedSource,displayName,resolveError);
   if (!safImport && resolved.isEmpty()) {
     for (auto& row:library_) {
       auto entry=row.toMap();
@@ -931,41 +850,97 @@ bool StudioBackend::openTrack(int id, const QString& file) {
     emit problem(resolveError.isEmpty() ? ("Local file unavailable: "+file) : resolveError);
     return false;
   }
+  const auto librarySnapshot=library_;
   if (previewDeck_ == id) stopTransitionPreview();
   if (automix_ && !mixInternalLoad_ && id<2) endAutomix("Manual track load");
   auto gen=++generation_[id];
-  pool_.start([this,id,file,resolved,displayName,safImport,gen]() mutable {
-    // Superseded jobs must not allocate a Media (three ~3 MB PCM windows),
-    // copy a SAF document, or schedule an analysis callback.
+  pool_.start([this,id,file,requestedSource,resolved,displayName,safImport,discovered,usePrivateCopy,
+               previous,librarySnapshot,gen]() mutable {
+    // Superseded jobs must not allocate decoder windows or copy a document.
     if (gen != generation_[id].load()) return;
-    QString importError;
-    const QString path = safImport ? resolveMediaSourcePath(file, displayName, importError) : resolved;
+    QString importError, sourceIdentity, catalogPath;
+    QVariantMap sourceInfo;
+    std::shared_ptr<QTemporaryDir> playbackSnapshot;
+    QString path=resolved;
+    if (discovered) {
+      sourceInfo=androidMusicTrackInfo(requestedSource);
+      if (sourceInfo.isEmpty()) {
+        importError=QStringLiteral("Track unavailable or music access revoked. Refresh Find music.");
+      } else {
+        sourceIdentity=sourceInfo.value("sourceIdentity").toString();
+        displayName=sourceInfo.value("sourceDisplayName").toString();
+        catalogPath=file;
+        const QString cacheRoot=QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+        const QString cache=QDir(cacheRoot).filePath("music-playback");
+        if (!cacheRoot.isEmpty() && QDir().mkpath(cache))
+          playbackSnapshot=std::make_shared<QTemporaryDir>(QDir(cache).filePath("track-XXXXXX"));
+        if (playbackSnapshot) path=copyDiscoveredMusic(requestedSource,displayName,*playbackSnapshot,
+             [this,id,gen]{ return gen!=generation_[id].load(); },importError);
+        if (path.isEmpty() && importError.isEmpty())
+          importError=QStringLiteral("Unable to prepare a local playback snapshot.");
+      }
+    } else if (safImport) {
+      sourceIdentity=canonicalMusicUri(requestedSource);
+      path=resolveMediaSourcePath(requestedSource,displayName,importError);
+      // A manually imported MediaStore document shares the same library key as
+      // discovery, but retains its durable copy and does not require broad
+      // audio permission to reopen the copied file.
+      if (isMusicSourceUri(sourceIdentity)) catalogPath=sourceIdentity;
+      for (const auto& item:librarySnapshot) {
+        const auto row=item.toMap();
+        if (row.value("path").toString()==file ||
+            row.value("sourceUri").toString()==requestedSource ||
+            (!sourceIdentity.isEmpty() && row.value("sourceIdentity").toString()==sourceIdentity)) {
+          catalogPath=row.value("path").toString();break;
+        }
+      }
+    } else if (usePrivateCopy) {
+      catalogPath=file;
+      sourceIdentity=previous.value("sourceIdentity").toString();
+      displayName=previous.value("sourceDisplayName",displayName).toString();
+    }
+    if (catalogPath.isEmpty()) catalogPath=path;
     if (gen != generation_[id].load()) return;
     if (path.isEmpty()) {
-      QMetaObject::invokeMethod(this,[this,id,gen,importError] {
+      QMetaObject::invokeMethod(this,[this,id,gen,file,sourceUnavailable=discovered && sourceInfo.isEmpty(),importError] {
         if (gen!=generation_[id]) return;
+        if (sourceUnavailable) {
+          for (auto& item:library_) {
+            auto row=item.toMap();
+            if (row.value("path").toString()!=file) continue;
+            // Availability is not deletion. Preserve all playlists and cues.
+            row["exists"]=false;
+            if (saveEntry(row)) item=row;
+            emit catalogChanged();break;
+          }
+        }
         if (mixLoading_==id) endAutomix("Queued track unavailable");
         recoveryLoaded(id,gen,false);
         emit problem(importError.isEmpty() ? QStringLiteral("Cannot import the selected audio document.") : importError);
       },Qt::QueuedConnection);
       return;
     }
-    auto src=std::make_shared<Media>(path);
+    // Keep the ephemeral file alive through native playback and any queued
+    // overview work; after the last Media reference leaves, QTemporaryDir
+    // deletes it. Explicit imports use the previous durable SAF store.
+    auto src=std::shared_ptr<Media>(new Media(path),[playbackSnapshot](Media* media){delete media;});
     bool ok=src->prepare();
     if (gen != generation_[id].load()) return;
     SmartAnalysisResult analysis;
     if (ok) {
       QFileInfo fi(path);
-      auto sig=QString("preview8-%1-%2").arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch());
-      analysis=smart_.analyzeSync(src->left,src->right,48000,path.toStdString(),displayName.toStdString(),sig.toStdString(),false,src->frames()/48000.);
+      const QString sig=discovered ? QStringLiteral("preview8-")+sourceInfo.value("indexSignature").toString()
+          : QString("preview8-%1-%2").arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch());
+      analysis=smart_.analyzeSync(src->left,src->right,48000,catalogPath.toStdString(),displayName.toStdString(),sig.toStdString(),false,src->frames()/48000.);
     }
     if (gen != generation_[id].load()) return;
-    QMetaObject::invokeMethod(this,[this,id,src,gen,ok,analysis,path,displayName,safImport,file] {
+    QMetaObject::invokeMethod(this,[this,id,src,gen,ok,analysis,path,catalogPath,displayName,safImport,
+                                      requestedSource,sourceIdentity,sourceInfo,discovered] {
       if (gen!=generation_[id] || linkClientRequested_ || link_.status().value("role") == QLatin1String("client")) return;
       if (!ok && mixLoading_==id) endAutomix("Queued track unavailable");
       if (!ok) { recoveryLoaded(id,gen,false); emit problem("Decode failed. Check file and local FFmpeg tools: "+path); return; }
       auto& meta=deckMeta_[id];
-      meta.path=path;
+      meta.path=catalogPath;
       meta.name=src->tags.value("title").toString().trimmed();
       if (meta.name.isEmpty()) meta.name=displayName;
       if (meta.name.isEmpty()) meta.name=QFileInfo(path).fileName();
@@ -981,10 +956,15 @@ bool StudioBackend::openTrack(int id, const QString& file) {
       src->start();
       auto entry=src->tags;
       entry["name"]=meta.name;
-      entry["path"]=path;
+      entry["path"]=catalogPath;
+      entry["duration"]=src->frames()/48000.0;
       if (safImport) {
-        entry["sourceUri"]=file;
+        entry["sourceUri"]=requestedSource;
         entry["sourceDisplayName"]=displayName;
+        entry["sourceIdentity"]=sourceIdentity;
+        entry["sourceKind"]=discovered ? QStringLiteral("mediastore") : QStringLiteral("imported");
+        if (discovered) entry["indexSignature"]=sourceInfo.value("indexSignature");
+        else if (catalogPath!=path) entry["localCopy"]=path;
       }
       entry["bpm"]=analysis.bpm;
       entry["energy"]=analysis.energy;
@@ -995,15 +975,17 @@ bool StudioBackend::openTrack(int id, const QString& file) {
       entry["status"]=analysis.manualOverride ? "Manual grid" : "Estimated from opening window";
       for (int i=0;i<library_.size();++i) {
         auto prior=library_[i].toMap();
-        if (prior["path"]!=path) continue;
+        if (prior["path"]!=catalogPath) continue;
         entry["favorite"]=prior["favorite"];
         if (src->tags.value("title").toString().trimmed().isEmpty() &&
             !prior.value("sourceDisplayName").toString().isEmpty()) {
           meta.name=prior.value("sourceDisplayName").toString();
           entry["name"]=meta.name;
         }
-        for (auto field:{"indexSignature","cues","loopStart","loopEnd","loopEnabled","rating","lastPlayed","plays","playlist","sourceUri","sourceDisplayName"})
+        for (auto field:{"cues","loopStart","loopEnd","loopEnabled","rating","lastPlayed","plays","playlist"})
           if (prior.contains(field)) entry[field]=prior[field];
+        for (auto field:{"indexSignature","sourceUri","sourceDisplayName","sourceIdentity","sourceKind","localCopy"})
+          if (!entry.contains(field) && prior.contains(field)) entry[field]=prior[field];
         double start=entry.value("loopStart").toDouble(), end=entry.value("loopEnd").toDouble();
         if (entry.value("loopEnabled").toBool() && start>=0 && end>start && end<=src->frames())
           submitControl({AudioControlOp::LoopSet,id,start,end,0,0,true});
@@ -1018,12 +1000,12 @@ bool StudioBackend::openTrack(int id, const QString& file) {
       meta.smallWave.clear();
       meta.profile.clear();
       meta.cover.clear();
-      if (!pauseIndex_) indexer_.start([this,path,id,gen,frames=src->frames()] {
+      if (!pauseIndex_) indexer_.start([this,path,catalogPath,src,id,gen,frames=src->frames()] {
         if (gen != generation_[id].load()) return;
         auto wave=Overview::compute(path,frames,pauseIndex_);
         if (gen != generation_[id].load()) return;
         wave.profile=trackProfile(wave.detail,frames/48000.);
-        QMetaObject::invokeMethod(this,[this,path,id,gen,wave] {
+        QMetaObject::invokeMethod(this,[this,catalogPath,id,gen,wave] {
           if (generation_[id]!=gen) return;
           auto& meta=deckMeta_[id];
           meta.waveSummary=wave.detail;
@@ -1034,7 +1016,7 @@ bool StudioBackend::openTrack(int id, const QString& file) {
           if (!wave.cover.isEmpty()) {
             for (auto& row:library_) {
               auto map=row.toMap();
-              if (map["path"]!=path) continue;
+              if (map["path"]!=catalogPath) continue;
               map["cover"]=wave.cover;
               row=map;
               saveEntry(map);
@@ -1056,7 +1038,7 @@ bool StudioBackend::openTrack(int id, const QString& file) {
 }
 
 bool StudioBackend::load(int deckIdx, const QUrl& url) {
-  return openTrack(deckIdx, url.isLocalFile() ? url.toLocalFile() : url.toString(QUrl::FullyEncoded));
+  return openTrackInternal(deckIdx, url.isLocalFile() ? url.toLocalFile() : url.toString(QUrl::FullyEncoded), true);
 }
 
 bool StudioBackend::loadDemoTracks() {
@@ -2182,9 +2164,15 @@ QVariantList StudioBackend::smartRecommendations(int deckIdx) {
   for (const auto& r : recs) {
     const QString path = QString::fromStdString(r.track.trackId);
     if (dismissedRecs_.contains(path) || loadedPaths.contains(path)) continue;
-    const QFileInfo media(path);
-    if (!media.isFile()) continue;
-    const QString signature=QString("preview8-%1-%2").arg(media.size()).arg(media.lastModified().toMSecsSinceEpoch());
+    QVariantMap indexed;
+    for (const auto& item:library_) if(item.toMap().value("path").toString()==path) { indexed=item.toMap();break; }
+    const bool discovered=indexed.value("sourceKind").toString()==QLatin1String("mediastore") &&
+        indexed.value("exists",false).toBool();
+    const QString copy=indexed.value("localCopy").toString();
+    const QFileInfo media(QFileInfo(copy).isFile()?copy:path);
+    if (!discovered && !media.isFile()) continue;
+    const QString signature=discovered ? QStringLiteral("preview8-")+indexed.value("indexSignature").toString()
+        : QString("preview8-%1-%2").arg(media.size()).arg(media.lastModified().toMSecsSinceEpoch());
     if (QString::fromStdString(r.track.signature)!=signature) continue;
     QVariantMap m;
     m[QStringLiteral("path")] = path;
@@ -2205,7 +2193,9 @@ QVariantList StudioBackend::smartRecommendations(int deckIdx) {
       if (out.size() >= 3) break;
       const auto e = row.toMap();
       const QString p = e.value("path").toString();
-      if (p.isEmpty() || !e.value("exists", true).toBool() || !QFileInfo(p).isFile() || loadedPaths.contains(p) ||
+      const bool available=e.value("sourceKind").toString()==QLatin1String("mediastore") ||
+          QFileInfo(e.value("localCopy").toString()).isFile() || QFileInfo(p).isFile();
+      if (p.isEmpty() || !e.value("exists", true).toBool() || !available || loadedPaths.contains(p) ||
           dismissedRecs_.contains(p) || used.contains(p)) continue;
       const double bpm = e.value("bpm").toDouble();
       const double diff = (active.bpm > 0 && bpm > 0) ? std::abs(bpm - active.bpm) : 0.0;

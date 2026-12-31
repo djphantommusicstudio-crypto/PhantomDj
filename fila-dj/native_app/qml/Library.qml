@@ -81,6 +81,7 @@ Drawer {
     }
     FolderDialog {
         id: folder
+        currentFolder: studio.musicFolder()
         onAccepted: { studio.scanFolder(selectedFolder); studio.setPlatformPickerActive(false) }
         onRejected: studio.setPlatformPickerActive(false)
     }
@@ -90,8 +91,29 @@ Drawer {
         anchors.margins: 12
         RowLayout {
             Label { text: "Local library"; color: "#20d8ff"; font.bold: true; Layout.fillWidth: true }
-            Button { text: "Scan folder"; visible: Qt.platform.os !== "android"; enabled: !studio.concertMode; onClicked: { studio.setPlatformPickerActive(true); folder.open() } }
+            Button {
+                text: studio.libraryScanning ? "Cancel scan" : (Qt.platform.os === "android" ? "Find music" : "Scan folder")
+                enabled: studio.libraryScanning || !studio.concertMode
+                onClicked: {
+                    if (studio.libraryScanning) studio.cancelLibraryScan()
+                    else if (Qt.platform.os === "android") studio.discoverMusic()
+                    else { studio.setPlatformPickerActive(true); folder.open() }
+                }
+            }
+            Button {
+                text: "Rescan"
+                visible: Qt.platform.os !== "android" && studio.libraryHasRoots && !studio.libraryScanning
+                enabled: !studio.concertMode
+                onClicked: studio.rescanMusic()
+            }
             Button { text: "Close"; onClicked: drawer.close() }
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: studio.libraryScanStatus.length > 0
+            text: studio.libraryScanStatus
+            wrapMode: Text.Wrap
+            color: "#99acc4"
         }
         RowLayout {
             Layout.fillWidth: true
@@ -201,9 +223,11 @@ Drawer {
                     }
                 }
                 Button {
-                    text: modelData && modelData.exists ? "Load" : "Locate"
+                    text: modelData && modelData.exists ? "Load" :
+                          (modelData && modelData.sourceKind === "mediastore" ? "Refresh" : "Locate")
                     onClicked: if (modelData && modelData.path) {
-                        if (!modelData.exists) {
+                        if (!modelData.exists && modelData.sourceKind === "mediastore") studio.discoverMusic()
+                        else if (!modelData.exists) {
                             replacement.oldPath=modelData.path
                             studio.setPlatformPickerActive(true)
                             replacement.open()

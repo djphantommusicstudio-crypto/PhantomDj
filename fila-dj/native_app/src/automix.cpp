@@ -35,8 +35,12 @@ bool StudioBackend::startPlaylistMix(const QVariantList& rows) {
   QStringList paths;
   QSet<QString> seen;
   for (const auto& row:rows) {
-    auto path=row.toMap().value("path").toString();
-    if (path.isEmpty() || seen.contains(path) || !QFileInfo(path).isFile()) continue;
+    const auto entry=row.toMap();
+    auto path=entry.value("path").toString();
+    const bool available=(entry.value("sourceKind").toString()==QLatin1String("mediastore") && entry.value("exists",false).toBool()) ||
+        QFileInfo(entry.value("localCopy").toString()).isFile() ||
+        (!path.startsWith("content://") && QFileInfo(path).isFile());
+    if (path.isEmpty() || seen.contains(path) || !available) continue;
     paths.append(path);
     seen.insert(path);
   }

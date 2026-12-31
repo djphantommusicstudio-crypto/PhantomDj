@@ -588,6 +588,105 @@ private slots:
     QVERIFY(!next.pending());
   }
 
+  void testMusicDiscoveryRescanCancelAndDirectLoad() {
+    QTemporaryDir selected,outside;
+    QVERIFY(selected.isValid() && outside.isValid());
+    QVERIFY(QDir(selected.path()).mkpath("nested"));
+    const QString a=selected.filePath("Alpha.wav"), b=selected.filePath("nested/Beta.WAV");
+    const QString extra=outside.filePath("NotSelected.wav");
+    const auto fixture=[](const QString& path,int seconds,int hz) {
+      return QProcess::execute("ffmpeg",{"-nostdin","-v","error","-y","-f","lavfi","-i",
+          QString("sine=frequency=%1:duration=%2:sample_rate=48000").arg(hz).arg(seconds),
+          "-f","wav",path})==0;
+    };
+    QVERIFY(fixture(a,2,220)); QVERIFY(fixture(b,3,330)); QVERIFY(fixture(extra,2,440));
+    QFile unrelated(selected.filePath("notes.txt"));
+    QVERIFY(unrelated.open(QIODevice::WriteOnly)); unrelated.write("not audio"); unrelated.close();
+    auto studio=std::make_unique<djfila::StudioBackend>();
+    studio->settings_.remove("library/discoveryRoots");
+    auto find=[&](const QString& path) {
+      for (const auto& item:studio->libraryEntries()) {
+        auto row=item.toMap();
+        if (row.value("path").toString()==QFileInfo(path).canonicalFilePath() ||
+            row.value("path").toString()==path) return row;
+      }
+      return QVariantMap{};
+    };
+    studio->scanFolder(QUrl::fromLocalFile(selected.path()));
+    QTRY_VERIFY_WITH_TIMEOUT(!studio->libraryScanning(),15000);
+    QCOMPARE(studio->libraryEntries().size(),2);
+    QVERIFY(find(extra).isEmpty());
+    QVERIFY(!find(a).contains("bpm")); // Metadata scan never invents BPM.
+    QVERIFY(studio->libraryHasRoots());
+    studio->toggleFavorite(QFileInfo(a).canonicalFilePath());
+    studio->updateTrack(QFileInfo(a).canonicalFilePath(),"playlist","Fixture playlist");
+    studio->updateTrack(QFileInfo(a).canonicalFilePath(),"rating",4);
+    const QString oldSignature=find(a).value("indexSignature").toString();
+    QVERIFY(fixture(a,4,220));
+    studio->rescanMusic();
+    QTRY_VERIFY_WITH_TIMEOUT(!studio->libraryScanning(),15000);
+    QCOMPARE(studio->libraryEntries().size(),2);
+    QVERIFY(find(a).value("indexSignature").toString()!=oldSignature);
+    QVERIFY(find(a).value("favorite").toBool());
+    QCOMPARE(find(a).value("rating").toInt(),4);
+    QCOMPARE(find(a).value("playlist").toString(),QString("Fixture playlist"));
+    studio->scanFolder(QUrl::fromLocalFile(outside.path()));
+    studio->cancelLibraryScan();
+    QTest::qWait(200);
+    QVERIFY(!studio->libraryScanning());
+    QVERIFY(find(extra).isEmpty());
+    // Cancelled scope is remembered (it was explicitly chosen), but does not
+    // appear until the next complete scan.
+    studio->settings_.setValue("library/discoveryRoots",QStringList{selected.path()});
+    QSignalSpy loaded(studio.get(),&djfila::StudioBackend::loaded);
+    QVERIFY(studio->openTrack(0,find(a).value("path").toString()));
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),1,15000);
+    QVERIFY(studio->openTrack(1,find(b).value("path").toString()));
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),2,15000);
+    QCOMPARE(studio->state(0).value("count").toLongLong(),192000LL);
+    QCOMPARE(studio->state(1).value("count").toLongLong(),144000LL);
+    // Closing the deck/source before deleting avoids Windows open-file locks.
+    const QString bCanonical=QFileInfo(b).canonicalFilePath();
+    studio.reset();
+    QVERIFY(QFile::remove(b));
+    studio=std::make_unique<djfila::StudioBackend>();
+    studio->rescanMusic();
+    QTRY_VERIFY_WITH_TIMEOUT(!studio->libraryScanning(),15000);
+    QCOMPARE(studio->libraryEntries().size(),2);
+    QVERIFY(!find(bCanonical).isEmpty());
+    QVERIFY(!find(bCanonical).value("exists").toBool());
+    QVERIFY(find(a).value("favorite").toBool());
+    studio->settings_.remove("library/discoveryRoots");
+  }
+
+  void testDiscoveredUriMetadataMergePreservesUserData() {
+    auto studio=std::make_unique<djfila::StudioBackend>();
+    const QString uri="content://media/external_primary/audio/media/42";
+    const unsigned token=++studio->libraryScanGeneration_;
+    studio->libraryScanning_=true;
+    QVariantMap source{{"path",uri},{"sourceUri",uri},{"sourceIdentity",uri},
+      {"sourceKind","mediastore"},{"name","Discovered fixture"},{"exists",true},
+      {"status","Unanalyzed"},{"indexSignature","media-1"}};
+    studio->applyLibraryScanBatch(token,{source});
+    QCOMPARE(studio->libraryEntries().size(),1);
+    studio->toggleFavorite(uri);
+    studio->updateTrack(uri,"playlist","Keep this playlist");
+    studio->updateTrack(uri,"rating",5);
+    source["indexSignature"]="media-2";
+    source["name"]="Updated fixture";
+    studio->applyLibraryScanBatch(token,{source});
+    QCOMPARE(studio->libraryEntries().size(),1);
+    const auto row=studio->libraryEntries().first().toMap();
+    QCOMPARE(row.value("name").toString(),QString("Updated fixture"));
+    QVERIFY(row.value("favorite").toBool());
+    QCOMPARE(row.value("playlist").toString(),QString("Keep this playlist"));
+    QCOMPARE(row.value("rating").toInt(),5);
+    QVERIFY(!row.contains("bpm"));
+    studio->finishLibraryScan(token,{},true,{},QString("Permission denied; scan incomplete."));
+    QCOMPARE(studio->libraryEntries().size(),1);
+    QVERIFY(studio->libraryEntries().first().toMap().value("exists").toBool());
+  }
+
   void testLocalMediaAndCatalog() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

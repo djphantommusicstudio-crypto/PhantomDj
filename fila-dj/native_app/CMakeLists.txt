@@ -86,6 +86,8 @@ add_library(djfila_backend STATIC
   src/threaded_audio_sink.cpp
   src/android_saf.hpp
   src/android_saf.cpp
+  src/local_music_discovery.cpp
+  src/library_scan.cpp
   src/update_verifier.hpp
   src/update_verifier.cpp
   src/phantom_link.hpp

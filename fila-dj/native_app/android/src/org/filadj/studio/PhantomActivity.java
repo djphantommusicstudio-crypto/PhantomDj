@@ -18,6 +18,11 @@ public final class PhantomActivity extends QtActivity {
         super.onCreate(savedInstanceState);
     }
 
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        MusicDiscovery.permissionResult(requestCode);
+    }
+
     @Override protected void onDestroy() {
         if (current.get() == this) current = new WeakReference<>(null);
         super.onDestroy();

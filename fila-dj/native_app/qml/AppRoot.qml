@@ -275,6 +275,7 @@ ApplicationWindow {
         }
         FolderDialog {
             id: importFolder
+            currentFolder: studio.musicFolder()
             onAccepted: { studio.scanFolder(selectedFolder); studio.setPlatformPickerActive(false) }
             onRejected: studio.setPlatformPickerActive(false)
         }
@@ -286,7 +287,15 @@ ApplicationWindow {
                 Item { Layout.fillWidth: true }
                 ComboBox { id: deckSelect; model:["Deck A","Deck B"]; Layout.preferredWidth: 88 }
                 Button { text:"Import"; onClicked:{ studio.setPlatformPickerActive(true); importFile.open() } }
-                Button { text:"Scan folder"; visible: !appWindow.phone && panel.width >= 760; enabled: !studio.concertMode; onClicked:{ studio.setPlatformPickerActive(true); importFolder.open() } }
+                Button {
+                    text: studio.libraryScanning ? "Cancel scan" : "Scan folder"
+                    visible: !appWindow.phone && panel.width >= 680
+                    enabled: studio.libraryScanning || !studio.concertMode
+                    onClicked: {
+                        if (studio.libraryScanning) studio.cancelLibraryScan()
+                        else { studio.setPlatformPickerActive(true); importFolder.open() }
+                    }
+                }
                 Button { text:"Close"; onClicked:panel.closeRequested() }
             }
             RowLayout {
@@ -304,12 +313,35 @@ ApplicationWindow {
                         studio.openTrack(deckSelect.currentIndex, tracks.currentItem.modelData.path)
                 }
                 Button {
+                    visible: Qt.platform.os === "android" || (!appWindow.phone && panel.width < 680)
+                    text: studio.libraryScanning ? "Cancel scan" : (Qt.platform.os === "android" ? "Find music" : "Scan folder")
+                    enabled: studio.libraryScanning || !studio.concertMode
+                    onClicked: {
+                        if (studio.libraryScanning) studio.cancelLibraryScan()
+                        else if (Qt.platform.os === "android") studio.discoverMusic()
+                        else { studio.setPlatformPickerActive(true); importFolder.open() }
+                    }
+                }
+                Button {
+                    text: "Rescan"
+                    visible: Qt.platform.os !== "android" && studio.libraryHasRoots && !studio.libraryScanning && panel.width >= 680
+                    enabled: !studio.concertMode
+                    onClicked: studio.rescanMusic()
+                }
+                Button {
                     visible: filter.text.length > 0
                     text: "✕"
                     Layout.preferredWidth: 34
                     Accessible.name: "Clear search"
                     onClicked: filter.text = ""
                 }
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: studio.libraryScanStatus.length > 0 && (!panel.docked || panel.height > 130)
+                text: studio.libraryScanStatus
+                wrapMode: Text.Wrap
+                color: "#99acc4"
             }
             RowLayout {
                 visible: !panel.docked || panel.height > 150
@@ -347,7 +379,9 @@ ApplicationWindow {
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
                     color: "#8899ad"
-                    text: panel.rows.length === 0 ? "No tracks in library — click Import or Scan folder." : "No tracks match your search."
+                    text: panel.rows.length === 0 ? (Qt.platform.os === "android" ?
+                          "Find music on your phone or import an audio file." :
+                          "No tracks in library — click Import or Scan folder.") : "No tracks match your search."
                 }
                 delegate: ItemDelegate {
                     id: trackRow

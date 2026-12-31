@@ -141,6 +141,9 @@ private:
 // exposes Smart Engine, Concert Mode, Soundcheck, Stage View & Diagnostics.
 class StudioBackend final : public QObject {
   Q_OBJECT
+  Q_PROPERTY(bool libraryScanning READ libraryScanning NOTIFY libraryScanChanged)
+  Q_PROPERTY(QString libraryScanStatus READ libraryScanStatus NOTIFY libraryScanChanged)
+  Q_PROPERTY(bool libraryHasRoots READ libraryHasRoots NOTIFY libraryScanChanged)
   Q_PROPERTY(bool concertMode READ concertMode WRITE setConcertMode NOTIFY modeChanged)
   Q_PROPERTY(bool stageView READ stageView WRITE setStageView NOTIFY modeChanged)
   Q_PROPERTY(bool controlsLocked READ controlsLocked WRITE setControlsLocked NOTIFY safetyChanged)
@@ -191,6 +194,13 @@ public:
   Q_INVOKABLE void updateTrack(const QString& path,const QString& field,const QVariant& value);
   Q_INVOKABLE bool relinkTrack(const QString& oldPath,const QUrl& replacement);
   Q_INVOKABLE void scanFolder(const QUrl&);
+  Q_INVOKABLE void discoverMusic();
+  Q_INVOKABLE void rescanMusic();
+  Q_INVOKABLE void cancelLibraryScan();
+  Q_INVOKABLE QUrl musicFolder() const;
+  bool libraryScanning() const { return libraryScanning_; }
+  QString libraryScanStatus() const { return libraryScanStatus_; }
+  bool libraryHasRoots() const;
   Q_INVOKABLE QVariantList libraryEntries() const;
   Q_INVOKABLE void toggleFavorite(const QString& path);
   Q_INVOKABLE bool openTrack(int deckIdx, const QString& path);
@@ -341,6 +351,7 @@ signals:
   void changed();
   void loaded(int deck);
   void catalogChanged();
+  void libraryScanChanged();
   void analysisReady(int deck);
   void exportResult(const QString& message);
   void recordingExportReady(const QString& privatePath);
@@ -410,6 +421,16 @@ private:
   QList<QAudioDevice> outputList_;
   QList<QAudioDevice> inputList_;
   QVariantList library_;
+  std::atomic_uint libraryScanGeneration_{};
+  bool libraryScanning_{false};
+  QString libraryScanStatus_;
+  QTimer* libraryPermissionTimer_{nullptr};
+  void startLibraryScan(const QStringList& roots, bool android);
+  bool openTrackInternal(int id,const QString& file,bool explicitImport);
+  void applyLibraryScanBatch(unsigned generation,const QVariantList& batch);
+  void finishLibraryScan(unsigned generation,const QStringList& roots,bool android,
+                         const QSet<QString>& seen,const QString& error);
+
   sqlite3* catalog_{};
   bool saveEntry(const QVariantMap&);
   std::array<bool,4> reportedDecodeFailure_{};

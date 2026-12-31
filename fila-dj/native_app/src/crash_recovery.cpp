@@ -3,6 +3,7 @@
 
 #include <QClipboard>
 #include <QFileInfo>
+#include "local_music_discovery.hpp"
 #include <QDir>
 #include <QGuiApplication>
 #include <QTimer>
@@ -88,7 +89,19 @@ bool StudioBackend::restoreRecovery() {
   // Check all entries first, so obvious failures leave the current decks untouched.
   for (const auto& row:entries) {
     const auto d=row.toMap();
-    if (!QFileInfo(d.value("path").toString()).isFile())
+    const QString path=d.value("path").toString();
+    bool available=QFileInfo(path).isFile();
+    if (!available) {
+      for (const auto& item:library_) {
+        const auto entry=item.toMap();
+        if (entry.value("path").toString()!=path) continue;
+        available=QFileInfo(entry.value("localCopy").toString()).isFile() ||
+            (entry.value("sourceKind").toString()==QLatin1String("mediastore") &&
+             musicPermissionState()==1 && entry.value("exists",false).toBool());
+        break;
+      }
+    }
+    if (!available)
       return reject(QStringLiteral("A saved track is unavailable. The original checkpoint is still retained."));
   }
   recoveryRestoring_=true;
