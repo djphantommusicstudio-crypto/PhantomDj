@@ -2081,8 +2081,9 @@ private slots:
     QTest::qWait(20);
     QCOMPARE(studio.midiMappings().size(), 1);
 
-    const bool linkStarted = studio.linkStartHost(1, QStringLiteral("ThemeTestBooth"), 0, false);
+    studio.linkStartHost(1, QStringLiteral("ThemeTestBooth"), 0, false);
     const QString initialLinkRole = studio.linkState().value(QStringLiteral("role")).toString();
+    const bool linkStarted = (initialLinkRole == QStringLiteral("host"));
     struct LinkCleanup {
       djfila::StudioBackend& s;
       bool active;
