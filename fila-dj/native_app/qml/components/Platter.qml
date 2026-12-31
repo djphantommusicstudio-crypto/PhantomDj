@@ -251,7 +251,7 @@ Item {
                 }
 
                 Text {
-                    visible: centerLabel.width >= 68
+                    visible: centerLabel.width >= 86
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: "BPM"
                     color: root.labelMuted
@@ -265,7 +265,7 @@ Item {
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: root.timeText
                     color: root.labelMuted
-                    font.pixelSize: Math.max(8, Math.round(centerLabel.width * 0.14))
+                    font.pixelSize: Math.max(8, Math.round(centerLabel.width * 0.132))
                     font.family: "monospace"
                     font.bold: true
                 }

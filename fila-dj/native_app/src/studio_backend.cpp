@@ -748,6 +748,7 @@ void StudioBackend::rebuildWaveSummary(int deckIdx) {
   if (!n) {
     deckMeta_[deckIdx].waveSummary.clear();
     deckMeta_[deckIdx].smallWave.clear();
+    ++deckMeta_[deckIdx].mediaRevision;
     return;
   }
   const std::size_t bins = std::clamp<std::size_t>(n / 480, 1, 65536);
@@ -783,6 +784,7 @@ void StudioBackend::rebuildWaveSummary(int deckIdx) {
   }
   deckMeta_[deckIdx].waveSummary = std::move(out);
   deckMeta_[deckIdx].smallWave = std::move(small);
+  ++deckMeta_[deckIdx].mediaRevision;
 }
 
 bool StudioBackend::saveEntry(const QVariantMap& entry) {
@@ -1006,6 +1008,7 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
       meta.smallWave.clear();
       meta.profile.clear();
       meta.cover.clear();
+      ++meta.mediaRevision;
       maybeScheduleTempoRefinement(id);
       if (!pauseIndex_) indexer_.start([this,path,catalogPath,src,id,gen,frames=src->frames()] {
         if (gen != generation_[id].load()) return;
@@ -1019,6 +1022,7 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
           meta.smallWave=wave.small;
           meta.cover=wave.cover;
           meta.profile=wave.profile;
+          ++meta.mediaRevision;
           emit analysisReady(id);
           if (!wave.cover.isEmpty()) {
             for (auto& row:library_) {
@@ -1586,6 +1590,90 @@ QVariantMap StudioBackend::state(int deckIdx) const {
       {"label", QString::fromStdString(sc.label)},
       {"frame", static_cast<qint64>(sc.timeSec * 48000.0)},
       {"timeSec", sc.timeSec}
+    });
+  }
+  m[QStringLiteral("suggestedCues")] = suggested;
+  return m;
+}
+
+QVariantMap StudioBackend::deckTransportState(int deckIdx) const {
+  QVariantMap m;
+  if (deckIdx < 0 || deckIdx >= 4) return m;
+  const auto d = deckSnapshot(deckIdx);
+  const auto& meta = deckMeta_[deckIdx];
+  const bool knownBpm = d.frames() > 0 && hasKnownTempo(meta.smart);
+  const bool isReady = d.frames() > 0;
+  const auto syncInfo = deckSyncState(deckIdx);
+  m[QStringLiteral("mediaRev")] = meta.mediaRevision;
+  m[QStringLiteral("waveProvisional")] = meta.waveSummary.isEmpty() && d.stream && sources_[deckIdx] != nullptr;
+  m[QStringLiteral("count")] = static_cast<qint64>(d.frames());
+  m[QStringLiteral("frame")] = static_cast<qint64>(d.playhead);
+  m[QStringLiteral("rate")] = 48000;
+  m[QStringLiteral("speed")] = static_cast<double>(d.rate);
+  m[QStringLiteral("bpm")] = knownBpm ? meta.smart.bpm : 0.;
+  m[QStringLiteral("beatFrame")] = knownBpm ? static_cast<qint64>(meta.smart.beatOffsetSec * 48000.0) : qint64(0);
+  m[QStringLiteral("bpmPending")] = meta.tempoRefinementPending;
+  m[QStringLiteral("bpmKnown")] = knownBpm;
+  m[QStringLiteral("ready")] = isReady;
+  m[QStringLiteral("playing")] = isReady && d.playing;
+  m[QStringLiteral("decodeStatus")] = int(d.decodeStatus);
+  m[QStringLiteral("buffering")] = d.decodeStatus == PlaybackAvailability::Buffering;
+  m[QStringLiteral("decodeFailed")] = d.decodeStatus == PlaybackAvailability::Failed;
+  m[QStringLiteral("cuePreview")] = d.cuePreviewOnly;
+  m[QStringLiteral("syncState")] = syncInfo.value(QStringLiteral("state"));
+  m[QStringLiteral("syncLabel")] = syncInfo.value(QStringLiteral("label"));
+  m[QStringLiteral("gridConfirmed")] = knownBpm && meta.smart.manualOverride;
+  m[QStringLiteral("bpmConfidence")] = knownBpm ? meta.smart.bpmConfidence : 0.;
+  m[QStringLiteral("reverse")] = d.reverse;
+  m[QStringLiteral("slipMode")] = d.slipMode;
+  m[QStringLiteral("scratching")] = d.scratching;
+  m[QStringLiteral("loop")] = d.loopEnabled;
+  m[QStringLiteral("start")] = static_cast<qint64>(d.loopStart);
+  m[QStringLiteral("end")] = static_cast<qint64>(d.loopEnd);
+  m[QStringLiteral("keyLock")] = d.keyLock;
+  m[QStringLiteral("pfl")] = d.pfl;
+  m[QStringLiteral("peak")] = static_cast<double>(d.peakMeter);
+  m[QStringLiteral("trim")] = static_cast<double>(d.trim);
+  m[QStringLiteral("filter")] = static_cast<double>(d.filterPos);
+  m[QStringLiteral("echo")] = static_cast<double>(d.fxSend);
+  m[QStringLiteral("splitCue")] = splitCue_;
+  m[QStringLiteral("cueMix")] = cueMix_;
+  m[QStringLiteral("automix")] = automix_;
+  m[QStringLiteral("fxSlot")] = -1;
+  int cueMask = 0;
+  QVariantList cueList;
+  cueList.reserve(8);
+  for (int i = 0; i < 8; ++i) {
+    if (meta.cues[i] >= 0.0) cueMask |= (1 << i);
+    cueList.append(meta.cues[i]);
+  }
+  m[QStringLiteral("cueMask")] = cueMask;
+  m[QStringLiteral("cues")] = cueList;
+  return m;
+}
+
+QVariantMap StudioBackend::deckMediaMeta(int deckIdx) const {
+  QVariantMap m;
+  if (deckIdx < 0 || deckIdx >= 4) return m;
+  const auto d = deckSnapshot(deckIdx);
+  const auto& meta = deckMeta_[deckIdx];
+  m[QStringLiteral("mediaRev")] = meta.mediaRevision;
+  m[QStringLiteral("name")] = meta.name;
+  m[QStringLiteral("key")] = meta.key;
+  m[QStringLiteral("camelot")] = QString::fromStdString(meta.smart.camelot);
+  m[QStringLiteral("energy")] = meta.smart.energy;
+  m[QStringLiteral("cover")] = meta.cover;
+  m[QStringLiteral("wave")] = meta.waveSummary.isEmpty() && d.stream && sources_[deckIdx]
+      ? sources_[deckIdx]->waveform()
+      : meta.waveSummary;
+  m[QStringLiteral("smallWave")] = meta.smallWave;
+  QVariantList suggested;
+  for (const auto& sc : meta.smart.suggestedCues) {
+    if (suggested.size() >= 4) break;
+    suggested.append(QVariantMap{
+      {QStringLiteral("label"), QString::fromStdString(sc.label)},
+      {QStringLiteral("frame"), static_cast<qint64>(sc.timeSec * 48000.0)},
+      {QStringLiteral("timeSec"), sc.timeSec}
     });
   }
   m[QStringLiteral("suggestedCues")] = suggested;

@@ -91,10 +91,30 @@ ApplicationWindow {
                 appWindow.platformInsets = next
         }
     }
+    function scheduleInsetsRefresh() {
+        refreshInsets()
+        if (phone && visible && appForeground) insetsSettleTimer.restart()
+    }
+    function requestSafeTrackLoad(deckIdx, path, trackLabel, isUrlImport) {
+        if (remoteController || deckIdx < 0 || !path) return false
+        const st = (typeof studio.deckTransportState === "function")
+            ? studio.deckTransportState(deckIdx)
+            : studio.state(deckIdx)
+        if (st && st.playing) {
+            confirmReplaceDeckDialog.targetDeck = deckIdx
+            confirmReplaceDeckDialog.targetPath = path
+            confirmReplaceDeckDialog.targetLabel = trackLabel || String(path)
+            confirmReplaceDeckDialog.targetUrlImport = !!isUrlImport
+            confirmReplaceDeckDialog.open()
+            return false
+        }
+        return isUrlImport ? studio.load(deckIdx, path) : studio.openTrack(deckIdx, path)
+    }
     function handleBackNavigation() {
         // Recovery is modal and may have pending asynchronous work. Only the
         // explicit recovery buttons can restore, keep or discard the checkpoint.
         if (recoveryDialog && recoveryDialog.visible) return true
+        if (confirmReplaceDeckDialog && confirmReplaceDeckDialog.visible) { confirmReplaceDeckDialog.reject(); return true }
         if (settingsDialog.visible) { settingsDialog.close(); return true }
         if (aboutDialog.visible) { aboutDialog.close(); return true }
         if (studioMenu.visible) { studioMenu.close(); return true }
@@ -111,16 +131,17 @@ ApplicationWindow {
         studio.stageView = index === 2
     }
     Component.onCompleted: {
-        refreshInsets()
+        scheduleInsetsRefresh()
         if (recoveryState.pending) Qt.callLater(function() { recoveryDialog.open() })
     }
-    onWidthChanged: refreshInsets()
-    onHeightChanged: refreshInsets()
-    onAppForegroundChanged: if (appForeground) refreshInsets()
+    onWidthChanged: scheduleInsetsRefresh()
+    onHeightChanged: scheduleInsetsRefresh()
+    onAppForegroundChanged: if (appForeground) scheduleInsetsRefresh()
     onClosing: close => {
         if (phone && handleBackNavigation()) close.accepted = false
     }
-    Timer { interval: 250; running: appWindow.phone && appWindow.visible && appWindow.appForeground; repeat: true; onTriggered: appWindow.refreshInsets() }
+    // Event-driven one-shot settle timer replaces perpetual 250 ms Android JNI polling.
+    Timer { id: insetsSettleTimer; interval: 250; repeat: false; onTriggered: appWindow.refreshInsets() }
     onActiveWorkspaceChanged: {
         if (studioMenu && studioMenu.visible) studioMenu.close()
         if (activeWorkspace !== 0 && liveDesk) liveDesk.closeAllPopups()
@@ -472,25 +493,105 @@ ApplicationWindow {
         StudioMenuItem { text: "About"; onTriggered: aboutDialog.open() }
     }
 
+    Dialog {
+        id: confirmReplaceDeckDialog
+        objectName: "phantomPrepareConfirmReplaceDialog"
+        property int targetDeck: 0
+        property var targetPath: ""
+        property string targetLabel: ""
+        property bool targetUrlImport: false
+        parent: Overlay.overlay
+        modal: true
+        width: Math.min(400, Math.max(240, appWindow.safeWidth - 28))
+        x: appWindow.mobileLeftInset + (appWindow.safeWidth - width) / 2
+        y: appWindow.mobileTopInset + (appWindow.safeHeight - height) / 2
+        title: "Deck " + ("ABCD"[targetDeck] || "A") + " is playing"
+        background: Rectangle { radius: 10; color: phantomTheme.surface; border.color: phantomTheme.warning }
+        contentItem: ColumnLayout {
+            spacing: 10
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: phantomTheme.textPrimary
+                text: "Replace the currently playing track on Deck " + ("ABCD"[confirmReplaceDeckDialog.targetDeck] || "A")
+                    + (confirmReplaceDeckDialog.targetLabel ? (" with \"" + confirmReplaceDeckDialog.targetLabel + "\"?") : "?")
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Button { Layout.fillWidth: true; text: "Cancel"; onClicked: confirmReplaceDeckDialog.reject() }
+                Button { Layout.fillWidth: true; text: "Replace deck"; highlighted: true; onClicked: confirmReplaceDeckDialog.accept() }
+            }
+        }
+        onAccepted: {
+            if (targetUrlImport) studio.load(targetDeck, targetPath)
+            else studio.openTrack(targetDeck, targetPath)
+        }
+    }
+
     // Same local catalog and native playback entry point as the original drawer.
     // Reusable for the optional desktop dock and the full-window Prepare view.
     component PrepareLibrary: Rectangle {
         id: panel
         property bool docked: false
         property var rows: []
+        property var haystacks: []
+        property string appliedFilter: ""
         signal closeRequested()
         color: phantomTheme.surface
         border.color: phantomTheme.border
         radius: 6
-        function refresh() { rows = studio.libraryEntries() }
-        Component.onCompleted: refresh()
-        onVisibleChanged: if(visible) refresh()
-        Connections { target: studio; function onCatalogChanged() { if(panel.visible) panel.refresh() } }
+        Timer {
+            id: catalogThrottle
+            interval: 250
+            repeat: false
+            onTriggered: if (panel.visible) panel.refresh()
+        }
+        Timer {
+            id: filterDebounce
+            interval: 120
+            repeat: false
+            onTriggered: panel.appliedFilter = filter.text
+        }
+        function refresh() {
+            const listRows = studio.libraryEntries() || []
+            const hays = new Array(listRows.length)
+            for (let i = 0; i < listRows.length; ++i) {
+                const t = listRows[i]
+                hays[i] = t ? [t.name, t.artist, t.album, t.genre, t.key, t.playlist, t.path, t.bpm, t.bpm ? Math.round(t.bpm) : ""].join(" ").toLowerCase() : ""
+            }
+            haystacks = hays
+            rows = listRows
+        }
+        Component.onCompleted: { appliedFilter = filter.text; refresh() }
+        onVisibleChanged: {
+            if (visible) { appliedFilter = filter.text; refresh() }
+            else { catalogThrottle.stop(); filterDebounce.stop() }
+        }
+        Connections {
+            target: studio
+            function onCatalogChanged() {
+                if (!panel.visible) return
+                if (studio.libraryScanning) {
+                    if (!catalogThrottle.running) catalogThrottle.start()
+                } else {
+                    catalogThrottle.stop()
+                    panel.refresh()
+                }
+            }
+            function onLibraryScanChanged() {
+                if (panel.visible && !studio.libraryScanning) {
+                    catalogThrottle.stop()
+                    panel.refresh()
+                }
+            }
+        }
         FileDialog {
             id: importFile
             nameFilters: ["Audio files (*.wav *.WAV *.mp3 *.MP3 *.flac *.aac *.m4a *.ogg *.opus *.aiff *.aif)"]
             onAccepted: {
-                if(!appWindow.remoteController && deckSelect.currentIndex >= 0) studio.load(deckSelect.currentIndex, selectedFile)
+                if(!appWindow.remoteController && deckSelect.currentIndex >= 0)
+                    appWindow.requestSafeTrackLoad(deckSelect.currentIndex, selectedFile, String(selectedFile), true)
                 studio.setPlatformPickerActive(false)
             }
             onRejected: studio.setPlatformPickerActive(false)
@@ -529,10 +630,14 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     placeholderText: "Search tracks, artists, folders, playlists, BPM, key"
                     Accessible.name: "Search music library"
+                    onTextChanged: {
+                        if (text.length === 0) { filterDebounce.stop(); panel.appliedFilter = "" }
+                        else filterDebounce.restart()
+                    }
                     Keys.onDownPressed: if(tracks.count > 0) tracks.forceActiveFocus()
                     Keys.onEscapePressed: if(text.length > 0) text = ""; else panel.closeRequested()
                     Keys.onReturnPressed: if(deckSelect.currentIndex >= 0 && tracks.currentItem && tracks.currentItem.modelData && tracks.currentItem.modelData.path && tracks.currentItem.modelData.exists !== false)
-                        studio.openTrack(deckSelect.currentIndex, tracks.currentItem.modelData.path)
+                        appWindow.requestSafeTrackLoad(deckSelect.currentIndex, tracks.currentItem.modelData.path, tracks.currentItem.modelData.name || tracks.currentItem.modelData.path, false)
                 }
                 Button {
                     visible: Qt.platform.os === "android" || (!appWindow.phone && panel.width < 680)
@@ -545,8 +650,9 @@ ApplicationWindow {
                     }
                 }
                 Button {
+                    objectName: "phantomPrepareRescanButton"
                     text: "Rescan"
-                    visible: Qt.platform.os !== "android" && studio.libraryHasRoots && !studio.libraryScanning && panel.width >= 680
+                    visible: Qt.platform.os !== "android" && studio.libraryHasRoots && !studio.libraryScanning
                     enabled: !studio.concertMode
                     onClicked: studio.rescanMusic()
                 }
@@ -579,16 +685,27 @@ ApplicationWindow {
                 Layout.fillWidth:true; Layout.fillHeight:true; clip:true
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                 model: {
-                    const tokens = filter.text.trim().toLowerCase().split(/\s+/).filter(Boolean)
+                    const tokens = panel.appliedFilter.trim().toLowerCase().split(/\s+/).filter(Boolean)
                     const sortIdx = Math.max(0, Math.min(4, sortBy.currentIndex))
                     const sortField = ["name","artist","bpm","key","playlist"][sortIdx]
-                    return (panel.rows || []).filter(t => {
-                        if(!t) return false
-                        if(favorite.checked && !t.favorite) return false
-                        if(!tokens.length) return true
-                        const hay = [t.name,t.artist,t.album,t.genre,t.key,t.playlist,t.path,t.bpm,t.bpm ? Math.round(t.bpm) : ""].join(" ").toLowerCase()
-                        return tokens.every(tok => hay.includes(tok))
-                    }).sort((a,b) => sortIdx === 2 ? Number(a.bpm||0)-Number(b.bpm||0) :
+                    const rows = panel.rows || []
+                    const hays = panel.haystacks || []
+                    const out = []
+                    for (let i = 0; i < rows.length; ++i) {
+                        const t = rows[i]
+                        if (!t) continue
+                        if (favorite.checked && !t.favorite) continue
+                        if (tokens.length) {
+                            const hay = hays[i] !== undefined ? hays[i] : ""
+                            let ok = true
+                            for (let k = 0; k < tokens.length; ++k) {
+                                if (hay.indexOf(tokens[k]) < 0) { ok = false; break }
+                            }
+                            if (!ok) continue
+                        }
+                        out.push(t)
+                    }
+                    return out.sort((a,b) => sortIdx === 2 ? Number(a.bpm||0)-Number(b.bpm||0) :
                         String(a[sortField]||"").localeCompare(String(b[sortField]||"")))
                 }
                 keyNavigationEnabled: true
@@ -613,7 +730,8 @@ ApplicationWindow {
                     height: appWindow.phone ? 48 : 34
                     highlighted: ListView.isCurrentItem
                     onClicked: tracks.currentIndex = index
-                    onDoubleClicked: if(deckSelect.currentIndex >= 0 && modelData && modelData.path && modelData.exists !== false) studio.openTrack(deckSelect.currentIndex,modelData.path)
+                    onDoubleClicked: if(deckSelect.currentIndex >= 0 && modelData && modelData.path && modelData.exists !== false)
+                        appWindow.requestSafeTrackLoad(deckSelect.currentIndex, modelData.path, modelData.name || modelData.path, false)
                     RowLayout {
                         anchors.fill:parent; anchors.leftMargin: 6; anchors.rightMargin: 6; spacing: 6
                         Label { text:modelData ? ((modelData.favorite ? "★ " : "") + (modelData.name||"")) : ""; color: phantomTheme.textPrimary; elide:Text.ElideRight; Layout.fillWidth:true }
@@ -621,11 +739,12 @@ ApplicationWindow {
                         Label { text:modelData && modelData.bpm > 0 ? Number(modelData.bpm).toFixed(1)+" BPM" : "— BPM"; color: phantomTheme.textSecondary; visible:panel.width>=580; Layout.preferredWidth:70 }
                         Label { text:(modelData && modelData.key)||"—"; color: phantomTheme.textSecondary; visible:panel.width>=700; Layout.preferredWidth:42 }
                         Label { text:(modelData && modelData.playlist)||""; color: phantomTheme.textSecondary; visible:panel.width>=900; elide:Text.ElideRight; Layout.preferredWidth:110 }
-                        Button { text: "A"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:!!modelData && modelData.exists!==false; onClicked:if(modelData && modelData.path) studio.openTrack(0,modelData.path); Accessible.name:"Load Deck A" }
-                        Button { text: "B"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:!!modelData && modelData.exists!==false; onClicked:if(modelData && modelData.path) studio.openTrack(1,modelData.path); Accessible.name:"Load Deck B" }
+                        Button { text: "A"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:!!modelData && modelData.exists!==false; onClicked:if(modelData && modelData.path) appWindow.requestSafeTrackLoad(0, modelData.path, modelData.name || modelData.path, false); Accessible.name:"Load Deck A" }
+                        Button { text: "B"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:!!modelData && modelData.exists!==false; onClicked:if(modelData && modelData.path) appWindow.requestSafeTrackLoad(1, modelData.path, modelData.name || modelData.path, false); Accessible.name:"Load Deck B" }
                     }
                 }
-                Keys.onReturnPressed: if(deckSelect.currentIndex >= 0 && currentItem && currentItem.modelData && currentItem.modelData.path && currentItem.modelData.exists!==false) studio.openTrack(deckSelect.currentIndex,currentItem.modelData.path)
+                Keys.onReturnPressed: if(deckSelect.currentIndex >= 0 && currentItem && currentItem.modelData && currentItem.modelData.path && currentItem.modelData.exists!==false)
+                    appWindow.requestSafeTrackLoad(deckSelect.currentIndex, currentItem.modelData.path, currentItem.modelData.name || currentItem.modelData.path, false)
             }
         }
     }
@@ -858,6 +977,7 @@ ApplicationWindow {
                         SplitView.minimumHeight: Math.min(djHost.height, 340)
                         prefs: djPrefs
                         theme: phantomTheme
+                        externalModalOpen: settingsDialog.visible || aboutDialog.visible || recoveryDialog.visible || library.visible || confirmReplaceDeckDialog.visible
                         onDesk: studioMenu.open()
                         onLink: appWindow.selectWorkspace(7)
                     }

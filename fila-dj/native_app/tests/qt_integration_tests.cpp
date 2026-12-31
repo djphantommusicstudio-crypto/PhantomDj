@@ -2493,6 +2493,359 @@ private slots:
     QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings across all 5 themes and responsive layouts");
   }
 
+  void testUiPerformanceAuditAndSafety() {
+    auto studioStorage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *studioStorage;
+    studio.setScreenValue(QStringLiteral("theme"), QStringLiteral("spectre"));
+
+    // Create three synthetic stereo WAV tracks (8 s each at 48 kHz) so waveforms and playback
+    // stay deterministic and completely offline.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto writeStereoWav = [](const QString& path, int seconds, double freqHz) -> bool {
+      const int rate = 48000;
+      const int frames = rate * seconds;
+      QFile f(path);
+      if (!f.open(QIODevice::WriteOnly)) return false;
+      const quint32 dataBytes = static_cast<quint32>(frames * 2 * sizeof(qint16));
+      const quint32 riffBytes = 36 + dataBytes;
+      QDataStream s(&f);
+      s.setByteOrder(QDataStream::LittleEndian);
+      s.writeRawData("RIFF", 4);
+      s << riffBytes;
+      s.writeRawData("WAVEfmt ", 8);
+      s << quint32(16) << quint16(1) << quint16(2) << quint32(rate)
+        << quint32(rate * 4) << quint16(4) << quint16(16);
+      s.writeRawData("data", 4);
+      s << dataBytes;
+      constexpr double kTwoPi = 6.28318530717958647692;
+      for (int i = 0; i < frames; ++i) {
+        const double beatEnv = ((i % 24000) < 4000) ? 0.85 : 0.35;
+        const double sample = beatEnv * std::sin(kTwoPi * freqHz * i / rate);
+        const auto pcm = static_cast<qint16>(std::clamp(sample, -1.0, 1.0) * 28000.0);
+        s << pcm << pcm;
+      }
+      return f.flush();
+    };
+
+    const QString trackA = dir.filePath(QStringLiteral("Alpha_124.wav"));
+    const QString trackB = dir.filePath(QStringLiteral("Beta_126.wav"));
+    const QString trackC = dir.filePath(QStringLiteral("Gamma_128.wav"));
+    QVERIFY(writeStereoWav(trackA, 8, 220.0));
+    QVERIFY(writeStereoWav(trackB, 8, 330.0));
+    QVERIFY(writeStereoWav(trackC, 8, 440.0));
+
+    QVERIFY(studio.openTrack(0, trackA));
+    QVERIFY(studio.openTrack(1, trackB));
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.deckMediaMeta(0).value(QStringLiteral("wave")).toString().isEmpty(), 4000);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.deckMediaMeta(1).value(QStringLiteral("wave")).toString().isEmpty(), 4000);
+
+    // 1. D-PERF1: Verify additive deckTransportState() vs legacy state() payload split.
+    const QVariantMap full0 = studio.state(0);
+    const QVariantMap fast0 = studio.deckTransportState(0);
+    const QVariantMap meta0 = studio.deckMediaMeta(0);
+
+    QVERIFY(!fast0.contains(QStringLiteral("wave")));
+    QVERIFY(!fast0.contains(QStringLiteral("smallWave")));
+    QVERIFY(!fast0.contains(QStringLiteral("cover")));
+    QVERIFY(!fast0.contains(QStringLiteral("name")));
+    QVERIFY(!fast0.contains(QStringLiteral("key")));
+    QVERIFY(!fast0.contains(QStringLiteral("camelot")));
+    QVERIFY(!fast0.contains(QStringLiteral("suggestedCues")));
+
+    QCOMPARE(fast0.value(QStringLiteral("count")), full0.value(QStringLiteral("count")));
+    QCOMPARE(fast0.value(QStringLiteral("rate")), full0.value(QStringLiteral("rate")));
+    QCOMPARE(fast0.value(QStringLiteral("frame")), full0.value(QStringLiteral("frame")));
+    QCOMPARE(fast0.value(QStringLiteral("playing")), full0.value(QStringLiteral("playing")));
+    QCOMPARE(fast0.value(QStringLiteral("syncState")), full0.value(QStringLiteral("syncState")));
+    QCOMPARE(fast0.value(QStringLiteral("automix")), full0.value(QStringLiteral("automix")));
+    QCOMPARE(fast0.value(QStringLiteral("mediaRev")), meta0.value(QStringLiteral("mediaRev")));
+    QVERIFY(meta0.value(QStringLiteral("mediaRev")).toULongLong() > 0);
+    QCOMPARE(meta0.value(QStringLiteral("name")).toString(), full0.value(QStringLiteral("name")).toString());
+    QCOMPARE(meta0.value(QStringLiteral("wave")).toString(), full0.value(QStringLiteral("wave")).toString());
+
+    const qsizetype legacyWaveBytes =
+        full0.value(QStringLiteral("wave")).toString().size() +
+        full0.value(QStringLiteral("smallWave")).toString().size() +
+        full0.value(QStringLiteral("cover")).toString().size() +
+        full0.value(QStringLiteral("name")).toString().size();
+    const qsizetype fastWaveBytes =
+        fast0.value(QStringLiteral("wave")).toString().size() +
+        fast0.value(QStringLiteral("smallWave")).toString().size() +
+        fast0.value(QStringLiteral("cover")).toString().size() +
+        fast0.value(QStringLiteral("name")).toString().size();
+    QVERIFY(legacyWaveBytes > 512);
+    QCOMPARE(fastWaveBytes, qsizetype(0));
+    qInfo() << "[PERF-METRIC] state() vs deckTransportState() string payload per call:"
+            << legacyWaveBytes << "chars ->" << fastWaveBytes << "chars"
+            << "(keys:" << full0.size() << "->" << fast0.size() << ")";
+
+    // Start both decks and open AppRoot.
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 1}});
+
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+      warnings.append(w);
+    });
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "AppRoot.qml failed to load in performance audit test");
+    auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+    window->setProperty("splashVisible", false);
+    window->resize(1200, 780);
+    window->show();
+    (void)window->grabWindow();
+    QTest::qWait(80);
+
+    auto findVisual = [](auto&& self, QQuickItem* root, const QString& name) -> QQuickItem* {
+      if (!root) return nullptr;
+      if (root->objectName() == name) return root;
+      for (auto* child : root->childItems()) {
+        if (auto* found = self(self, child, name)) return found;
+      }
+      return nullptr;
+    };
+
+    auto* live = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomOriginalLive"));
+    auto* waveA = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomWaveA"));
+    auto* overview0 = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomOverview0"));
+    auto* phaseSeam = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomPhaseSeam"));
+    auto* quickAutomate = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomQuickAutomateButton"));
+    auto* automateBanner = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomAutomateStatusBanner"));
+    auto* crateBtn0 = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomCrateBtn0"));
+    auto* zoomOutBtn = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomWaveZoomOut"));
+    auto* zoomInBtn = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomWaveZoomIn"));
+    auto* settingsDialog = window->findChild<QObject*>(QStringLiteral("phantomSettingsDialog"));
+    auto* liveLibraryPopup = window->findChild<QObject*>(QStringLiteral("phantomLiveLibraryPopup"));
+    auto* confirmLiveDialog = window->findChild<QObject*>(QStringLiteral("phantomConfirmReplacePlayingDialog"));
+    auto* confirmPrepareDialog = window->findChild<QObject*>(QStringLiteral("phantomPrepareConfirmReplaceDialog"));
+    QObject* themeObj = window->property("theme").value<QObject*>();
+    QVERIFY(live && waveA && overview0 && phaseSeam && quickAutomate && automateBanner);
+    QVERIFY(crateBtn0 && zoomOutBtn && zoomInBtn && settingsDialog && liveLibraryPopup);
+    QVERIFY(confirmLiveDialog && confirmPrepareDialog && themeObj);
+
+    // Stream live dual-deck audio while verifying zero steady-state deckMediaMeta refetches
+    // and strict overlay Canvas repaint gating.
+    auto& io = studio.audioIo();
+    io.startStream(256, 2);
+    io.setRealtimeActive(true);
+    std::atomic<bool> stopAudio{false};
+    std::atomic<int> blocksPulled{0};
+    std::atomic<int> nonFinite{0};
+    std::atomic<int> silentBlocks{0};
+    std::thread audioPull([&] {
+      while (!stopAudio.load(std::memory_order_relaxed)) {
+        const QByteArray blk = io.read(256 * 2 * sizeof(float));
+        if (blk.size() == static_cast<qsizetype>(256 * 2 * sizeof(float))) {
+          const auto* f = reinterpret_cast<const float*>(blk.constData());
+          float pk = 0.0f;
+          for (int i = 0; i < 512; ++i) {
+            if (!std::isfinite(f[i])) ++nonFinite;
+            pk = std::max(pk, std::abs(f[i]));
+          }
+          if (pk < 1e-4f) ++silentBlocks;
+          ++blocksPulled;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      }
+    });
+    struct PullGuard {
+      djfila::EngineAudioIoDevice& io;
+      std::atomic<bool>& stop;
+      std::thread& worker;
+      bool done = false;
+      void finish() {
+        if (done) return;
+        done = true;
+        stop.store(true, std::memory_order_relaxed);
+        if (worker.joinable()) worker.join();
+        io.setRealtimeActive(false);
+        io.stopStream();
+      }
+      ~PullGuard() { finish(); }
+    } pullGuard{io, stopAudio, audioPull};
+
+    // Wait for initial render and snapshot settle.
+    QTest::qWait(120);
+    const bool canvasReady = waveA->property("available").toBool();
+    const int metaFetchesBefore = live->property("mediaMetaFetchCount").toInt();
+    const int waveReqBefore = waveA->property("paintRequestCount").toInt();
+    const int seamReqBefore = phaseSeam->property("paintRequestCount").toInt();
+    const int overviewReqBefore = overview0->property("paintRequestCount").toInt();
+
+    // Steady dual-deck streaming (330 ms ~= 11 UI ticks): zero metadata/wave refetches!
+    QTest::qWait(330);
+    const int metaFetchesAfter = live->property("mediaMetaFetchCount").toInt();
+    const int waveReqUncovered = waveA->property("paintRequestCount").toInt() - waveReqBefore;
+    const int seamReqUncovered = phaseSeam->property("paintRequestCount").toInt() - seamReqBefore;
+    const int overviewReqUncovered = overview0->property("paintRequestCount").toInt() - overviewReqBefore;
+
+    QCOMPARE(metaFetchesAfter - metaFetchesBefore, 0);
+    if (canvasReady) {
+      QVERIFY(waveReqUncovered > 0);
+      QVERIFY(seamReqUncovered > 0);
+    }
+    qInfo() << "[PERF-METRIC] Steady 330ms dual-deck playback: canvasReady =" << canvasReady
+            << "mediaMetaFetchDelta =" << (metaFetchesAfter - metaFetchesBefore)
+            << "waveAReqDelta =" << waveReqUncovered
+            << "overview0ReqDelta =" << overviewReqUncovered
+            << "seamReqDelta =" << seamReqUncovered;
+
+    // 2. D-PERF2: Overlay Canvas paint guard (Settings modal from AppRoot & Live library popup).
+    QVERIFY(QMetaObject::invokeMethod(settingsDialog, "open"));
+    QTRY_VERIFY_WITH_TIMEOUT(live->property("coveredByOverlay").toBool(), 1000);
+    const int waveReqCoveredStart = waveA->property("paintRequestCount").toInt();
+    const int wavePaintCoveredStart = waveA->property("paintCount").toInt();
+    const int seamReqCoveredStart = phaseSeam->property("paintRequestCount").toInt();
+    const int seamPaintCoveredStart = phaseSeam->property("paintCount").toInt();
+    QTest::qWait(240);
+    QCOMPARE(waveA->property("paintRequestCount").toInt() - waveReqCoveredStart, 0);
+    QCOMPARE(waveA->property("paintCount").toInt() - wavePaintCoveredStart, 0);
+    QCOMPARE(phaseSeam->property("paintRequestCount").toInt() - seamReqCoveredStart, 0);
+    QCOMPARE(phaseSeam->property("paintCount").toInt() - seamPaintCoveredStart, 0);
+    QVERIFY(QMetaObject::invokeMethod(settingsDialog, "close"));
+    QTRY_VERIFY_WITH_TIMEOUT(!live->property("coveredByOverlay").toBool(), 1000);
+    if (canvasReady) {
+      QTRY_VERIFY_WITH_TIMEOUT(waveA->property("paintRequestCount").toInt() > waveReqCoveredStart, 1000);
+    }
+
+    // Same overlay gating check for Live's internal library popup + scan button visibility.
+    QVERIFY(QMetaObject::invokeMethod(liveLibraryPopup, "open"));
+    QTRY_VERIFY_WITH_TIMEOUT(live->property("coveredByOverlay").toBool(), 1000);
+    auto* liveScanBtn = window->findChild<QObject*>(QStringLiteral("phantomLiveScanButton"));
+    QVERIFY(liveScanBtn != nullptr);
+    const int libCoveredStart = waveA->property("paintRequestCount").toInt();
+    QTest::qWait(180);
+    QCOMPARE(waveA->property("paintRequestCount").toInt() - libCoveredStart, 0);
+    QVERIFY(QMetaObject::invokeMethod(liveLibraryPopup, "close"));
+    QTRY_VERIFY_WITH_TIMEOUT(!live->property("coveredByOverlay").toBool(), 1000);
+
+    // 3. D-AUTO1 / D-AUTO2: Direct Automate button across portrait, landscape, and desktop + visible status.
+    for (const QSize& sz : {QSize(390, 844), QSize(844, 390), QSize(640, 360), QSize(1200, 780)}) {
+      window->resize(sz);
+      QTest::qWait(35);
+      QVERIFY2(quickAutomate->isVisible(), "Quick Automate button must stay visible on mobile and desktop");
+      QVERIFY(quickAutomate->width() >= 60.0);
+      QVERIFY(quickAutomate->height() >= 26.0);
+    }
+    // Pause Deck B while Deck A keeps streaming so one-tap Automate transitions Deck A -> Deck B.
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 0}});
+    QTest::qWait(40);
+    QVERIFY(QMetaObject::invokeMethod(live, "send", Q_ARG(QVariant, 4), Q_ARG(QVariant, QStringLiteral("automix")),
+                                      Q_ARG(QVariant, 0), Q_ARG(QVariant, 1)));
+    QTRY_VERIFY_WITH_TIMEOUT(live->property("autoMixOn").toBool(), 1500);
+    QTRY_VERIFY_WITH_TIMEOUT(!live->property("automateStatusText").toString().isEmpty(), 1500);
+    QVERIFY(automateBanner->isVisible());
+    // Take over returns cleanly to manual control without stopping audio.
+    QVERIFY(QMetaObject::invokeMethod(live, "send", Q_ARG(QVariant, 4), Q_ARG(QVariant, QStringLiteral("automix")),
+                                      Q_ARG(QVariant, 0), Q_ARG(QVariant, 0)));
+    QTRY_VERIFY_WITH_TIMEOUT(!live->property("autoMixOn").toBool(), 1500);
+
+    // Verify uninterrupted audio stream before pausing decks for load-confirmation checks.
+    pullGuard.finish();
+    QVERIFY(blocksPulled.load() > 15);
+    QCOMPARE(nonFinite.load(), 0);
+    QCOMPARE(silentBlocks.load(), 0);
+
+    // 4. D-DISC1: Confirm before replacing a playing deck (Cancel preserves playback; Replace loads; paused deck loads immediately).
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 0}});
+    QVERIFY(QMetaObject::invokeMethod(live, "refreshState"));
+    QTest::qWait(40);
+    const QString originalDeckAName = studio.deckMediaMeta(0).value(QStringLiteral("name")).toString();
+    QVariant reqRet;
+    QVERIFY(QMetaObject::invokeMethod(live, "requestLoadTrack", Q_RETURN_ARG(QVariant, reqRet),
+                                      Q_ARG(QVariant, 0), Q_ARG(QVariant, trackC),
+                                      Q_ARG(QVariant, QStringLiteral("Gamma_128")),
+                                      Q_ARG(QVariant, false), Q_ARG(QVariant, false)));
+    QCOMPARE(reqRet.toBool(), false);
+    QTRY_VERIFY_WITH_TIMEOUT(confirmLiveDialog->property("visible").toBool(), 1000);
+    QCOMPARE(studio.deckMediaMeta(0).value(QStringLiteral("name")).toString(), originalDeckAName);
+    QVERIFY(studio.deckTransportState(0).value(QStringLiteral("playing")).toBool());
+
+    // Cancel keeps Track A playing uninterrupted.
+    QVERIFY(QMetaObject::invokeMethod(confirmLiveDialog, "reject"));
+    QTRY_VERIFY_WITH_TIMEOUT(!confirmLiveDialog->property("visible").toBool(), 1000);
+    QCOMPARE(studio.deckMediaMeta(0).value(QStringLiteral("name")).toString(), originalDeckAName);
+    QVERIFY(studio.deckTransportState(0).value(QStringLiteral("playing")).toBool());
+
+    // Second request + Accept replaces Deck A with Track C.
+    QVERIFY(QMetaObject::invokeMethod(live, "requestLoadTrack", Q_RETURN_ARG(QVariant, reqRet),
+                                      Q_ARG(QVariant, 0), Q_ARG(QVariant, trackC),
+                                      Q_ARG(QVariant, QStringLiteral("Gamma_128")),
+                                      Q_ARG(QVariant, false), Q_ARG(QVariant, false)));
+    QTRY_VERIFY_WITH_TIMEOUT(confirmLiveDialog->property("visible").toBool(), 1000);
+    QVERIFY(QMetaObject::invokeMethod(confirmLiveDialog, "accept"));
+    QTRY_VERIFY_WITH_TIMEOUT(!confirmLiveDialog->property("visible").toBool(), 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.deckMediaMeta(0).value(QStringLiteral("name")).toString().contains(QStringLiteral("Gamma")), 2000);
+
+    // Loading onto PAUSED Deck B must happen immediately without opening the confirm dialog.
+    QVERIFY(QMetaObject::invokeMethod(live, "refreshState"));
+    QVERIFY(QMetaObject::invokeMethod(live, "requestLoadTrack", Q_RETURN_ARG(QVariant, reqRet),
+                                      Q_ARG(QVariant, 1), Q_ARG(QVariant, trackC),
+                                      Q_ARG(QVariant, QStringLiteral("Gamma_128")),
+                                      Q_ARG(QVariant, false), Q_ARG(QVariant, false)));
+    QCOMPARE(reqRet.toBool(), true);
+    QVERIFY(!confirmLiveDialog->property("visible").toBool());
+    QTRY_VERIFY_WITH_TIMEOUT(studio.deckMediaMeta(1).value(QStringLiteral("name")).toString().contains(QStringLiteral("Gamma")), 2000);
+
+    // AppRoot PrepareLibrary guard: playing Deck A opens confirmPrepareDialog; Back dismisses it.
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    QTest::qWait(40);
+    QVariant prepRet;
+    QVERIFY(QMetaObject::invokeMethod(window, "requestSafeTrackLoad", Q_RETURN_ARG(QVariant, prepRet),
+                                      Q_ARG(QVariant, 0), Q_ARG(QVariant, trackA),
+                                      Q_ARG(QVariant, QStringLiteral("Alpha_124")), Q_ARG(QVariant, false)));
+    QCOMPARE(prepRet.toBool(), false);
+    QTRY_VERIFY_WITH_TIMEOUT(confirmPrepareDialog->property("visible").toBool(), 1000);
+    QVariant backRet;
+    QVERIFY(QMetaObject::invokeMethod(window, "handleBackNavigation", Q_RETURN_ARG(QVariant, backRet)));
+    QCOMPARE(backRet.toBool(), true);
+    QTRY_VERIFY_WITH_TIMEOUT(!confirmPrepareDialog->property("visible").toBool(), 1000);
+
+    // 5. D-PERF2 pixel-quantized overview renderKey verification (sub-pixel advance skips repaint).
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 0}});
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 0}});
+    QTest::qWait(60);
+    studio.audioEngine().deck(0).playhead = 48000.0;
+    QTest::qWait(70);
+    const QString ovPaintKey0 = overview0->property("paintKey").toString();
+    const QString ovRenderKey0 = overview0->property("renderKey").toString();
+    const int ovReq0 = overview0->property("paintRequestCount").toInt();
+    // Advance 16 frames (< 0.03 px on an 8-second overview across ~590 px): paintKey changes, renderKey stays constant!
+    studio.audioEngine().deck(0).playhead = 48016.0;
+    QTRY_VERIFY_WITH_TIMEOUT(overview0->property("paintKey").toString() != ovPaintKey0, 1000);
+    QCOMPARE(overview0->property("renderKey").toString(), ovRenderKey0);
+    QCOMPARE(overview0->property("paintRequestCount").toInt() - ovReq0, 0);
+    // Advance by 2 seconds (~150 px): renderKey changes and schedules repaint.
+    studio.audioEngine().deck(0).playhead = 144000.0;
+    QTRY_VERIFY_WITH_TIMEOUT(overview0->property("renderKey").toString() != ovRenderKey0, 1000);
+    if (canvasReady) {
+      QVERIFY(overview0->property("paintRequestCount").toInt() > ovReq0);
+    }
+
+    // 6. D-TH1: Verify Club Classic WCAG-AA PLAY contrast token (#1769E0) + all 5 themes with zero warnings.
+    for (const QString& tid : {QStringLiteral("club_classic"), QStringLiteral("ice"),
+                               QStringLiteral("ember"), QStringLiteral("mono"), QStringLiteral("spectre")}) {
+      QVERIFY(QMetaObject::invokeMethod(window, "setTheme", Q_ARG(QVariant, tid)));
+      QTest::qWait(30);
+      if (tid == QStringLiteral("club_classic")) {
+        QCOMPARE(themeObj->property("playDeckA").value<QColor>(), QColor(QStringLiteral("#1769E0")));
+        QCOMPARE(themeObj->property("playDeckB").value<QColor>(), QColor(QStringLiteral("#1769E0")));
+      }
+      QCOMPARE(themeObj->property("meterClip").value<QColor>(), QColor(QStringLiteral("#EF4444")));
+    }
+
+    if (!warnings.isEmpty()) {
+      for (const auto& w : warnings) qWarning() << "PerfAudit QML warning:" << w.toString();
+    }
+    QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings in UI performance audit & safety suite");
+  }
+
 };
 
 QTEST_MAIN(DjFilaQtIntegrationTests)

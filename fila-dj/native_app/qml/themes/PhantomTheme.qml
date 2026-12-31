@@ -162,12 +162,12 @@ QtObject {
     readonly property var deckColors: [deckA, deckB, deckC, deckD]
 
     // ---- Transport & Controls ----
-    readonly property color playDeckA: isClubClassic ? "#2380FF"
+    readonly property color playDeckA: isClubClassic ? "#1769E0"
                                      : isIce ? "#6BA8F5"
                                      : isEmber ? "#C98C6B"
                                      : isMono ? "#9CA3AF"
                                      : "#8B5CF6"
-    readonly property color playDeckB: isClubClassic ? "#2380FF"
+    readonly property color playDeckB: isClubClassic ? "#1769E0"
                                      : isIce ? "#6BA8F5"
                                      : isEmber ? "#D69874"
                                      : isMono ? "#A45EFF"

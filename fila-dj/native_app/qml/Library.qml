@@ -7,13 +7,95 @@ Drawer {
     property var theme: null
     function tok(name, fallback) { return (drawer.theme && drawer.theme[name] !== undefined) ? drawer.theme[name] : fallback }
     property var rows: []
+    property var haystacks: []
+    property string appliedQuery: ""
     property var rules: []
     property var plays: []
-    onOpened: { rows=studio.libraryEntries(); rules=studio.smartPlaylists(); mixButton.text=studio.automix() ? "Take over mix" : "Automix this list on A / B" }
+    function refreshRows() {
+        const listRows = studio.libraryEntries() || []
+        const hays = new Array(listRows.length)
+        for (let i = 0; i < listRows.length; ++i) {
+            const t = listRows[i]
+            hays[i] = t ? [t.name, t.artist, t.album, t.genre, t.key, t.playlist, t.bpm, t.bpm ? Math.round(t.bpm) : ""].join(" ").toLowerCase() : ""
+        }
+        haystacks = hays
+        rows = listRows
+    }
+    function requestLoadTrack(deckIdx, path, trackLabel, closeHistory) {
+        if (!path || deckIdx < 0 || deckIdx >= deck.count) return false
+        const st = (typeof studio.deckTransportState === "function")
+            ? studio.deckTransportState(deckIdx)
+            : studio.state(deckIdx)
+        if (st && st.playing) {
+            confirmReplace.targetDeck = deckIdx
+            confirmReplace.targetPath = path
+            confirmReplace.targetLabel = trackLabel || String(path)
+            confirmReplace.closeHistoryOnAccept = !!closeHistory
+            confirmReplace.open()
+            return false
+        }
+        if (studio.openTrack(deckIdx, path)) {
+            if (closeHistory && history.visible) history.close()
+            drawer.close()
+            return true
+        }
+        return false
+    }
+    Timer {
+        id: catalogThrottle
+        interval: 250
+        repeat: false
+        onTriggered: if (drawer.opened) drawer.refreshRows()
+    }
+    Timer {
+        id: queryDebounce
+        interval: 120
+        repeat: false
+        onTriggered: drawer.appliedQuery = query.text
+    }
+    onOpened: { appliedQuery = query.text; refreshRows(); rules=studio.smartPlaylists(); mixButton.text=studio.automix() ? "Take over mix" : "Automix this list on A / B" }
     onClosed: {
+        catalogThrottle.stop()
+        queryDebounce.stop()
+        if (confirmReplace.visible) confirmReplace.reject()
         if (history.visible) history.close()
         if (saveRule.visible) saveRule.close()
         if (edit.visible) edit.close()
+    }
+    Dialog {
+        id: confirmReplace
+        objectName: "phantomLibraryConfirmReplaceDialog"
+        property int targetDeck: 0
+        property string targetPath: ""
+        property string targetLabel: ""
+        property bool closeHistoryOnAccept: false
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(380, Math.max(240, drawer.width - 24))
+        modal: true
+        title: "Deck " + ("ABCD"[targetDeck] || "A") + " is playing"
+        background: Rectangle { radius: 10; color: drawer.tok("surface", "#12141E"); border.color: drawer.tok("warning", "#F59E0B") }
+        contentItem: ColumnLayout {
+            spacing: 10
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: drawer.tok("textPrimary", "#F1F3F7")
+                text: "Replace the currently playing track on Deck " + ("ABCD"[confirmReplace.targetDeck] || "A")
+                    + (confirmReplace.targetLabel ? (" with \"" + confirmReplace.targetLabel + "\"?") : "?")
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Button { Layout.fillWidth: true; text: "Cancel"; onClicked: confirmReplace.reject() }
+                Button { Layout.fillWidth: true; text: "Replace deck"; highlighted: true; onClicked: confirmReplace.accept() }
+            }
+        }
+        onAccepted: {
+            if (studio.openTrack(targetDeck, targetPath)) {
+                if (closeHistoryOnAccept && history.visible) history.close()
+                drawer.close()
+            }
+        }
     }
     Dialog {
         id: saveRule
@@ -46,14 +128,28 @@ Drawer {
                     required property var modelData
                     width: ListView.view ? ListView.view.width : 0
                     text: modelData ? (new Date(modelData.time || 0).toLocaleString()+"  ·  "+(modelData.name || "")) : ""
-                    onClicked: if (modelData && modelData.path && deck.currentIndex >= 0 && deck.currentIndex < deck.count && studio.openTrack(deck.currentIndex,modelData.path)) { history.close(); drawer.close() }
+                    onClicked: if (modelData && modelData.path) drawer.requestLoadTrack(deck.currentIndex, modelData.path, modelData.name || modelData.path, true)
                 }
             }
         }
     }
     Connections {
         target: studio
-        function onCatalogChanged() { if (drawer.opened) drawer.rows = studio.libraryEntries() }
+        function onCatalogChanged() {
+            if (!drawer.opened) return
+            if (studio.libraryScanning) {
+                if (!catalogThrottle.running) catalogThrottle.start()
+            } else {
+                catalogThrottle.stop()
+                drawer.refreshRows()
+            }
+        }
+        function onLibraryScanChanged() {
+            if (drawer.opened && !studio.libraryScanning) {
+                catalogThrottle.stop()
+                drawer.refreshRows()
+            }
+        }
     }
     Dialog {
         id: edit
@@ -126,6 +222,10 @@ Drawer {
                 Layout.fillWidth: true
                 placeholderText: "Title, artist, album, genre, BPM or key"
                 Accessible.name: "Search library"
+                onTextChanged: {
+                    if (text.length === 0) { queryDebounce.stop(); drawer.appliedQuery = "" }
+                    else queryDebounce.restart()
+                }
                 Keys.onEscapePressed: if(text.length > 0) text = ""; else drawer.close()
             }
             Button {
@@ -155,7 +255,8 @@ Drawer {
                 onActivated: {
                     if (currentIndex < 0 || currentIndex >= drawer.rules.length || !drawer.rules[currentIndex].filters) return
                     let r=drawer.rules[currentIndex].filters
-                    query.text=r.query || ""; bpm.text=r.bpm ? String(r.bpm) : ""; energy.text=r.energy ? String(r.energy) : ""
+                    query.text=r.query || ""; queryDebounce.stop(); drawer.appliedQuery=query.text
+                    bpm.text=r.bpm ? String(r.bpm) : ""; energy.text=r.energy ? String(r.energy) : ""
                     sort.currentIndex=r.sort || 0; stars.checked=!!r.favorite
                 }
             }
@@ -183,15 +284,32 @@ Drawer {
             clip: true
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
             model: {
-                const tokens = query.text.trim().toLowerCase().split(/\s+/).filter(Boolean)
+                const tokens = drawer.appliedQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
                 const minBpm = bpm.text.trim().length > 0 ? Number(bpm.text) : NaN
                 const minEnergy = energy.text.trim().length > 0 ? Number(energy.text) : NaN
-                return (drawer.rows || []).filter(t => t && (!stars.checked || t.favorite) &&
-                    (!Number.isFinite(minBpm) || Number(t.bpm || 0) >= minBpm) &&
-                    (!Number.isFinite(minEnergy) || Number(t.energy || 0) >= minEnergy) &&
-                    (sort.currentIndex <= 0 || (sort.currentIndex === 1 ? !!t.lastPlayed : Number(t.rating || 0) >= 4)) &&
-                    (!tokens.length || tokens.every(tok => [t.name,t.artist,t.album,t.genre,t.key,t.playlist,t.bpm,t.bpm ? Math.round(t.bpm) : ""].join(" ").toLowerCase().includes(tok))))
-                    .sort((a,b) => sort.currentIndex === 1 ? ((Number(b.lastPlayed) || 0) - (Number(a.lastPlayed) || 0)) : 0)
+                const rows = drawer.rows || []
+                const hays = drawer.haystacks || []
+                const out = []
+                for (let i = 0; i < rows.length; ++i) {
+                    const t = rows[i]
+                    if (!t) continue
+                    if (stars.checked && !t.favorite) continue
+                    if (Number.isFinite(minBpm) && Number(t.bpm || 0) < minBpm) continue
+                    if (Number.isFinite(minEnergy) && Number(t.energy || 0) < minEnergy) continue
+                    if (sort.currentIndex > 0 && (sort.currentIndex === 1 ? !t.lastPlayed : Number(t.rating || 0) < 4)) continue
+                    if (tokens.length) {
+                        const hay = hays[i] !== undefined ? hays[i] : ""
+                        let ok = true
+                        for (let k = 0; k < tokens.length; ++k) {
+                            if (hay.indexOf(tokens[k]) < 0) { ok = false; break }
+                        }
+                        if (!ok) continue
+                    }
+                    out.push(t)
+                }
+                if (sort.currentIndex === 1)
+                    out.sort((a,b) => (Number(b.lastPlayed) || 0) - (Number(a.lastPlayed) || 0))
+                return out
             }
             delegate: RowLayout {
                 required property var modelData
@@ -199,7 +317,7 @@ Drawer {
                 height: Qt.platform.os === "android" ? 58 : 54
                 Button {
                     text: modelData && modelData.favorite ? "★" : "☆"
-                    onClicked: if (modelData && modelData.path) { studio.toggleFavorite(modelData.path); drawer.rows = studio.libraryEntries() }
+                    onClicked: if (modelData && modelData.path) { studio.toggleFavorite(modelData.path); drawer.refreshRows() }
                 }
                 Image {
                     source: (modelData && modelData.cover) || ""
@@ -234,7 +352,7 @@ Drawer {
                             replacement.oldPath=modelData.path
                             studio.setPlatformPickerActive(true)
                             replacement.open()
-                        } else if (deck.currentIndex >= 0 && deck.currentIndex < deck.count && studio.openTrack(deck.currentIndex,modelData.path)) drawer.close()
+                        } else drawer.requestLoadTrack(deck.currentIndex, modelData.path, modelData.name || modelData.path, false)
                     }
                 }
             }

@@ -227,6 +227,8 @@ public:
   Q_INVOKABLE void action(int deckIdx, int op);
   Q_INVOKABLE double value(int channelKey) const;
   Q_INVOKABLE QVariantMap state(int deckIdx) const;
+  Q_INVOKABLE QVariantMap deckTransportState(int deckIdx) const;
+  Q_INVOKABLE QVariantMap deckMediaMeta(int deckIdx) const;
   Q_INVOKABLE void perform(const QVariantMap& cmd);
   Q_INVOKABLE QVariantMap linkState() const;
   Q_INVOKABLE QVariantMap linkPairingInfo() const;
@@ -390,6 +392,7 @@ private:
     SmartAnalysisResult smart;
     bool tempoRefinementPending{},tempoRefinementDone{};
     unsigned tempoGeneration{};
+    quint64 mediaRevision{};
   };
 
   AudioEngine engine_;
