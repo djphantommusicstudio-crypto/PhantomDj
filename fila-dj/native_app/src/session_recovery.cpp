@@ -10,6 +10,11 @@
 #include <QSaveFile>
 #include <QSysInfo>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <utility>
 
 namespace djfila {
 namespace {
@@ -65,9 +70,98 @@ QByteArray boundedRead(const QString& path,qint64 limit) {
 }
 }
 
-SessionRecovery::SessionRecovery(const QString& directory)
-  :path_(QDir(directory).filePath("session-v1.json")),
+struct SessionRecovery::AsyncWriter {
+  const QString path;
+  const RecordWriter write;
+  std::mutex mutex;
+  std::condition_variable wake;
+  std::optional<QJsonObject> pending,active,durable;
+  std::optional<bool> completion;
+  bool stop{};
+  std::thread worker;
+
+  AsyncWriter(QString file,RecordWriter function):path(std::move(file)),write(std::move(function)),
+    worker([this]{run();}) {}
+  ~AsyncWriter() {
+    { std::lock_guard lock(mutex);stop=true; }
+    wake.notify_one();
+    if (worker.joinable()) worker.join();
+  }
+  void run() {
+    for (;;) {
+      QJsonObject value;
+      {
+        std::unique_lock lock(mutex);
+        wake.wait(lock,[this]{return stop || pending.has_value();});
+        if (!pending && stop) return;
+        value=std::move(*pending);pending.reset();active=value;
+      }
+      bool ok=false;
+      try { ok=write(path,QJsonDocument(value).toJson(QJsonDocument::Compact)); }
+      catch (...) { ok=false; }
+      {
+        std::lock_guard lock(mutex);
+        if (ok) durable=value;
+        completion=ok;
+        active.reset();
+      }
+      wake.notify_all();
+    }
+  }
+  void enqueue(const QJsonObject& value,const QJsonObject& current,bool available) {
+    {
+      std::lock_guard lock(mutex);
+      // A repeated latest value while another record is active must also
+      // supersede any newer pending record (e.g. a seek back).
+      if (active && *active==value) {pending.reset();return;}
+      if (pending && *pending==value) return;
+      if (!active && !pending && available && current==value && !completion) return;
+      pending=value;
+    }
+    wake.notify_one();
+  }
+  void collect(QJsonObject& current,bool& available) {
+    std::lock_guard lock(mutex);
+    if (!completion.has_value()) return;
+    if (durable) {current=*durable;durable.reset();}
+    available=*completion;
+    completion.reset();
+  }
+  void flush() {
+    std::unique_lock lock(mutex);
+    wake.wait(lock,[this]{return !active && !pending;});
+  }
+};
+
+SessionRecovery::SessionRecovery(const QString& directory,RecordWriter writer)
+  :recordWriter_(writer ? std::move(writer) : RecordWriter([](const QString& file,const QByteArray& bytes) {
+      return atomicWrite(file,bytes,kMaxCheckpointBytes);
+    })),
+   path_(QDir(directory).filePath("session-v1.json")),
    reportPath_(QDir(directory).filePath("last-report.txt")) {}
+SessionRecovery::~SessionRecovery() {
+  // No GUI event loop or render callback should wait here: this object is
+  // destroyed after the backend/application loop. Drain before destroying
+  // the worker so no stale running marker can follow a clean marker.
+  flushCheckpoints();
+  writer_.reset();
+}
+void SessionRecovery::collectCheckpointResult() {
+  if (writer_) writer_->collect(current_,available_);
+}
+void SessionRecovery::flushCheckpoints() {
+  if (writer_) writer_->flush();
+  collectCheckpointResult();
+}
+bool SessionRecovery::scheduleCheckpoint(const QVariantList& decks,const QVariantMap& diagnostics) {
+  if (pending_ || sealed_ || started_<=0) return false;
+  collectCheckpointResult();
+  const auto value=record(decks,diagnostics);
+  if (!valid(value)) return false;
+  if (!writer_) writer_=std::make_unique<AsyncWriter>(path_,recordWriter_);
+  writer_->enqueue(value,current_,available_);
+  return true; // queued, not a claim of durable completion
+}
 
 bool SessionRecovery::begin() {
   if (started_>0) return available_;
@@ -110,7 +204,7 @@ QJsonObject SessionRecovery::record(const QVariantList& decks,const QVariantMap&
   return value;
 }
 bool SessionRecovery::writeRecord(const QJsonObject& value) {
-  if (!valid(value) || !atomicWrite(path_,QJsonDocument(value).toJson(QJsonDocument::Compact),kMaxCheckpointBytes)) {
+  if (!valid(value) || !recordWriter_(path_,QJsonDocument(value).toJson(QJsonDocument::Compact))) {
     available_=false;
     return false;
   }
@@ -119,19 +213,25 @@ bool SessionRecovery::writeRecord(const QJsonObject& value) {
   return true;
 }
 bool SessionRecovery::checkpoint(const QVariantList& decks,const QVariantMap& diagnostics) {
-  if (pending_) return false;
+  if (pending_ || sealed_) return false;
+  flushCheckpoints();
   const auto value=record(decks,diagnostics);
   return value==current_ ? true : writeRecord(value);
 }
 bool SessionRecovery::resolve(const QVariantList& decks,const QVariantMap& diagnostics) {
-  if (!pending_ || !writeRecord(record(decks,diagnostics))) return false;
+  if (!pending_) return false;
+  flushCheckpoints(); // pending sessions cannot enqueue a periodic write
+  if (!writeRecord(record(decks,diagnostics))) return false;
   pending_=false;
   readable_=false;
   prior_={};
   return true;
 }
 bool SessionRecovery::markClean() {
-  if (pending_ || current_.isEmpty()) return false;
+  if (pending_ || sealed_) return false;
+  sealed_=true; // reject any later running checkpoint after clean shutdown starts
+  flushCheckpoints(); // main calls after the event loop and backend teardown
+  if (current_.isEmpty()) return false;
   auto value=current_;
   value.insert("running",false);
   return writeRecord(value);

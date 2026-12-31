@@ -59,7 +59,7 @@ QVariantMap StudioBackend::recoveryDiagnostics() const {
 void StudioBackend::checkpointRecovery() {
   if (!recovery_ || recovery_->pending()) return;
   const bool wasAvailable=recovery_->available();
-  recovery_->checkpoint(recoveryDecks(),recoveryDiagnostics());
+  recovery_->scheduleCheckpoint(recoveryDecks(),recoveryDiagnostics());
   if (wasAvailable!=recovery_->available()) emit recoveryChanged();
 }
 
