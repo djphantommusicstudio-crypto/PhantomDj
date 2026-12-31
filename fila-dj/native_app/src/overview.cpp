@@ -42,7 +42,7 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
   QFileInfo fi(path);
   auto key=path.toUtf8()+'\0'+QByteArray::number(fi.size())+'-'+QByteArray::number(fi.lastModified().toMSecsSinceEpoch());
   auto hash=QCryptographicHash::hash(key,QCryptographicHash::Sha256).toHex();
-  QDir cache(QStandardPaths::writableLocation(QStandardPaths::CacheLocation)+"/wave-v1");
+  QDir cache(QStandardPaths::writableLocation(QStandardPaths::CacheLocation)+"/wave-v2");
   if (!cache.mkpath(".")) return result;
   QString stem=cache.filePath(QString::fromLatin1(hash));
   QFile prior(stem+".peaks");
@@ -111,7 +111,8 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
   if (cancel) return result;
   QProcess proc;
   proc.setStandardErrorFile(QProcess::nullDevice());
-  proc.start(program,input+QStringList{"-map","0:a:0","-vn","-ac","1","-ar","12000","-f","f32le","pipe:1"});
+  // Decode stereo at 12 kHz so opposite-phase stereo channels do not cancel to silence.
+  proc.start(program,input+QStringList{"-map","0:a:0","-vn","-ac","2","-ar","12000","-f","f32le","pipe:1"});
   if (!proc.waitForStarted()) return result;
   QString detail(bins,QChar(48));
   float low=0,mid=0;
@@ -122,17 +123,21 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
     if (!proc.bytesAvailable()) proc.waitForReadyRead(100);
     residual.append(proc.read(65536));
     qsizetype pos=0;
-    for (;pos+4<=residual.size();pos+=4,++n) {
-      float x;
-      std::memcpy(&x,residual.constData()+pos,4);
-      if (!std::isfinite(x)) continue;
+    for (;pos+8<=residual.size();pos+=8,++n) {
+      float l, r;
+      std::memcpy(&l,residual.constData()+pos,4);
+      std::memcpy(&r,residual.constData()+pos+4,4);
+      if (!std::isfinite(l) || !std::isfinite(r)) continue;
+      const float mono=0.5f*(l+r);
+      const float peak=std::max(std::abs(l),std::abs(r));
+      const float x=(std::abs(mono)<0.25f*peak) ? (std::abs(l)>=std::abs(r) ? l : r) : mono;
       low+=0.1f*(x-low);
       mid+=0.66f*(x-mid);
-      float a=std::abs(low),b=std::abs(mid-low),c=std::abs(x-mid);
-      int band=a>b && a>c ? 0 : (b>c ? 1 : 2);
+      const float a=std::abs(low),b=std::abs(mid-low),c=std::abs(x-mid);
+      const int band=a>b && a>c ? 0 : (b>c ? 1 : 2);
       const auto bin=std::min<qsizetype>(static_cast<qsizetype>(bins-1),
           static_cast<qsizetype>((static_cast<std::uint64_t>(n)*4ULL*static_cast<std::uint64_t>(bins))/static_cast<std::uint64_t>(frames)));
-      int amp=int(std::min(15.f,std::abs(x)*22));
+      const int amp=int(std::min(15.f,peak*22.f));
       if (amp>((detail.at(bin).unicode()-48)&15)) detail[bin]=QChar(48+16*band+amp);
     }
     residual.remove(0,pos);

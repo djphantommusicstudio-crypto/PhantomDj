@@ -352,8 +352,8 @@ Rectangle {
                 readonly property string paintKey: {
                     const a = liveView.deckSnapshots[0] || liveView.emptyTrack
                     const b = liveView.deckSnapshots[1] || liveView.emptyTrack
-                    return [Math.floor((a.frame || 0)/256), a.count, a.rate, a.speed, a.bpm, a.beatFrame,
-                            Math.floor((b.frame || 0)/256), b.count, b.rate, b.speed, b.bpm, b.beatFrame,
+                    return [Math.floor((a.frame || 0)/256), a.count, a.rate, a.speed, a.bpm, a.beatFrame, a.syncState, a.gridConfirmed,
+                            Math.floor((b.frame || 0)/256), b.count, b.rate, b.speed, b.bpm, b.beatFrame, b.syncState, b.gridConfirmed,
                             liveView.zoom].join("|")
                 }
                 onPaintKeyChanged: requestPaint()
@@ -364,7 +364,6 @@ Rectangle {
                     if(width <= 0 || height <= 0) return
                     let c = getContext("2d")
                     c.clearRect(0, 0, width, height)
-                    let phaseErr = [null, null]
                     for(let dIdx = 0; dIdx < 2; dIdx++){
                         let t = liveView.deckSnapshots[dIdx]
                         if(!t || !t.count || !t.bpm || !(t.rate > 0) || !(t.speed > 0)) continue
@@ -372,8 +371,6 @@ Rectangle {
                         let start = t.frame - span / 2
                         let beat = t.rate * 60 / t.bpm
                         let bf = t.beatFrame || 0
-                        const phase = (((t.frame - bf) / beat) % 1 + 1) % 1
-                        phaseErr[dIdx] = phase > 0.5 ? phase - 1 : phase
                         c.fillStyle = liveView.prefs.colors[dIdx]
                         for(let n = Math.ceil((start - bf) / beat); bf + n * beat < start + span; n++){
                             let pos = bf + n * beat
@@ -385,13 +382,19 @@ Rectangle {
                         }
                     }
                     c.globalAlpha = 1.0
-                    if(phaseErr[0] !== null && phaseErr[1] !== null){
-                        let delta = phaseErr[1] - phaseErr[0]
-                        if(delta > 0.5) delta -= 1
-                        else if(delta < -0.5) delta += 1
-                        const locked = Math.abs(delta) <= 0.12
-                        c.fillStyle = locked ? "rgba(74, 225, 118, 0.35)" : "rgba(255, 181, 46, 0.22)"
-                        c.fillRect(width / 2 - (locked ? 10 : 6), 0, locked ? 20 : 12, height)
+                    // Show green beat-lock glow only when authoritative engine syncState confirms
+                    // matched tempo + beat alignment on trusted/confirmed grids; otherwise stay neutral.
+                    const a = liveView.deckSnapshots[0] || liveView.emptyTrack
+                    const b = liveView.deckSnapshots[1] || liveView.emptyTrack
+                    const syncA = Number(a.syncState || 0), syncB = Number(b.syncState || 0)
+                    const gridTrusted = t => !!t.gridConfirmed || Number(t.bpmConfidence || 0) >= 0.5
+                    const verifiedBeatLock = syncA >= 2 && syncB >= 2 && gridTrusted(a) && gridTrusted(b)
+                    if(verifiedBeatLock){
+                        c.fillStyle = "rgba(74, 225, 118, 0.35)"
+                        c.fillRect(width / 2 - 10, 0, 20, height)
+                    } else if(syncA >= 1 && syncB >= 1){
+                        c.fillStyle = "rgba(148, 163, 184, 0.22)"
+                        c.fillRect(width / 2 - 6, 0, 12, height)
                     }
                 }
             }

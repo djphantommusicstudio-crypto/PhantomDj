@@ -415,13 +415,13 @@ function buildPerformanceChrome() {
     drawDeckGrid(0, false, '#20d8ff')
     drawDeckGrid(1, true, '#ff982e')
 
-    let phaseLocked = Boolean(synced)
-    if (phaseErr[0] !== null && phaseErr[1] !== null) {
+    let phaseLocked = false
+    if (synced && phaseErr[0] !== null && phaseErr[1] !== null) {
       let delta = phaseErr[1] - phaseErr[0]
       if (delta > 0.5) delta -= 1
       else if (delta < -0.5) delta += 1
       phaseLocked = Math.abs(delta) <= 0.12
-      c.fillStyle = phaseLocked ? 'rgba(70,224,101,0.28)' : 'rgba(255,181,46,0.20)'
+      c.fillStyle = phaseLocked ? 'rgba(70,224,101,0.28)' : 'rgba(148,163,184,0.20)'
       c.fillRect(midX - (phaseLocked ? 12 : 7), 0, phaseLocked ? 24 : 14, h)
     }
 

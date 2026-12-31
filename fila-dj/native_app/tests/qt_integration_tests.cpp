@@ -19,6 +19,13 @@
 #include <QSemaphore>
 #include <QTimer>
 #include "threaded_audio_sink.hpp"
+#include "overview.hpp"
+#include "media.hpp"
+#include <QCryptographicHash>
+#include <QDataStream>
+#include <QDateTime>
+#include <QFile>
+#include <QFileInfo>
 #include <QUuid>
 #include <QStandardPaths>
 #include "studio_backend.hpp"
@@ -1129,6 +1136,148 @@ private slots:
     QCOMPARE(studio.midiMappings().size(), 0);
     QCOMPARE(studio.importMidiProfile(exported), 2);
     QCOMPARE(studio.midiMappings().size(), 2);
+  }
+
+  void testStereoAntiphaseWaveformAndCacheV2() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto writeStereoWav = [](const QString& path, int seconds, double freqHz, bool antiphase) -> bool {
+      QFile f(path);
+      if (!f.open(QIODevice::WriteOnly)) return false;
+      const int rate = 48000;
+      const int frames = seconds * rate;
+      const quint32 dataBytes = static_cast<quint32>(frames * 4);
+      QDataStream s(&f);
+      s.setByteOrder(QDataStream::LittleEndian);
+      s.writeRawData("RIFF", 4);
+      s << quint32(36 + dataBytes);
+      s.writeRawData("WAVEfmt ", 8);
+      s << quint32(16) << quint16(1) << quint16(2) << quint32(rate)
+        << quint32(rate * 4) << quint16(4) << quint16(16);
+      s.writeRawData("data", 4);
+      s << dataBytes;
+      QByteArray pcm(static_cast<qsizetype>(dataBytes), 0);
+      for (int i = 0; i < frames; ++i) {
+        const double l = 0.55 * std::sin(2.0 * 3.141592653589793 * freqHz * i / rate);
+        const double r = antiphase ? -l : l;
+        qToLittleEndian(static_cast<qint16>(std::lround(l * 32767.0)), pcm.data() + i * 4);
+        qToLittleEndian(static_cast<qint16>(std::lround(r * 32767.0)), pcm.data() + i * 4 + 2);
+      }
+      const bool ok = f.write(pcm) == pcm.size();
+      f.close();
+      return ok;
+    };
+
+    const QString antiPath = dir.filePath(QStringLiteral("antiphase_stereo.wav"));
+    const QString deckBPath = dir.filePath(QStringLiteral("deck_b_stereo.wav"));
+    QVERIFY(writeStereoWav(antiPath, 3, 120.0, true));
+    QVERIFY(writeStereoWav(deckBPath, 3, 220.0, false));
+
+    const size_t frames = 3 * 48000;
+    const size_t bins = std::clamp<size_t>(frames / 480, 1, 65536);
+
+    // 1. Seed a stale silent wave-v1 cache entry for the exact same file key.
+    QFileInfo fi(antiPath);
+    const auto key = antiPath.toUtf8() + '\0' + QByteArray::number(fi.size()) + '-' +
+                     QByteArray::number(fi.lastModified().toMSecsSinceEpoch());
+    const auto hash = QCryptographicHash::hash(key, QCryptographicHash::Sha256).toHex();
+    QDir v1Dir(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/wave-v1"));
+    QVERIFY(v1Dir.mkpath(QStringLiteral(".")));
+    {
+      QFile stale(v1Dir.filePath(QString::fromLatin1(hash) + QStringLiteral(".peaks")));
+      QVERIFY(stale.open(QIODevice::WriteOnly));
+      QCOMPARE(stale.write(QByteArray(static_cast<qsizetype>(bins), '0')), static_cast<qint64>(bins));
+      stale.close();
+    }
+
+    auto maxAmpOf = [](const QString& peaks) {
+      int best = 0;
+      for (QChar ch : peaks) best = std::max(best, (ch.unicode() - 48) & 15);
+      return best;
+    };
+
+    // 2. Overview::compute must ignore wave-v1, decode stereo without anti-phase cancellation, and cache in wave-v2.
+    std::atomic_bool cancel{false};
+    const auto overview = djfila::Overview::compute(antiPath, frames, cancel);
+    QCOMPARE(overview.detail.size(), static_cast<qsizetype>(bins));
+    QVERIFY(!overview.small.isEmpty());
+    QVERIFY2(maxAmpOf(overview.detail) >= 8, "Anti-phase stereo overview collapsed to silence or read stale wave-v1 cache");
+    QVERIFY2(maxAmpOf(overview.small) >= 8, "Anti-phase stereo smallWave collapsed to silence");
+
+    QDir v2Dir(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/wave-v2"));
+    QVERIFY(QFileInfo(v2Dir.filePath(QString::fromLatin1(hash) + QStringLiteral(".peaks"))).isFile());
+    const auto cached = djfila::Overview::compute(antiPath, frames, cancel);
+    QCOMPARE(cached.detail, overview.detail);
+    QCOMPARE(cached.small, overview.small);
+
+    // 3. Progressive Media::prepare() peaks must also preserve anti-phase stereo amplitude.
+    djfila::Media media(antiPath);
+    QVERIFY(media.prepare());
+    QVERIFY2(maxAmpOf(media.waveform()) >= 8, "Progressive Media waveform collapsed on anti-phase stereo");
+
+    // 4. Dual-deck streamed playback remains stable while portrait/landscape QML waveforms render.
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    auto studioStorage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *studioStorage;
+    QSignalSpy loaded(&studio, &djfila::StudioBackend::loaded);
+    QVERIFY(studio.openTrack(0, antiPath));
+    QVERIFY(studio.openTrack(1, deckBPath));
+    QTRY_VERIFY_WITH_TIMEOUT(loaded.count() >= 2, 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0).value(QStringLiteral("smallWave")).toString().isEmpty() &&
+                             !studio.state(1).value(QStringLiteral("smallWave")).toString().isEmpty(), 15000);
+    QVERIFY(maxAmpOf(studio.state(0).value(QStringLiteral("wave")).toString()) >= 8);
+
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 1}});
+    QVERIFY(studio.state(0).value(QStringLiteral("playing")).toBool());
+    QVERIFY(studio.state(1).value(QStringLiteral("playing")).toBool());
+
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+      warnings.append(w);
+    });
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+    QVERIFY(!engine.rootObjects().isEmpty());
+    auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+
+    auto& io = studio.audioIo();
+    io.startStream(256, 2);
+    io.setRealtimeActive(true);
+    const qint64 startA = studio.state(0).value(QStringLiteral("frame")).toLongLong();
+    const qint64 startB = studio.state(1).value(QStringLiteral("frame")).toLongLong();
+    int nonFinite = 0, silentBlocks = 0;
+    for (int step = 0; step < 40; ++step) {
+      if (step == 10) window->resize(390, 844);
+      if (step == 25) window->resize(844, 390);
+      const QByteArray block = io.read(256 * 2 * sizeof(float));
+      QCOMPARE(block.size(), static_cast<qsizetype>(256 * 2 * sizeof(float)));
+      const auto* samples = reinterpret_cast<const float*>(block.constData());
+      float pk = 0.0f;
+      for (int i = 0; i < 512; ++i) {
+        if (!std::isfinite(samples[i])) ++nonFinite;
+        pk = std::max(pk, std::abs(samples[i]));
+      }
+      if (pk < 1e-4f) ++silentBlocks;
+      if (step % 5 == 0) QTest::qWait(20);
+    }
+    const qint64 endA = studio.state(0).value(QStringLiteral("frame")).toLongLong();
+    const qint64 endB = studio.state(1).value(QStringLiteral("frame")).toLongLong();
+    const qulonglong stalls = studio.diagnosticsMap().value(QStringLiteral("decoderStalls")).toULongLong();
+    io.setRealtimeActive(false);
+    io.stopStream();
+    QCOMPARE(nonFinite, 0);
+    QCOMPARE(silentBlocks, 0);
+    QCOMPARE(stalls, 0ULL);
+    QVERIFY(endA > startA + 4096);
+    QVERIFY(endB > startB + 4096);
+    if (!warnings.isEmpty()) {
+      for (const auto& w : warnings) qWarning() << "QML warning:" << w.toString();
+    }
+    QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings during dual-deck streamed waveform rendering");
   }
 };
 
