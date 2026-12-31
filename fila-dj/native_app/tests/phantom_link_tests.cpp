@@ -1,3 +1,4 @@
+#include <memory> // Heavy native engine fixtures must not exhaust the Windows thread stack.
 #include "phantom_link.hpp"
 #include "studio_backend.hpp"
 
@@ -36,7 +37,8 @@ private slots:
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
 
-    djfila::StudioBackend host;
+    auto hostStorage = std::make_unique<djfila::StudioBackend>();
+    auto& host = *hostStorage;
     QVERIFY(host.loadDemoTracks());
     // Load Deck C with real audio so authoritative readiness guard allows Controller 2 playback
     std::vector<float> deckCBuf(48000, 0.25f);
@@ -86,7 +88,8 @@ private slots:
     QVERIFY2(sawRateLimited, "Expected RATE_LIMITED lockout after 5 invalid PIN attempts");
 
     // 3. Valid pairing from fresh host (so rate limiter table is clean) + trusted revocation
-    djfila::StudioBackend host2;
+    auto host2Storage = std::make_unique<djfila::StudioBackend>();
+    auto& host2 = *host2Storage;
     QVERIFY(host2.loadDemoTracks());
     host2.linkStartHost(static_cast<int>(djfila::LinkOperatingMode::RemoteController),
                         QStringLiteral("PHANTOM Main"), 0, false);
@@ -121,7 +124,8 @@ private slots:
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
 
-    djfila::StudioBackend host;
+    auto hostStorage = std::make_unique<djfila::StudioBackend>();
+    auto& host = *hostStorage;
     QVERIFY(host.loadDemoTracks());
     // Load Deck C with real audio so authoritative readiness guard allows Controller 2 playback
     std::vector<float> deckCBuf(48000, 0.25f);
@@ -196,7 +200,8 @@ private slots:
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
 
-    djfila::StudioBackend host;
+    auto hostStorage = std::make_unique<djfila::StudioBackend>();
+    auto& host = *hostStorage;
     QVERIFY(host.loadDemoTracks());
     // Load Deck C with real audio so authoritative readiness guard allows Controller 2 playback
     std::vector<float> deckCBuf(48000, 0.25f);
@@ -283,7 +288,8 @@ private slots:
                        QVariantMap{{"name","Host Track B"},{"frame",0},{"wave","234"},{"count",48000},{"rate",48000}}};
     host.publishHostStateSnapshot({{"kind","snapshot"},{"decks",decks},{"mixer",QVariantList{0.5,0.8,0.85,1.0}}});
 
-    djfila::StudioBackend client;
+    auto clientStorage = std::make_unique<djfila::StudioBackend>();
+    auto& client = *clientStorage;
     QVERIFY(client.loadDemoTracks());
     client.linkConnectManual(QStringLiteral("127.0.0.1"), host.status().value("tcpPort").toInt(),
         host.pairingInfo().value("pin").toString(), host.status().value("fingerprint").toString(), 1);
@@ -343,7 +349,8 @@ private slots:
                                 QStringLiteral("sine=frequency=330:duration=2:sample_rate=48000"), wavPath}),
              0);
 
-    djfila::StudioBackend host;
+    auto hostStorage = std::make_unique<djfila::StudioBackend>();
+    auto& host = *hostStorage;
     QSignalSpy scanSpy(&host, &djfila::StudioBackend::catalogChanged);
     host.scanFolder(QUrl::fromLocalFile(musicDir));
     QTRY_VERIFY_WITH_TIMEOUT(scanSpy.count() >= 1 && !host.libraryEntries().isEmpty(), 5000);

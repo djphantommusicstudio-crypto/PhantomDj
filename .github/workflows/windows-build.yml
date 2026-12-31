@@ -84,4 +84,14 @@ jobs:
         if: github.ref_name == 'compatibility-stabilization' || github.ref_name == 'audio-engine-stability'
         shell: pwsh
         working-directory: fila-dj
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\test-windows.ps1
+        run: |
+          # Test-only executable; native runtime still uses the packaged libav libraries.
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "FFmpeg test fixture tool installation failed." }
+            $env:PATH = "$env:ChocolateyInstall\bin;$env:PATH"
+          }
+          ffmpeg -version
+          if ($LASTEXITCODE -ne 0) { throw "FFmpeg test fixture tool failed preflight." }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\test-windows.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
