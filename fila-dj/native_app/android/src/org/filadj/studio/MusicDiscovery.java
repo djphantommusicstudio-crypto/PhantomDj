@@ -9,6 +9,8 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.CancellationSignal;
+import android.os.SystemClock;
+import java.lang.ref.WeakReference;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 
@@ -17,8 +19,11 @@ import org.json.JSONObject;
 
 /** User-initiated, metadata-only lookup of shared music. No filesystem traversal. */
 public final class MusicDiscovery {
-    static final int REQUEST_MUSIC = 0x504D;
-    private static volatile boolean permissionPending = false;
+    private static final long REQUEST_LIMIT_MS = 45000L;
+    private static int nextRequest = 0x504D;
+    private static int pendingRequest = -1;
+    private static long permissionDeadline;
+    private static WeakReference<Activity> permissionOwner = new WeakReference<>(null);
     // Only the native serial index worker reads/writes cursor. Cancellation may
     // be requested on Qt's GUI thread and interrupts the provider query.
     private static Cursor cursor;
@@ -31,30 +36,71 @@ public final class MusicDiscovery {
                 ? Manifest.permission.READ_MEDIA_AUDIO : Manifest.permission.READ_EXTERNAL_STORAGE;
     }
 
-    public static int permissionState() {
-        Activity activity = PhantomActivity.activity();
-        if (activity == null) return 0;
-        if (activity.checkSelfPermission(permission()) == PackageManager.PERMISSION_GRANTED) return 1;
-        return permissionPending ? 2 : 0;
+    private static void clearPermissionRequest() {
+        pendingRequest = -1;
+        permissionDeadline = 0;
+        permissionOwner.clear();
     }
 
-    public static boolean requestPermission() {
+    private static boolean pendingFor(Activity activity) {
+        if (pendingRequest < 0) return false;
+        if (permissionOwner.get() != activity || activity == null || activity.isDestroyed() ||
+                activity.isFinishing() || SystemClock.elapsedRealtime() >= permissionDeadline) {
+            clearPermissionRequest();
+            return false;
+        }
+        return true;
+    }
+
+    public static synchronized int permissionState() {
+        Activity activity = PhantomActivity.activity();
+        if (activity == null || activity.isDestroyed() || activity.isFinishing()) {
+            clearPermissionRequest();
+            return 0;
+        }
+        if (activity.checkSelfPermission(permission()) == PackageManager.PERMISSION_GRANTED) {
+            clearPermissionRequest();
+            return 1;
+        }
+        return pendingFor(activity) ? 2 : 0;
+    }
+
+    public static synchronized boolean requestPermission() {
         final Activity activity = PhantomActivity.activity();
-        if (activity == null) return false;
-        if (permissionState() == 1 || permissionPending) return true;
-        permissionPending = true;
+        if (activity == null || activity.isDestroyed() || activity.isFinishing()) return false;
+        if (permissionState() == 1 || pendingFor(activity)) return true;
+        // Only explicit Find Music invokes this method. A request cancelled
+        // in Qt may still have a live Android dialog; attach to that request
+        // until it completes/expires, never start overlapping dialogs.
+        final int request = nextRequest++;
+        if (nextRequest >= 0x6000) nextRequest = 0x5000;
+        pendingRequest = request;
+        permissionOwner = new WeakReference<>(activity);
+        permissionDeadline = SystemClock.elapsedRealtime() + REQUEST_LIMIT_MS;
         activity.runOnUiThread(() -> {
-            try {
-                activity.requestPermissions(new String[]{permission()}, REQUEST_MUSIC);
-            } catch (RuntimeException e) {
-                permissionPending = false;
+            synchronized (MusicDiscovery.class) {
+                if (pendingRequest != request || !pendingFor(activity) ||
+                        PhantomActivity.activity() != activity) return;
+                try {
+                    activity.requestPermissions(new String[]{permission()}, request);
+                } catch (RuntimeException e) {
+                    clearPermissionRequest();
+                }
             }
         });
         return true;
     }
 
-    static void permissionResult(int requestCode) {
-        if (requestCode == REQUEST_MUSIC) permissionPending = false;
+    static synchronized void permissionResult(Activity activity, int requestCode) {
+        // Late callbacks from an expired, replaced or destroyed Activity can
+        // never clear a newer request. The actual OS permission is queried
+        // independently for every discovery and every content URI load.
+        if (pendingRequest == requestCode && permissionOwner.get() == activity)
+            clearPermissionRequest();
+    }
+
+    static synchronized void activityDestroyed(Activity activity) {
+        if (permissionOwner.get() == activity) clearPermissionRequest();
     }
 
     private static String[] projection() {

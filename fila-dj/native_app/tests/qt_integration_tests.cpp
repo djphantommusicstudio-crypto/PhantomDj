@@ -778,6 +778,48 @@ private slots:
     studio->settings_.remove("library/discoveryRoots");
   }
 
+  void testLargeLibraryBatchHeartbeatAndUnchangedRescan() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString fixture=dir.filePath("tone-000.wav");
+    QCOMPARE(QProcess::execute("ffmpeg",{"-nostdin","-v","error","-y","-f","lavfi","-i",
+      "sine=frequency=220:duration=0.2:sample_rate=48000","-f","wav",fixture}),0);
+    constexpr int count=240;
+    for (int i=1;i<count;++i)
+      QVERIFY(QFile::copy(fixture,dir.filePath(QString("tone-%1.wav").arg(i,3,10,QChar('0')))));
+    auto studio=std::make_unique<djfila::StudioBackend>();
+    int ticks=0;
+    QTimer heartbeat;
+    heartbeat.setInterval(8);
+    connect(&heartbeat,&QTimer::timeout,this,[&ticks] { ++ticks; });
+    heartbeat.start();
+    QSignalSpy changes(studio.get(),&djfila::StudioBackend::catalogChanged);
+    studio->scanFolder(QUrl::fromLocalFile(dir.path()));
+    QTRY_VERIFY_WITH_TIMEOUT(!studio->libraryScanning(),60000);
+    QCOMPARE(studio->libraryEntries().size(),count);
+    QVERIFY(ticks>0);
+    qInfo()<<"Library scan heartbeat ticks"<<ticks;
+    QVERIFY(changes.count()>=10);
+    const QString canonical=QFileInfo(fixture).canonicalFilePath();
+    studio->toggleFavorite(canonical);
+    studio->updateTrack(canonical,"rating",5);
+    studio->updateTrack(canonical,"playlist","Large library fixture");
+    const auto before=studio->libraryEntries();
+    changes.clear();
+    studio->rescanMusic();
+    QTRY_VERIFY_WITH_TIMEOUT(!studio->libraryScanning(),60000);
+    QCOMPARE(studio->libraryEntries(),before);
+    QCOMPARE(changes.count(),0);
+    // Cancellation immediately after restarting cannot delete any old row or
+    // commit a stale generation; the following complete rescan still works.
+    studio->rescanMusic();
+    studio->cancelLibraryScan();
+    studio->rescanMusic();
+    QTRY_VERIFY_WITH_TIMEOUT(!studio->libraryScanning(),60000);
+    QCOMPARE(studio->libraryEntries(),before);
+    heartbeat.stop();
+  }
+
   void testDiscoveredUriMetadataMergePreservesUserData() {
     auto studio=std::make_unique<djfila::StudioBackend>();
     const QString uri="content://media/external_primary/audio/media/42";
