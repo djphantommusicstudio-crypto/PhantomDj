@@ -187,6 +187,7 @@ qint64 EngineAudioIoDevice::readData(char* data, qint64 maxlen) {
 }
 
 void EngineAudioIoDevice::renderFloatFrames(float* data,std::size_t n) noexcept {
+  const auto recordToken=recorder_?recorder_->captureToken():RecorderAdmission::kClosed;
   controlPlane_.drain(*engine_);
   splitCueOutput_.store(controlPlane_.splitCueEnabled(),std::memory_order_relaxed);
   // Pop live mic input if available (never blocks)
@@ -228,10 +229,10 @@ void EngineAudioIoDevice::renderFloatFrames(float* data,std::size_t n) noexcept 
   micMuted_.store(m0.mute, std::memory_order_relaxed);
   micFeedbackHz_.store(m0.feedback.feedbackDetected() ? m0.feedback.detectedFrequency() : 0.0f, std::memory_order_relaxed);
 
-  if (recorder_ && recorder_->active()) {
-    recorder_->pushStemStereo(0, outL_.data(), outR_.data(), n);
-    recorder_->pushStemStereo(1, musL_.data(), musR_.data(), n);
-    recorder_->pushStemStereo(2, micL_.data(), micR_.data(), n);
+  if (recorder_ && !(recordToken&RecorderAdmission::kClosed)) {
+    const RecorderStereoBlock stems[]={{outL_.data(),outR_.data()},
+      {musL_.data(),musR_.data()},{micL_.data(),micR_.data()}};
+    recorder_->pushStereoBatch(recordToken,stems,3,n);
   }
 
   const float* buses[][2]={{nullptr,nullptr},{outL_.data(),outR_.data()},

@@ -249,6 +249,27 @@ private slots:
     QVERIFY(!studio.automix());QVERIFY(e.deckTransitionStatus()==Status::Cancelled);
   }
 
+  void testRecordingLifecycleThroughStudio() {
+    QTemporaryDir dir;QVERIFY(dir.isValid());
+    auto storage=std::make_unique<djfila::StudioBackend>();auto& studio=*storage;
+    QVERIFY(studio.loadDemoTracks());studio.perform({{"id",0},{"op","play"},{"value",1}});
+    auto& io=studio.audioIo();io.startStream(256,2,48000,djfila::DevicePcm::Int16,2048);io.setRealtimeActive(true);
+    QByteArray packet(2048*4,0);
+    for(int n=0;n<3;++n) {
+      QDir parent(dir.path());const QString folder=parent.filePath(QString::number(n));
+      QVERIFY(studio.startMultitrackRecording(folder,false));
+      QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
+      studio.stopMultitrackRecording();
+      QVERIFY(!studio.recorderStatus().value("active").toBool());
+      QCOMPARE(studio.recorderStatus().value("framesWritten").toLongLong(),2048LL);
+      const auto files=QDir(folder).entryInfoList({"*.wav"},QDir::Files);
+      QCOMPARE(files.size(),3);
+      for(const auto& file:files)QCOMPARE(file.size(),qint64(44+2048*4));
+      QVERIFY(studio.state(0).value("playing").toBool());
+    }
+    io.setRealtimeActive(false);io.stopStream();
+  }
+
   void testExportCopies() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());

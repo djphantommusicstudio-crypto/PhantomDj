@@ -95,11 +95,23 @@ bool MultitrackWavRecorder::start(
   }
 
   running_.store(true, std::memory_order_release);
-  writer_ = std::thread(&MultitrackWavRecorder::writerLoop, this);
+  try {
+    writer_ = std::thread(&MultitrackWavRecorder::writerLoop, this);
+  } catch (const std::system_error&) {
+    running_=false;
+    lastError_="Recording writer could not start";
+    stop();
+    return false;
+  }
+  admission_.reopen();
   return true;
 }
 
 void MultitrackWavRecorder::stop() {
+  admission_.close();
+  // Control thread only: writer stays alive while the bounded, already
+  // admitted render block finishes. No producer can enter after close.
+  while(admission_.busy())std::this_thread::yield();
   running_.store(false,std::memory_order_release);
   if (writer_.joinable()) writer_.join();
   for (auto& s : stems_) {
@@ -112,7 +124,29 @@ void MultitrackWavRecorder::stop() {
 }
 
 void MultitrackWavRecorder::pushStemStereo(std::size_t stemIdx, const float* L, const float* R, std::size_t n) noexcept {
-  if (!running_.load(std::memory_order_acquire) || stemIdx >= stems_.size() || !L || !n) return;
+  if(!L || !n || !admission_.tryEnter(captureToken()))return;
+  struct Release {RecorderAdmission& a;~Release(){a.leave();}} release{admission_};
+  if(stemIdx>=stems_.size())return;
+  pushAccepted(stemIdx,L,R,n);
+}
+
+void MultitrackWavRecorder::pushStereoBatch(std::uint64_t token,const RecorderStereoBlock* blocks,std::size_t count,std::size_t n) noexcept {
+  if(!blocks || !n || !count || !admission_.tryEnter(token))return;
+  struct Release {RecorderAdmission& a;~Release(){a.leave();}} release{admission_};
+  if(count!=stems_.size())return;
+  // All stems accept the same prefix, so ring pressure cannot skew stems.
+  // Only the consumer can increase available space after this snapshot.
+  std::size_t accepted=n;
+  for(std::size_t i=0;i<count;++i) {
+    if(!blocks[i].left)return;
+    accepted=std::min(accepted,(65536-1-stems_[i]->ring.available())/2);
+  }
+  for(std::size_t i=0;i<count;++i)if(accepted)
+    pushAccepted(i,blocks[i].left,blocks[i].right,accepted);
+  if(accepted<n)droppedFrames_.fetch_add((n-accepted)*count,std::memory_order_relaxed);
+}
+
+void MultitrackWavRecorder::pushAccepted(std::size_t stemIdx,const float* L,const float* R,std::size_t n) noexcept {
   auto& ring = stems_[stemIdx]->ring;
   const float* rPtr = R ? R : L;
   float interleaved[512];
@@ -140,6 +174,7 @@ void MultitrackWavRecorder::writerLoop() {
     std::lock_guard lock(errorMutex_);
     lastError_=error;
     diskWarning_=true;
+    admission_.close();
     running_=false;
   };
   const auto limit=segmentBytes_/(format_==WavFormat::Float32 ? 8 : 4);
@@ -202,7 +237,7 @@ void MultitrackWavRecorder::writerLoop() {
 
 RecorderStatus MultitrackWavRecorder::status() const {
   RecorderStatus st;
-  st.active = running_.load(std::memory_order_relaxed);
+  st.active = active();
   st.format = format_;
   st.droppedFrames = droppedFrames_.load(std::memory_order_relaxed);
   st.diskWarning = diskWarning_.load(std::memory_order_relaxed);

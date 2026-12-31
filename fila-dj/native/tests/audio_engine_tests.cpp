@@ -801,6 +801,64 @@ void testRecordingSegments() {
   std::filesystem::remove_all(base);
 }
 
+void testRecordingLifecycleAdmission() {
+  RecorderAdmission gate;
+  assert(!gate.tryEnter(gate.token()));
+  gate.reopen();const auto old=gate.token();
+  assert(gate.tryEnter(old));
+  gate.close();assert(gate.busy() && !gate.tryEnter(old));
+  gate.leave();assert(!gate.busy());
+  gate.reopen();assert(gate.token()!=old && !gate.tryEnter(old));
+  assert(gate.tryEnter(gate.token()));gate.leave();
+
+  auto base=std::filesystem::temp_directory_path()/("phantom-recording-lifecycle-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directory(base);
+  auto specs=[&](int run) {
+    std::vector<RecorderStemSpec> out;
+    for(const char* name:{"master","music","mic"})
+      out.push_back({name,(base/(std::to_string(run)+"-"+name+".wav")).string()});
+    return out;
+  };
+  MultitrackWavRecorder rec;
+  std::vector<float> signal(512,.1f);
+  const RecorderStereoBlock blocks[]={{signal.data(),signal.data()},{signal.data(),signal.data()},{signal.data(),signal.data()}};
+  auto first=specs(0);
+  assert(rec.start(48000,WavFormat::Pcm16,first,0));
+  const auto stale=rec.captureToken();rec.pushStereoBatch(stale,blocks,3,512);rec.stop();
+  for(auto& stem:first)assert(std::filesystem::file_size(stem.filePath)==44+512*4);
+  auto next=specs(1);
+  assert(rec.start(48000,WavFormat::Float32,next,0));
+  rec.pushStereoBatch(stale,blocks,3,512);
+  rec.pushStereoBatch(rec.captureToken(),blocks,3,512);rec.stop();
+  for(auto& stem:next)assert(std::filesystem::file_size(stem.filePath)==44+512*8);
+  assert(!rec.start(48000,WavFormat::Pcm16,{{"bad",(base/"missing"/"bad.wav").string()}},0));
+  assert(!rec.active());
+  assert(rec.start(48000,WavFormat::Pcm16,specs(2),0));rec.stop();
+
+  // Actual 512-frame producer races rapid stop/restart. Each three-stem WAV
+  // group must preserve equal lengths, even when ring pressure drops frames.
+  std::atomic<bool> quit{};
+  std::thread producer([&]{
+    while(!quit.load(std::memory_order_relaxed)) {
+      const auto token=rec.captureToken();
+      rec.pushStereoBatch(token,blocks,3,512);
+      std::this_thread::yield();
+    }
+  });
+  for(int i=3;i<33;++i) {
+    const auto files=specs(i);assert(rec.start(48000,WavFormat::Pcm16,files,0));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    rec.stop();
+    const auto size=std::filesystem::file_size(files[0].filePath);
+    for(auto& stem:files)assert(std::filesystem::file_size(stem.filePath)==size);
+    assert(rec.status().framesWritten==(size-44)/4);
+    assert(rec.status().droppedFrames%3==0);
+  }
+  quit=true;producer.join();rec.stop();
+  std::filesystem::remove_all(base);
+  std::cout<<"[RECORDER] admission generation, stale block rejection, aligned stems, restart and error recovery OK\n";
+}
+
 void testSoundboardEngine() {
   using namespace djfila;
   SoundboardEngine sb;
@@ -1205,7 +1263,7 @@ int main(int argc,char** argv) {
   testSingleDeckTransition();
   testAutomateControlPolicy();
   if(argc==2 && std::string_view(argv[1])=="--stability-only") {
-    testSmartEngineStability();testOpeningTempoRefinement();testRealtimeControlOwnership();testTempoCoalescingAndOrdering();testPluginFaultQuarantine();
+    testRecordingLifecycleAdmission();testSmartEngineStability();testOpeningTempoRefinement();testRealtimeControlOwnership();testTempoCoalescingAndOrdering();testPluginFaultQuarantine();
     testMalformedPcmGuard();testReverseBoundaries();testDecoderRecovery();
     std::cout<<"PHANTOM focused stability regressions passed.\n";return 0;
   }
@@ -1213,6 +1271,7 @@ int main(int argc,char** argv) {
   testPhantomLinkCryptoAndQr();
   testSoundboardEngine();
   testRecordingSegments();
+  testRecordingLifecycleAdmission();
   testWsolaKeyLockPrecision();
   testLoudnessAndTruePeakStandards();
   testAdvancedFeedbackSuppression();
