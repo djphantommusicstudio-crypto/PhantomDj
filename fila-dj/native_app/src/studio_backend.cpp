@@ -62,6 +62,11 @@ void EngineAudioIoDevice::startStream(int frames,int channels,int sampleRate,Dev
   blockFrames_=std::clamp(frames,1,512);
   transportFrames_=std::clamp(transportFrames,0,int(kMaxTransportFrames));
   if (!outputAdapter_.configure(sampleRate,channels_,physicalChannels,sampleFormat,blockFrames_)) return;
+  // Per-stream refill cadence. Reset only after stopping the sink.
+  lastRefill_={}; lastRefillFrames_=0;
+  lateRefills.store(0,std::memory_order_relaxed);
+  maxRefillGapMicros.store(0,std::memory_order_relaxed);
+  refillFrames.store(0,std::memory_order_relaxed);
   for (int i = 0; i < 4; ++i) {
     routePair_[i].store((std::uint64_t(i==0?1:0)<<32)|std::bit_cast<std::uint32_t>(i==0?1.f:0.f),std::memory_order_relaxed);
   }
@@ -147,6 +152,24 @@ qint64 EngineAudioIoDevice::readData(char* data, qint64 maxlen) {
   const std::size_t n = std::min(maxFrames,transportFrames_ ? kMaxTransportFrames : std::size_t(blockFrames_));
   const auto bytes = static_cast<qint64>(n*outputAdapter_.frameBytes());
   const auto started=std::chrono::steady_clock::now();
+  if (transportFrames_) {
+    // Android's two-packet queue can hide one scheduling delay. Measure the
+    // refill cadence independently of DSP execution time: a slow GUI/OS event
+    // loop will otherwise look like cheap DSP even when the sink starves.
+    if (lastRefillFrames_) {
+      const auto gap=std::chrono::duration_cast<std::chrono::microseconds>(started-lastRefill_).count();
+      const auto expected=lastRefillFrames_*1000000ULL/outputAdapter_.rate();
+      if (gap>0) {
+        const auto micros=static_cast<std::uint64_t>(gap);
+        if (micros>maxRefillGapMicros.load(std::memory_order_relaxed))
+          maxRefillGapMicros.store(micros,std::memory_order_relaxed);
+        if (micros>2*expected+2000) ++lateRefills;
+      }
+    }
+    lastRefill_=started;
+    lastRefillFrames_=n;
+    refillFrames.fetch_add(n,std::memory_order_relaxed);
+  }
   if (processing_.test_and_set()) {
     ++editConflicts;
     outputAdapter_.silence(data,n);
@@ -248,6 +271,10 @@ StudioBackend::StudioBackend(QObject* parent)
   phantomStartupTrace("backend: members constructed");
   pool_.setMaxThreadCount(2);
   indexer_.setMaxThreadCount(1);
+#ifdef Q_OS_ANDROID
+  // Waveform/index scanning is opportunistic, not a playback deadline.
+  indexer_.setThreadPriority(QThread::LowPriority);
+#endif
   QDir dir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
   dir.mkpath(".");
   if (sqlite3_open(dir.filePath("djfila_smart.sqlite").toUtf8(), &catalog_)==SQLITE_OK) {
@@ -273,7 +300,7 @@ StudioBackend::StudioBackend(QObject* parent)
   mixTimer->start(40);
   auto* protection=new QTimer(this);
   connect(protection,&QTimer::timeout,this,[this] {
-    quint64 pressure=audioIo_.slowCallbacks.load()+audioIo_.editConflicts.load()+audioIo_.inputDrops.load()+sinkUnderruns_;
+    quint64 pressure=audioIo_.slowCallbacks.load()+audioIo_.editConflicts.load()+audioIo_.inputDrops.load()+sinkUnderruns_+audioIo_.lateRefills.load();
     for (auto& src:sources_) if (src) pressure+=src->stalls.load();
     const auto snapshot=audioIo_.engineSnapshot();
     if(pendingControlRecovery_ && (snapshot.rejectedHandled>=pendingControlRecovery_ || !audioSink_)) {
@@ -1037,6 +1064,15 @@ QAudioFormat chooseDeviceFormat(const QAudioDevice& device, int channels) {
   const auto preferred=device.preferredFormat();
   QAudioFormat format;
   format.setChannelCount(channels);
+#ifdef Q_OS_ANDROID
+  // Use Android's advertised native rate/PCM where possible; avoid forcing
+  // floating-point OpenSL ES conversion or mismatched hardware sample clocks.
+  if (preferred.channelCount()==channels && device.isFormatSupported(preferred))
+    return preferred;
+  format.setSampleRate(preferred.sampleRate()>0 ? preferred.sampleRate() : AudioOutputAdapter::kEngineRate);
+  format.setSampleFormat(QAudioFormat::Int16);
+  if (device.isFormatSupported(format)) return format;
+#endif
   format.setSampleRate(AudioOutputAdapter::kEngineRate);
   format.setSampleFormat(QAudioFormat::Float);
   if (device.isFormatSupported(format)) return format;
@@ -1144,7 +1180,7 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
   // DSP is prepared once at 48 kHz with bounded block capacity. Reopening a
   // sink must not reset EQ, effects, samples, deck phase or pending controls.
   phantomStartupTrace("backend: constructing audio sink");
-  audioSink_=std::make_unique<QAudioSink>(device,fmt);
+  audioSink_=std::make_unique<StudioAudioSink>(device,fmt);
   phantomStartupTrace("backend: audio sink constructed");
   const bool mobile=PlatformAudioSession::isAndroidPlatform();
   const auto deviceFrames=outputTransportFrames(activeBufferSize_,fmt.sampleRate(),mobile);
@@ -1154,8 +1190,8 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
   audioIo_.setSplitCueOutput(splitCue_);
   if (sameRoute) for (int i=0;i<(channels+1)/2;++i) audioIo_.setPair(i,buses[i],levels[i]);
 
-  const QPointer<QAudioSink> sink(audioSink_.get());
-  connect(audioSink_.get(), &QAudioSink::stateChanged, this, [this,sink](QtAudio::State state) {
+  const QPointer<StudioAudioSink> sink(audioSink_.get());
+  connect(audioSink_.get(), &StudioAudioSink::stateChanged, this, [this,sink](QtAudio::State state) {
     if (!sink || sink.data()!=audioSink_.get()) return;
     if (state==QtAudio::StoppedState) {
       const auto error=sink->error();
@@ -1173,7 +1209,13 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
   if (!audioSink_) return false;
   audioIo_.setRealtimeActive(true);
   phantomStartupTrace("backend: starting audio sink");
+#ifdef Q_OS_ANDROID
+  audioSink_->start([this](char* data,qint64 bytes) {
+    return audioIo_.pullTransport(data,bytes);
+  },qint64(deviceFrames)*fmt.bytesPerFrame());
+#else
   audioSink_->start(&audioIo_);
+#endif
   phantomStartupTrace("backend: audio sink start returned");
   if (audioSink_->error()!=QtAudio::NoError || audioSink_->state()==QtAudio::StoppedState) {
     const auto error=audioSink_->error();
@@ -1807,9 +1849,9 @@ void StudioBackend::applyMicPreset(int ch, const QString& presetName) {
   const QMap<QString,QString> names{{"Clean Vocal","Clean Voice"},{"Live Singer","Concert Vocals"},
     {"Radio Voice","Radio Announcer"},{"Festival Announcer","Festival Hype"},{"Concert Hall","Live Hall"},
     {"Studio Vocal","Podcast"},{"Rap Vocal","Professional MC"},{"Reggae Dub","Karaoke"}};
+  audioIo_.beginDeckChange();
   auto& mic=engine_.mic(ch);
   auto gain=mic.gain.target();
-  audioIo_.beginDeckChange();
   engine_.applyMicPreset(ch,names.value(presetName,presetName).toStdString());
   mic.gain.setTarget(std::min(gain,0.55f));
   if (presetName=="Reggae Dub") {
@@ -2434,7 +2476,11 @@ QVariantMap StudioBackend::diagnosticsMap() const {
   m[QStringLiteral("peakProcessMs")] = d.peakProcessMs;
   quint64 stalls=0, errors=0;
   for (auto& src:sources_) if (src) { stalls+=src->stalls.load(); errors+=src->failures.load(); }
-  m["callbackMisses"]=qulonglong(audioIo_.callbackMisses.load());
+  m["callbackMisses"]=qulonglong(audioIo_.callbackMisses.load()+audioIo_.lateRefills.load());
+  m["lateRefills"]=qulonglong(audioIo_.lateRefills.load());
+  m["renderDeadlineMisses"]=qulonglong(audioIo_.callbackMisses.load());
+  m["refillFrames"]=qulonglong(audioIo_.refillFrames.load());
+  m["maxRefillGapMicros"]=qulonglong(audioIo_.maxRefillGapMicros.load());
   m["editConflicts"]=qulonglong(audioIo_.editConflicts.load());
   m["controlQueueRejected"]=qulonglong(audioIo_.rejectedControls());
   m["inputDrops"]=qulonglong(audioIo_.inputDrops.load());
@@ -2491,3 +2537,4 @@ QVariantMap StudioBackend::hardwareCapsMap() const {
 }
 
 } // namespace djfila
+

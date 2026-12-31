@@ -16,6 +16,7 @@
 
 #include <QAudioDevice>
 #include <QAudioSink>
+#include "threaded_audio_sink.hpp"
 #include <QAudioSource>
 #include <QIODevice>
 #include <QMediaDevices>
@@ -28,6 +29,7 @@
 #include <QVariantMap>
 
 #include <array>
+#include <chrono>
 #include <memory>
 #include <mutex>
 
@@ -84,6 +86,7 @@ public:
   // Producer must be stopped. Only the render owner (or exclusive cold edit) may move the consumer tail.
   void clearInput() { beginDeckChange();micInRing_.clear();endDeckChange(); }
   std::atomic_uint64_t callbackMisses{}, slowCallbacks{}, editConflicts{}, inputDrops{}, inputStarved{};
+  std::atomic_uint64_t lateRefills{}, refillFrames{}, maxRefillGapMicros{};
   std::atomic_bool inputActive{};
   bool tryEdit() { return !processing_.test_and_set(); }
   void beginDeckChange() {
@@ -94,6 +97,8 @@ public:
     if(engine_) controlPlane_.publish(*engine_);
     processing_.clear();
   }
+  // Sink worker calls only the render operation, not QIODevice internals.
+  qint64 pullTransport(char* data, qint64 bytes) { return readData(data,bytes); }
   void stopStream();
   void pushLiveMicBlock(const float* samples, std::size_t n);
 
@@ -117,6 +122,8 @@ private:
   mutable RealtimeEngineSnapshot uiSnapshot_{};
   int blockFrames_{256}, channels_{2}, transportFrames_{};
   static constexpr std::size_t kMaxTransportFrames=16384;
+  std::chrono::steady_clock::time_point lastRefill_{};
+  std::size_t lastRefillFrames_{};
   std::array<float,512> boothL_{},boothR_{},stageL_{},stageR_{};
   std::array<std::atomic<std::uint64_t>,4> routePair_{};
   std::atomic<float> micInPeak_{0.0f}, micOutPeak_{0.0f}, micFeedbackHz_{0.0f};
@@ -366,7 +373,12 @@ private:
   EngineAudioIoDevice audioIo_;
 
   QMediaDevices mediaDevices_;
-  std::unique_ptr<QAudioSink> audioSink_;
+#ifdef Q_OS_ANDROID
+  using StudioAudioSink=ThreadedAudioSink;
+#else
+  using StudioAudioSink=QAudioSink;
+#endif
+  std::unique_ptr<StudioAudioSink> audioSink_;
   std::unique_ptr<QAudioSource> audioSource_;
   QIODevice* micSourceIo_{nullptr};
   PhantomLinkService link_;
@@ -435,3 +447,4 @@ private:
 };
 
 } // namespace djfila
+

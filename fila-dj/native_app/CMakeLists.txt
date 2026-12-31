@@ -79,6 +79,8 @@ endforeach()
 
 add_library(djfila_backend STATIC
   src/studio_backend.hpp
+  src/threaded_audio_sink.hpp
+  src/threaded_audio_sink.cpp
   src/android_saf.hpp
   src/android_saf.cpp
   src/update_verifier.hpp
@@ -274,3 +276,4 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
   install(FILES resources/linux/phantom.desktop DESTINATION share/applications)
   install(DIRECTORY resources/linux/icons DESTINATION share)
 endif()
+

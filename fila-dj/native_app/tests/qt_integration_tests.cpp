@@ -16,6 +16,9 @@
 #include <QQuickItem>
 #include <QProcess>
 #include <QTemporaryDir>
+#include <QSemaphore>
+#include <QTimer>
+#include "threaded_audio_sink.hpp"
 #include <QUuid>
 #include <QStandardPaths>
 #include "studio_backend.hpp"
@@ -348,6 +351,78 @@ private slots:
       io.startStream(256,2,48000,DevicePcm::Int16);
       QCOMPARE(io.read(1024*4).size(),256*4);
     }
+  }
+
+  void testAndroidSinkWorkerRunsWhileGuiBlocked() {
+    using namespace djfila;
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto aPath=dir.filePath("deck-a.wav"),bPath=dir.filePath("deck-b.mp3");
+    QCOMPARE(QProcess::execute("ffmpeg",{"-nostdin","-v","error","-f","lavfi","-i",
+      "sine=frequency=437:duration=12:sample_rate=44100",aPath}),0);
+    QCOMPARE(QProcess::execute("ffmpeg",{"-nostdin","-v","error","-f","lavfi","-i",
+      "sine=frequency=719:duration=12:sample_rate=48000","-q:a","3",bPath}),0);
+    Media a(aPath),b(bPath);
+    QVERIFY(a.prepare());
+    QVERIFY(b.prepare());
+    a.start();b.start();
+    auto engine=std::make_unique<AudioEngine>();
+    engine->prepare(48000,256);
+    engine->loadDeckBuffer(0,{}, {},120);
+    engine->loadDeckBuffer(1,{}, {},120);
+    engine->deck(0).stream=&a;
+    engine->deck(1).stream=&b;
+    engine->deck(0).playing=true;
+    engine->deck(1).playing=true;
+    EngineAudioIoDevice io(engine.get(),nullptr,nullptr);
+    constexpr int rate=44100;
+    const int packetFrames=outputTransportFrames(256,rate,true);
+    constexpr int packetCount=430; // >9s, crosses actual 8-second decode windows
+    const auto packetBytes=qint64(packetFrames)*4;
+    io.startStream(256,2,rate,DevicePcm::Int16,packetFrames);
+    io.setRealtimeActive(true);
+    QSemaphore finished;
+    AudioSinkWorker worker;
+    QTimer* tick=nullptr;
+    AudioWorkerPullDevice* source=nullptr;
+    int pulls=0,shortReads=0,silentPackets=0;
+    bool onAudioThread=false;
+    auto* guiThread=QThread::currentThread();
+    worker.invoke([&] {
+      source=new AudioWorkerPullDevice([&](char* out,qint64 bytes) {
+        onAudioThread=QThread::currentThread()!=guiThread;
+        return io.pullTransport(out,bytes);
+      },packetBytes);
+      source->setParent(worker.context());
+      tick=new QTimer(worker.context());
+      tick->setTimerType(Qt::PreciseTimer);
+      QObject::connect(tick,&QTimer::timeout,tick,[&] {
+        const auto out=source->read(packetBytes);
+        if (out.size()!=packetBytes) ++shortReads;
+        bool nonzero=false;
+        for (char byte:out) if (byte!=0) {nonzero=true;break;}
+        if (!nonzero) ++silentPackets;
+        if (++pulls==packetCount) {tick->stop();finished.release();}
+      });
+      tick->start(20);
+    });
+    // No GUI events processed: models database, QML or media-picker stalls.
+    // The actual pull adapter and both streaming decoders must keep running.
+    const bool completed=finished.tryAcquire(1,25000);
+    worker.invoke([&] {delete tick;delete source;});
+    io.stopStream();
+    QVERIFY2(completed,"The dedicated audio event loop stopped during a GUI stall");
+    QVERIFY(onAudioThread);
+    QCOMPARE(pulls,packetCount);
+    QCOMPARE(shortReads,0);
+    QCOMPARE(silentPackets,0);
+    QCOMPARE(a.stalls.load(),quint64(0));
+    QCOMPARE(b.stalls.load(),quint64(0));
+    QCOMPARE(io.editConflicts.load(),quint64(0));
+    QCOMPARE(io.refillFrames.load(),quint64(packetFrames)*packetCount);
+    const double expected=double(packetFrames)*packetCount*48000.0/rate;
+    for (int deck=0;deck<2;++deck)
+      QVERIFY(std::abs(engine->deck(deck).playhead-expected)<40.0);
   }
 
   void testLocalMediaAndCatalog() {
@@ -1002,3 +1077,4 @@ private slots:
 
 QTEST_MAIN(DjFilaQtIntegrationTests)
 #include "qt_integration_tests.moc"
+
