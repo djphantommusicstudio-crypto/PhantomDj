@@ -32,6 +32,7 @@ try {
     $env:PATH = ($ExtraPath -join ";") + ";" + $env:PATH
   }
   $env:QT_QPA_PLATFORM = "offscreen"
+  $env:QT_QUICK_BACKEND = "software"
 
   Write-Host "=== 1. C++20 Audio, DSP, MIDI, Smart Engine & Crypto Suite ===" -ForegroundColor Cyan
   & (Join-Path $BuildDir "native_core\djfila_audio_tests.exe")
@@ -60,7 +61,7 @@ try {
   }
 } finally {
   $env:PATH = $SavedPath
-  Remove-Item Env:\QT_QPA_PLATFORM -ErrorAction SilentlyContinue
+  Remove-Item Env:\QT_QPA_PLATFORM,Env:\QT_QUICK_BACKEND -ErrorAction SilentlyContinue
 }
 
 Write-Host "ALL WINDOWS x64 AUTOMATED TESTS PASSED." -ForegroundColor Green

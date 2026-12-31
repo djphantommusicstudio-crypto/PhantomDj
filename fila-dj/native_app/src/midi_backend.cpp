@@ -158,7 +158,7 @@ void StudioBackend::handleMidiControl(const MidiControlEvent& ev) {
   }
   if (target == QLatin1String("talkover.toggle")) {
     if (ev.pressed) {
-      const bool next = !(engine_.currentTalkoverGain() < 0.99f);
+      const bool next = !(audioIo_.engineSnapshot().talkoverGain < 0.99f);
       setTalkover(next, -32.0, -10.0, 12.0, 220.0, true, false);
       midi_.sendLedFeedback("talkover.toggle", next);
       emit concertUpdated();
@@ -341,8 +341,8 @@ void StudioBackend::releaseMidiJogs() {
     // Do not release another device's or a mouse/touch gesture.
     if (link_.status().value("role") == QLatin1String("client")) {
       perform({{"id",d},{"op","wheel"},{"drag",false},{"bend",0.0}});
-    } else if (engine_.deck(d).scratching) {
-      engine_.setDeckScratch(d,false,0.f);
+    } else {
+      submitControl({AudioControlOp::Scratch,d,0,0,0,0,false});
     }
   }
 }

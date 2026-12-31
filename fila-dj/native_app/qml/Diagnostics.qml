@@ -120,6 +120,7 @@ ScrollView {
                       "\nBlock Budget: " + Number(root.diag.estimatedLatencyMs).toFixed(2) + " ms  |  Last Process: " + Number(root.diag.lastProcessMs).toFixed(3) + " ms" +
                       "\nDSP CPU Load: " + Number(root.diag.dspLoadPercent).toFixed(2) + "%  |  Peak Block: " + Number(root.diag.peakProcessMs).toFixed(3) + " ms" +
                       "\nLate callbacks: " + root.diag.callbackMisses + "  |  Skipped for edits: " + root.diag.editConflicts +
+                      "  |  Rejected controls: " + (root.diag.controlQueueRejected || 0) +
                       "\nMic samples missing: " + root.diag.inputStarved + "  |  Dropped: " + root.diag.inputDrops +
                       (root.diag.indexPaused ? "\nBackground indexing paused to protect playback" : "") +
                       "\nDecoder stalls: " + root.diag.decoderStalls + "  |  Read failures: " + root.diag.decoderErrors +

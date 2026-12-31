@@ -102,33 +102,7 @@ if ($VcpkgInstalled -and (Test-Path (Join-Path $VcpkgInstalled "bin"))) {
   Get-ChildItem (Join-Path $VcpkgInstalled "bin\*.dll") | Copy-Item -Destination $StageDir -Force
 }
 
-Write-Host "=== 5. Clean-Environment Standalone Startup Verification ===" -ForegroundColor Cyan
-$SavedPath = $env:PATH
-try {
-  $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-  $env:QT_QPA_PLATFORM = "offscreen"
-  # PHANTOM.exe is a Windows GUI executable: direct invocation can return
-  # before the program exits. Wait for the real process, with a bounded timeout.
-  $startup = Start-Process -FilePath (Join-Path $StageDir "PHANTOM.exe") `
-    -ArgumentList "--check-startup" -WorkingDirectory $StageDir -PassThru
-  try {
-    if (-not $startup.WaitForExit(120000)) {
-      $startup.Kill()
-      $startup.WaitForExit()
-      throw "PHANTOM.exe --check-startup exceeded 120 seconds."
-    }
-    if ($startup.ExitCode -ne 0) {
-      throw "PHANTOM.exe --check-startup failed with exit code $($startup.ExitCode)."
-    }
-  } finally {
-    $startup.Dispose()
-  }
-} finally {
-  $env:PATH = $SavedPath
-  Remove-Item Env:\QT_QPA_PLATFORM -ErrorAction SilentlyContinue
-}
-
-Write-Host "=== 6. Package Portable ZIP & Offline Inno Setup Installer ===" -ForegroundColor Cyan
+Write-Host "=== 5. Package Portable ZIP & Offline Inno Setup Installer ===" -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 $PortableZip = Join-Path $DistDir "PHANTOM-Portable-x64.zip"
 if (Test-Path $PortableZip) { Remove-Item -Force $PortableZip }
@@ -143,7 +117,7 @@ if (Test-Path $InnoSetup) {
   Write-Warning "Inno Setup 6 (ISCC.exe) not found at '$InnoSetup' — Portable ZIP built, Setup EXE skipped."
 }
 
-Write-Host "=== 7. Generate SHA-256 Checksums & Version Metadata ===" -ForegroundColor Cyan
+Write-Host "=== 6. Generate SHA-256 Checksums & Version Metadata ===" -ForegroundColor Cyan
 $Artifacts = @()
 $HashLines = @()
 foreach ($file in @($SetupExe, $PortableZip)) {
@@ -173,11 +147,53 @@ if (-not $VersionMatch.Success) { throw "Unable to identify PHANTOM source versi
   sourceCommit = $SourceCommit
   build = 109
   automatedTests = $(if ($SkipTests) { "not-run-in-package-script" } else { "passed" })
+  startupVerification = "pending"
   hardwareVerified = $false
   platform = "windows-x64"
   builtAtUtc = (Get-Date).ToUniversalTime().ToString("o")
   artifacts = $Artifacts
 } | ConvertTo-Json -Depth 4) | Set-Content -Encoding utf8 (Join-Path $DistDir "PHANTOM-Windows-x64.json")
+
+Write-Host "=== 7. Clean-Environment Standalone Startup Verification ===" -ForegroundColor Cyan
+$SavedPath = $env:PATH
+$Trace = Join-Path $DistDir "PHANTOM-startup-trace.txt"
+$Stdout = Join-Path $DistDir "PHANTOM-startup-stdout.txt"
+$Stderr = Join-Path $DistDir "PHANTOM-startup-stderr.txt"
+Remove-Item $Trace,$Stdout,$Stderr -Force -ErrorAction SilentlyContinue
+$Metadata = Join-Path $DistDir "PHANTOM-Windows-x64.json"
+$StartupResult = "failed"
+try {
+  $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+  $env:QT_QPA_PLATFORM = "offscreen"
+  $env:QT_QUICK_BACKEND = "software"
+  $env:PHANTOM_STARTUP_TRACE = $Trace
+  $env:QT_DEBUG_PLUGINS = "1"
+  $startup = Start-Process -FilePath (Join-Path $StageDir "PHANTOM.exe") `
+    -ArgumentList "--check-startup" -WorkingDirectory $StageDir -PassThru `
+    -RedirectStandardOutput $Stdout -RedirectStandardError $Stderr
+  try {
+    if (-not $startup.WaitForExit(120000)) {
+      $startup.Kill()
+      $startup.WaitForExit()
+      throw "PHANTOM.exe --check-startup exceeded 120 seconds."
+    }
+    if ($startup.ExitCode -ne 0) {
+      throw "PHANTOM.exe --check-startup failed with exit code $($startup.ExitCode)."
+    }
+    $StartupResult = "passed"
+  } finally {
+    $startup.Dispose()
+  }
+} finally {
+  $env:PATH = $SavedPath
+  Remove-Item Env:\QT_QPA_PLATFORM,Env:\QT_QUICK_BACKEND,Env:\PHANTOM_STARTUP_TRACE,Env:\QT_DEBUG_PLUGINS -ErrorAction SilentlyContinue
+  $record = Get-Content $Metadata -Raw | ConvertFrom-Json
+  $record.startupVerification = $StartupResult
+  $record | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 $Metadata
+  if (Test-Path $Trace) { Write-Host "Startup trace (last 80 lines):"; Get-Content $Trace -Tail 80 }
+  else { Write-Warning "Native startup did not reach the first trace marker." }
+  if (Test-Path $Stderr) { Get-Content $Stderr -Tail 40 }
+}
 
 Write-Host "DONE. Verified Windows x64 artifacts in ${DistDir}:" -ForegroundColor Green
 $HashLines | ForEach-Object { Write-Host "  $_" }

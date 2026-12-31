@@ -8,6 +8,7 @@
 #include <QDirIterator>
 #include <QJsonDocument>
 #include "studio_backend.hpp"
+#include "startup_trace.hpp"
 #include "recording_export.hpp"
 
 #include <QAudioFormat>
@@ -25,6 +26,7 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -51,10 +53,7 @@ EngineAudioIoDevice::EngineAudioIoDevice(
   sbL_.assign(2048, 0.0f);
   sbR_.assign(2048, 0.0f);
   micScratch_.assign(2048, 0.0f);
-  for (int i = 0; i < 4; ++i) {
-    routeBus_[i].store(0, std::memory_order_relaxed);
-    routeLevel_[i].store(0.0f, std::memory_order_relaxed);
-  }
+  for (auto& pair:routePair_) pair.store(0,std::memory_order_relaxed);
 }
 
 void EngineAudioIoDevice::startStream(int frames,int channels,int sampleRate,DevicePcm sampleFormat) {
@@ -63,8 +62,7 @@ void EngineAudioIoDevice::startStream(int frames,int channels,int sampleRate,Dev
   blockFrames_=std::clamp(frames,1,512);
   if (!outputAdapter_.configure(sampleRate,channels_,physicalChannels,sampleFormat,blockFrames_)) return;
   for (int i = 0; i < 4; ++i) {
-    routeBus_[i].store(i == 0 ? 1 : 0, std::memory_order_relaxed);
-    routeLevel_[i].store(i == 0 ? 1.0f : 0.0f, std::memory_order_relaxed);
+    routePair_[i].store((std::uint64_t(i==0?1:0)<<32)|std::bit_cast<std::uint32_t>(i==0?1.f:0.f),std::memory_order_relaxed);
   }
   if (!isOpen()) open(QIODevice::ReadOnly|QIODevice::Unbuffered);
 }
@@ -73,17 +71,16 @@ bool EngineAudioIoDevice::setPair(int pair,int bus,float level) {
   if (pair<0 || pair>=channels_/2 || bus<0 || bus>channels_/2 ||
       !std::isfinite(level) || level<0 || level>1) return false;
   // Lock-free atomic pair routing update: never blocks or mutes audio callback.
-  routeLevel_[pair].store(level, std::memory_order_relaxed);
-  routeBus_[pair].store(bus, std::memory_order_release);
+  routePair_[pair].store((std::uint64_t(bus)<<32)|std::bit_cast<std::uint32_t>(level),std::memory_order_release);
   return true;
 }
 
 int EngineAudioIoDevice::routeBus(int pair) const {
-  return pair>=0 && pair<channels_/2 ? routeBus_[pair].load(std::memory_order_acquire) : 0;
+  return pair>=0 && pair<channels_/2 ? int(routePair_[pair].load(std::memory_order_acquire)>>32) : 0;
 }
 
 float EngineAudioIoDevice::routeLevel(int pair) const {
-  return pair>=0 && pair<channels_/2 ? routeLevel_[pair].load(std::memory_order_relaxed) : 0.f;
+  return pair>=0 && pair<channels_/2 ? std::bit_cast<float>(std::uint32_t(routePair_[pair].load(std::memory_order_acquire))) : 0.f;
 }
 
 bool EngineAudioIoDevice::hasRoute(int bus) const {
@@ -101,12 +98,39 @@ bool EngineAudioIoDevice::hasSplitCueRoute() const {
   return outputAdapter_.channels()==2 && hasRoute(1) && splitCueOutput_.load(std::memory_order_relaxed);
 }
 
+void EngineAudioIoDevice::setRealtimeActive(bool active) {
+  // The caller owns sink lifecycle: start before callbacks; stop after sink->stop().
+  if (engine_) {
+    if (!active) controlPlane_.drain(*engine_,RealtimeControlPlane::kCapacity);
+    uiSnapshot_=RealtimeControlPlane::capture(*engine_);controlPlane_.publish(*engine_);
+  }
+  realtimeActive_.store(active,std::memory_order_release);
+}
+bool EngineAudioIoDevice::submitControl(const AudioControlCommand& cmd) {
+  if (!engine_ || !RealtimeControlPlane::valid(cmd)) return false;
+  if (realtimeActive_.load(std::memory_order_acquire)) return controlPlane_.submit(cmd);
+  controlPlane_.apply(*engine_,cmd);
+  controlPlane_.publish(*engine_);
+  splitCueOutput_.store(controlPlane_.splitCueEnabled(),std::memory_order_relaxed);
+  return true;
+}
+RealtimeEngineSnapshot EngineAudioIoDevice::engineSnapshot() const noexcept {
+  if(!engine_) return {};
+  if (!realtimeActive_.load(std::memory_order_acquire)) return RealtimeControlPlane::capture(*engine_);
+  // Only the one Qt control thread reads this fallback cache.
+  controlPlane_.read(uiSnapshot_);
+  return uiSnapshot_;
+}
 void EngineAudioIoDevice::stopStream() {
+  while(processing_.test_and_set())std::this_thread::yield();
+  setRealtimeActive(false);
+  controlPlane_.clearPending();
   if (isOpen()) close();
+  processing_.clear();
 }
 
 void EngineAudioIoDevice::pushLiveMicBlock(const float* samples, std::size_t n) {
-  if (samples && n) {
+  if (samples && n && inputActive.load(std::memory_order_acquire)) {
     const auto accepted=micInRing_.push(samples,n);
     if (accepted<n) inputDrops.fetch_add(n-accepted,std::memory_order_relaxed);
   }
@@ -133,11 +157,14 @@ qint64 EngineAudioIoDevice::readData(char* data, qint64 maxlen) {
 }
 
 void EngineAudioIoDevice::renderFloatFrames(float* data,std::size_t n) noexcept {
+  controlPlane_.drain(*engine_);
+  splitCueOutput_.store(controlPlane_.splitCueEnabled(),std::memory_order_relaxed);
   // Pop live mic input if available (never blocks)
-  const std::size_t gotMic = micInRing_.pop(micScratch_.data(), n);
-  if (inputActive && gotMic<n) inputStarved+=n-gotMic;
+  const bool liveInput=inputActive.load(std::memory_order_acquire);
+  const std::size_t gotMic = liveInput ? micInRing_.pop(micScratch_.data(),n) : 0;
+  if (liveInput && gotMic<n) inputStarved+=n-gotMic;
   if (gotMic < n) std::fill(micScratch_.begin() + gotMic, micScratch_.begin() + n, 0.0f);
-  const float* micPtr = gotMic > 0 ? micScratch_.data() : nullptr;
+  const float* micPtr = gotMic > 0 && inputActive.load(std::memory_order_acquire) ? micScratch_.data() : nullptr;
 
   EngineOutputs outs;
   outs.masterL = outL_.data();
@@ -161,6 +188,7 @@ void EngineAudioIoDevice::renderFloatFrames(float* data,std::size_t n) noexcept 
 
   engine_->process(micPtr ? &micPtr : nullptr, micPtr ? 1 : 0, sbPtrL, sbPtrR, nullptr, nullptr, outs, n);
   if (soundcheck_) soundcheck_->renderTestTone(outs, engine_->hardwareCapabilities(), n);
+  controlPlane_.publish(*engine_);
 
   // Publish lock-free mic telemetry snapshot for UI meter polling.
   const auto& m0 = engine_->mic(0);
@@ -179,12 +207,13 @@ void EngineAudioIoDevice::renderFloatFrames(float* data,std::size_t n) noexcept 
   const float* buses[][2]={{nullptr,nullptr},{outL_.data(),outR_.data()},
     {hpL_.data(),hpR_.data()},{boothL_.data(),boothR_.data()},{stageL_.data(),stageR_.data()}};
   for (int pair=0;pair<channels_/2;++pair) {
-    int bus = routeBus_[pair].load(std::memory_order_acquire);
+    const auto packed=routePair_[pair].load(std::memory_order_acquire);
+    int bus=int(packed>>32);
     // The engine produces the master-L / cue-R split on its headphone bus.
     // Explicit stereo split-cue mode must actually send that bus to the sink.
     if (channels_==2 && outputAdapter_.channels()==2 && bus==1 &&
         splitCueOutput_.load(std::memory_order_relaxed)) bus=2;
-    const float level = routeLevel_[pair].load(std::memory_order_relaxed);
+    const float level=std::bit_cast<float>(std::uint32_t(packed));
     for (size_t i=0;i<n;++i) {
       float sample[2]{};
       if (bus) for (int side=0;side<2;++side)
@@ -211,6 +240,7 @@ StudioBackend::StudioBackend(QObject* parent)
       audioIo_(&engine_, &soundcheck_, &recorder_, &soundboard_, this),
       link_(QString::fromStdString(databaseFile()), QString(), this),
       settings_(QStringLiteral("DjFila"), QStringLiteral("Studio")) {
+  phantomStartupTrace("backend: members constructed");
   pool_.setMaxThreadCount(2);
   indexer_.setMaxThreadCount(1);
   QDir dir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
@@ -240,6 +270,26 @@ StudioBackend::StudioBackend(QObject* parent)
   connect(protection,&QTimer::timeout,this,[this] {
     quint64 pressure=audioIo_.slowCallbacks.load()+audioIo_.editConflicts.load()+audioIo_.inputDrops.load();
     for (auto& src:sources_) if (src) pressure+=src->stalls.load();
+    const auto snapshot=audioIo_.engineSnapshot();
+    if(pendingControlRecovery_ && (snapshot.rejectedHandled>=pendingControlRecovery_ || !audioSink_)) {
+      // Restore UI shadow values from the render owner after overflow discarded commands.
+      mixerValues_[0]=snapshot.crossfade;mixerValues_[1]=snapshot.masterGain;
+      curveIdx_=snapshot.curve;splitCue_=snapshot.splitCue;cueMix_=snapshot.cueBlend;
+      for(int i=0;i<4;++i) {
+        const auto& d=snapshot.decks[i];
+        mixerValues_[2+4*i]=d.volume;mixerValues_[3+4*i]=1.+d.eqLowDb/18.;
+        mixerValues_[4+4*i]=1.+d.eqMidDb/18.;mixerValues_[5+4*i]=1.+d.eqHighDb/18.;
+      }
+      pendingControlRecovery_=0;emit safetyChanged();emit changed();
+    }
+    for(int i=0;i<4;++i) {
+      const bool failed=snapshot.decks[i].decodeStatus==PlaybackAvailability::Failed;
+      if(failed && !reportedDecodeFailure_[i]) {
+        if(previewDeck_==i) stopTransitionPreview();
+        emit problem(QStringLiteral("Deck %1 stopped: audio decode failed. Press Play to retry or load another track.").arg(QChar('A'+i)));
+      }
+      reportedDecodeFailure_[i]=failed;
+    }
     if (pressure>lastPressure_) cooldownTicks_=20;
     else if (cooldownTicks_>0) --cooldownTicks_;
     lastPressure_=pressure;
@@ -252,13 +302,17 @@ StudioBackend::StudioBackend(QObject* parent)
   mixerValues_[1] = 0.8;
   for (int d = 0; d < 4; ++d) mixerValues_[2 + d * 4] = 0.85;
 
+  phantomStartupTrace("backend: preparing native audio engine");
   engine_.prepare(48000.0, AudioOutputAdapter::kMaxBlock);
+  phantomStartupTrace("backend: native audio engine prepared");
   soundcheck_.prepare(48000.0);
   soundboard_.prepare(48000.0);
   engine_.setMasterGain(0.8f);
   engine_.setCrossfader(0.5f, CrossfaderCurve::Smooth);
 
+  phantomStartupTrace("backend: enumerating audio devices");
   refreshAudioDevices();
+  phantomStartupTrace("backend: audio devices enumerated");
   connect(&mediaDevices_, &QMediaDevices::audioOutputsChanged, this, &StudioBackend::refreshAudioDevices);
   connect(&mediaDevices_, &QMediaDevices::audioInputsChanged, this, &StudioBackend::refreshAudioDevices);
 
@@ -301,27 +355,21 @@ StudioBackend::StudioBackend(QObject* parent)
     emit linkUpdated();
   });
   connect(&link_, &PhantomLinkService::transferCompleted, this, &StudioBackend::linkTransferDone);
+  phantomStartupTrace("backend: initializing MIDI");
   initMidi();
+  phantomStartupTrace("backend: MIDI initialized");
   connect(&link_, &PhantomLinkService::linkNotice, this, &StudioBackend::problem);
   connect(&link_, &PhantomLinkService::hostRemoteCommand, this, [this](const QString&, const QVariantMap& cmd) {
     perform(cmd);
   });
   connect(&link_, &PhantomLinkService::hostRemoteJog, this, [this](const QString&, int deckIdx, bool touching, double velocity, double bend) {
     if (deckIdx < 0 || deckIdx >= 4) return;
-    auto& d = engine_.deck(static_cast<std::size_t>(deckIdx));
-    if (touching) {
-      engine_.setDeckScratch(static_cast<std::size_t>(deckIdx), true, static_cast<float>(velocity));
-    } else {
-      engine_.setDeckScratch(static_cast<std::size_t>(deckIdx), false, 0.0f);
-      if (std::abs(bend) > 1e-4 && d.frames() > 0) {
-        d.playhead = std::clamp(d.playhead + bend * 480.0, 0.0, static_cast<double>(d.frames()));
-      }
-    }
+    submitControl({AudioControlOp::Scratch,deckIdx,velocity,bend,0,0,touching});
     emit changed();
   });
   connect(&link_, &PhantomLinkService::hostScratchForceRelease, this, [this](int deckIdx) {
     if (deckIdx < 0 || deckIdx >= 4) return;
-    engine_.setDeckScratch(static_cast<std::size_t>(deckIdx), false, 0.0f);
+    submitControl({AudioControlOp::Scratch,deckIdx,0,0,0,0,false});
     emit changed();
   });
   connect(&link_, &PhantomLinkService::hostLibraryRequested, this, [this](const QString& deviceId, const QString& query, int offset, int limit) {
@@ -401,6 +449,7 @@ StudioBackend::StudioBackend(QObject* parent)
 }
 
 StudioBackend::~StudioBackend() {
+  phantomStartupTrace("backend: destructor begin");
   stopTransitionPreview();
   stopMultitrackRecording();
   enableMicrophone(false);
@@ -410,6 +459,7 @@ StudioBackend::~StudioBackend() {
   pauseIndex_=true; indexer_.clear(); indexer_.waitForDone();
   pool_.clear(); pool_.waitForDone();
   sqlite3_close(catalog_);
+  phantomStartupTrace("backend: destructor body finished");
 }
 
 bool StudioBackend::outputActive() const {
@@ -556,15 +606,15 @@ void StudioBackend::setSplitCue(bool on) {
     return;
   }
   if (!on && previewDeck_>=0) stopTransitionPreview();
+  if(!submitControl({AudioControlOp::SplitCue,0,cueMix_,0,0,0,on})) return;
   splitCue_ = on;
-  engine_.setSplitCue(splitCue_, static_cast<float>(cueMix_));
-  audioIo_.setSplitCueOutput(splitCue_);
   emit changed();
 }
 
 void StudioBackend::setCueMix(double v) {
-  cueMix_ = std::clamp(v, 0.0, 1.0);
-  engine_.setSplitCue(splitCue_, static_cast<float>(cueMix_));
+  const double next=std::clamp(v,0.,1.);
+  if(!submitControl({AudioControlOp::SplitCue,0,next,0,0,0,splitCue_}))return;
+  cueMix_=next;
   emit changed();
 }
 
@@ -572,7 +622,7 @@ void StudioBackend::setCurve(int idx) {
   curveIdx_ = std::clamp(idx, 0, 2);
   const auto c = curveIdx_ == 0 ? CrossfaderCurve::Linear
                : (curveIdx_ == 2 ? CrossfaderCurve::Sharp : CrossfaderCurve::Smooth);
-  engine_.setCrossfader(static_cast<float>(mixerValues_[0]), c);
+  submitControl({AudioControlOp::Crossfade,0,mixerValues_[0],double(c)});
   emit changed();
 }
 
@@ -771,14 +821,14 @@ bool StudioBackend::saveEntry(const QVariantMap& entry) {
   return saved;
 }
 
-void StudioBackend::saveCues(int id) {
+void StudioBackend::saveCues(int id,const RealtimeDeckSnapshot* stateOverride) {
   for (auto& row:library_) {
     auto entry=row.toMap();
     if (entry["path"]!=deckMeta_[id].path) continue;
     QVariantList cues;
     for (auto v:deckMeta_[id].cues) cues.append(v);
     entry["cues"]=cues;
-    auto& deck=engine_.deck(id);
+    const auto deck=stateOverride ? *stateOverride : deckSnapshot(id);
     entry["loopStart"]=deck.loopStart;
     entry["loopEnd"]=deck.loopEnd;
     entry["loopEnabled"]=deck.loopEnabled;
@@ -875,7 +925,7 @@ bool StudioBackend::openTrack(int id, const QString& file) {
           if (prior.contains(field)) entry[field]=prior[field];
         double start=entry.value("loopStart").toDouble(), end=entry.value("loopEnd").toDouble();
         if (entry.value("loopEnabled").toBool() && start>=0 && end>start && end<=src->frames())
-          engine_.setDeckLoop(id,start,end,true);
+          submitControl({AudioControlOp::LoopSet,id,start,end,0,0,true});
         auto cues=prior["cues"].toList();
         for (int k=0;k<std::min<int>(8,cues.size());++k) meta.cues[k]=cues[k].toDouble();
         library_.removeAt(i);
@@ -952,7 +1002,7 @@ bool StudioBackend::loadDemoTracks() {
     engine_.loadDeckBuffer(static_cast<std::size_t>(d), L, R, 124.0f);
     audioIo_.endDeckChange();
     if (auto old=std::exchange(sources_[d],{})) pool_.start([old]{});
-    engine_.setDeckLoop(static_cast<std::size_t>(d), 0.0, static_cast<double>(len - 16), true);
+    submitControl({AudioControlOp::LoopSet,d,0.,double(len-16),0,0,true});
     deckMeta_[d].name = nm;
     deckMeta_[d].key = QString::fromStdString(analysis.key.empty() ? "Am" : analysis.key);
     deckMeta_[d].smart = analysis;
@@ -1088,7 +1138,9 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
   outputError_.clear();
   // DSP is prepared once at 48 kHz with bounded block capacity. Reopening a
   // sink must not reset EQ, effects, samples, deck phase or pending controls.
+  phantomStartupTrace("backend: constructing audio sink");
   audioSink_=std::make_unique<QAudioSink>(device,fmt);
+  phantomStartupTrace("backend: audio sink constructed");
   const auto deviceFrames=static_cast<int>((static_cast<qint64>(activeBufferSize_)*fmt.sampleRate()+47999)/48000);
   audioSink_->setBufferSize(deviceFrames*fmt.bytesPerFrame());
   audioIo_.startStream(activeBufferSize_,channels,fmt.sampleRate(),devicePcm(fmt.sampleFormat()));
@@ -1108,7 +1160,10 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
   },Qt::QueuedConnection);
   refreshAudioDevices();
   if (!audioSink_) return false;
+  audioIo_.setRealtimeActive(true);
+  phantomStartupTrace("backend: starting audio sink");
   audioSink_->start(&audioIo_);
+  phantomStartupTrace("backend: audio sink start returned");
   if (audioSink_->error()!=QtAudio::NoError || audioSink_->state()==QtAudio::StoppedState) {
     const auto error=audioSink_->error();
     stopOutput(QStringLiteral("Could not start the selected output (error %1).").arg(int(error)));
@@ -1121,14 +1176,19 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
 
 bool StudioBackend::mapOutput(int pair,int bus,double level,bool confirmed) {
   if (!audioSink_ || (micSourceIo_ && bus && level>0 && !confirmed)) return false;
-  if (previewDeck_>=0) stopTransitionPreview();
+  const auto snapshot=audioIo_.engineSnapshot();
+  if (previewDeck_>=0 || audioIo_.hasPendingControls() ||
+      std::any_of(snapshot.decks.begin(),snapshot.decks.end(),[](const auto& d){return d.cuePreviewOnly;})) {
+    emit problem(QStringLiteral("Stop private preview and let audio controls settle before changing output routing."));
+    return false;
+  }
   const bool ok=audioIo_.setPair(pair,bus,float(level));
   if (ok) emit changed();
   return ok;
 }
 
 QString StudioBackend::info() const {
-  const auto d = engine_.diagnostics();
+  const auto d = audioIo_.engineSnapshot().diagnostics;
   return QStringLiteral("%1 Hz · %2f · %3% DSP · %4 LUFS")
       .arg(static_cast<int>(d.sampleRate))
       .arg(d.bufferSize)
@@ -1227,6 +1287,17 @@ bool StudioBackend::ensurePlatformAudioForPlayback() {
   return true;
 }
 
+bool StudioBackend::submitControl(const AudioControlCommand& cmd) {
+  const auto before=audioIo_.rejectedControls();
+  if (audioIo_.submitControl(cmd)) return true;
+  if(audioIo_.rejectedControls()==before) {emit problem(QStringLiteral("Invalid audio control value."));return false;}
+  previewDeck_=-1;splitCue_=false;pendingControlRecovery_=audioIo_.rejectedControls();
+  setEmergencyMicMute(true);
+  if(automix_) endAutomix(QStringLiteral("Audio controls overloaded"));
+  emit problem(QStringLiteral("Audio control queue overloaded. Transport stopped safely and mic muted; press Play when ready."));
+  return false;
+}
+
 void StudioBackend::action(int deckIdx, int op) {
   if (deckIdx < 0 || deckIdx >= 4) return;
   const auto linkStatus = link_.status();
@@ -1246,22 +1317,18 @@ void StudioBackend::action(int deckIdx, int op) {
     return;
   }
   if (automix_ && deckIdx<2) endAutomix("Manual transport");
-  auto& d = engine_.deck(static_cast<std::size_t>(deckIdx));
-  if (op == -2) d.playing = false;
+  const auto d=deckSnapshot(deckIdx);
+  if (op == -2) submitControl({AudioControlOp::Play,deckIdx,0,0,0,0,false});
   else if (op == 1) {
-    // Authoritative readiness guard: never allow an unloaded deck to report playing == true.
-    if (!d.playing && d.frames() == 0) {
-      d.playing = false;
-      emit problem(QStringLiteral("Load a track on Deck %1 first.").arg(QChar('A' + deckIdx)));
-      emit changed();
-      return;
+    if (!d.playing && d.frames()==0) {
+      emit problem(QStringLiteral("Load a track on Deck %1 first.").arg(QChar('A'+deckIdx)));
+      emit changed(); return;
     }
     if (!d.playing && !ensurePlatformAudioForPlayback()) return;
-    if (previewDeck_ == deckIdx) stopTransitionPreview();
-    d.playing = !d.playing;
-    if (d.playing && d.stream) updateTrack(deckMeta_[deckIdx].path,"play",true);
-  }
-  else if (op == 0) { d.playing = false; d.playhead = 0.0; }
+    if (previewDeck_==deckIdx) stopTransitionPreview();
+    if (submitControl({AudioControlOp::TogglePlay,deckIdx}) && !d.playing && d.stream)
+      updateTrack(deckMeta_[deckIdx].path,"play",true);
+  } else if (op==0) submitControl({AudioControlOp::StopReset,deckIdx});
   emit changed();
 }
 
@@ -1273,7 +1340,7 @@ double StudioBackend::value(int channelKey) const {
 QVariantMap StudioBackend::state(int deckIdx) const {
   QVariantMap m;
   if (deckIdx < 0 || deckIdx >= 4) return m;
-  const auto& d = engine_.deck(static_cast<std::size_t>(deckIdx));
+  const auto d=deckSnapshot(deckIdx);
   const auto& meta = deckMeta_[deckIdx];
   m[QStringLiteral("name")] = meta.name;
   m[QStringLiteral("key")] = meta.key;
@@ -1290,6 +1357,9 @@ QVariantMap StudioBackend::state(int deckIdx) const {
   const auto syncInfo = deckSyncState(deckIdx);
   m[QStringLiteral("ready")] = isReady;
   m[QStringLiteral("playing")] = isReady && d.playing;
+  m[QStringLiteral("decodeStatus")]=int(d.decodeStatus);
+  m[QStringLiteral("buffering")]=d.decodeStatus==PlaybackAvailability::Buffering;
+  m[QStringLiteral("decodeFailed")]=d.decodeStatus==PlaybackAvailability::Failed;
   m[QStringLiteral("cuePreview")] = d.cuePreviewOnly;
   m[QStringLiteral("syncState")] = syncInfo.value("state");
   m[QStringLiteral("syncLabel")] = syncInfo.value("label");
@@ -1306,7 +1376,7 @@ QVariantMap StudioBackend::state(int deckIdx) const {
   m[QStringLiteral("keyLock")] = d.keyLock;
   m[QStringLiteral("pfl")] = d.pfl;
   m[QStringLiteral("peak")] = static_cast<double>(d.peakMeter);
-  m[QStringLiteral("trim")] = static_cast<double>(d.trim.target());
+  m[QStringLiteral("trim")] = static_cast<double>(d.trim);
   m[QStringLiteral("filter")] = static_cast<double>(d.filterPos);
   m[QStringLiteral("echo")] = static_cast<double>(d.fxSend);
   m[QStringLiteral("splitCue")] = splitCue_;
@@ -1340,6 +1410,7 @@ void StudioBackend::perform(const QVariantMap& cmd) {
   const QString op = cmd.value(QStringLiteral("op")).toString();
   const int k = cmd.value(QStringLiteral("k")).toInt();
   const double v = cmd.value(QStringLiteral("value")).toDouble();
+  if (!std::isfinite(v)) return;
 
   // A controller never falls through to local playback during pairing, reconnect
   // or a lost connection. The host remains the sole owner of remote playback.
@@ -1372,17 +1443,17 @@ void StudioBackend::perform(const QVariantMap& cmd) {
         smart_.interruptForManualTakeover();
         setCurve(curveIdx_);
       } else if (k == 1) {
-        engine_.setMasterGain(static_cast<float>(v));
+        submitControl({AudioControlOp::MasterGain,0,v});
       } else if (k >= 2) {
         const int dIdx = (k - 2) / 4;
         const int sub = (k - 2) % 4;
         if (dIdx >= 0 && dIdx < 4) {
-          if (sub == 0) engine_.deck(static_cast<std::size_t>(dIdx)).volume.setTarget(static_cast<float>(v));
+          if (sub == 0) submitControl({AudioControlOp::Volume,dIdx,v});
           else {
             const float lo = static_cast<float>((mixerValues_[2 + dIdx * 4 + 1] - 1.0) * 18.0);
             const float md = static_cast<float>((mixerValues_[2 + dIdx * 4 + 2] - 1.0) * 18.0);
             const float hi = static_cast<float>((mixerValues_[2 + dIdx * 4 + 3] - 1.0) * 18.0);
-            engine_.setDeckEq(static_cast<std::size_t>(dIdx), lo, md, hi, engine_.deck(static_cast<std::size_t>(dIdx)).isolatorMode);
+            submitControl({AudioControlOp::Eq,dIdx,lo,md,hi});
           }
         }
       }
@@ -1395,69 +1466,47 @@ void StudioBackend::perform(const QVariantMap& cmd) {
   if (op == QStringLiteral("curve")) { setCurve(k); return; }
 
   if (id < 0 || id >= 4) return;
-  auto& d = engine_.deck(static_cast<std::size_t>(id));
-  if (op == QStringLiteral("play")) {
-    const bool wantPlay = v >= 0.5;
-    if (wantPlay && d.frames() == 0) {
-      d.playing = false;
-      emit problem(QStringLiteral("Load a track on Deck %1 first.").arg(QChar('A' + id)));
-      emit changed();
-      return;
+  const auto d=deckSnapshot(id);
+  if (op=="play") {
+    const bool wantPlay=v>=0.5;
+    if (wantPlay && !d.frames()) {
+      emit problem(QStringLiteral("Load a track on Deck %1 first.").arg(QChar('A'+id)));
+      emit changed();return;
     }
-    if (wantPlay && !ensurePlatformAudioForPlayback()) return;
-    if (wantPlay && previewDeck_ == id) stopTransitionPreview();
-    if (wantPlay && !d.playing && d.stream) updateTrack(deckMeta_[id].path,"play",true);
-    d.playing = wantPlay;
-  }
-  else if (op == QStringLiteral("seek")) d.playhead = std::clamp(v, 0.0, 1.0) * static_cast<double>(d.frames());
-  else if (op == QStringLiteral("tempo")) d.rate = std::clamp(static_cast<float>(v), 0.5f, 2.0f);
-  else if (op == QStringLiteral("trim")) d.trim.setTarget(static_cast<float>(std::clamp(v, 0.0, 2.0)));
-  else if (op == QStringLiteral("filter")) engine_.setDeckFilter(static_cast<std::size_t>(id), static_cast<float>(v));
-  else if (op == QStringLiteral("keyLock")) d.keyLock = v >= 0.5;
-  else if (op == QStringLiteral("slip")) d.slipMode = v >= 0.5;
-  else if (op == QStringLiteral("reverse")) d.reverse = v >= 0.5;
-  else if (op == QStringLiteral("pfl")) d.pfl = v >= 0.5;
-  else if (op == QStringLiteral("match")) {
-    const std::size_t partner = static_cast<std::size_t>(id ^ 1);
-    engine_.syncDeckBpm(static_cast<std::size_t>(id), partner);
-    // Align beat phase cleanly when partner is playing and both BPMs are valid.
-    const auto& p = engine_.deck(partner);
-    if (p.frames() > 0 && d.frames() > 0 && p.bpm > 20.0f && d.bpm > 20.0f) {
-      const double beatSecP = 60.0 / p.bpm;
-      const double pSec = p.playhead / 48000.0 - deckMeta_[partner].smart.beatOffsetSec;
-      const double phaseP = std::fmod(std::fmod(pSec, beatSecP) + beatSecP, beatSecP) / beatSecP;
-      const double beatSecD = 60.0 / d.bpm;
-      const double dSec = d.playhead / 48000.0 - deckMeta_[id].smart.beatOffsetSec;
-      const double phaseD = std::fmod(std::fmod(dSec, beatSecD) + beatSecD, beatSecD) / beatSecD;
-      double diff = phaseP - phaseD;
-      if (diff > 0.5) diff -= 1.0;
-      if (diff < -0.5) diff += 1.0;
-      d.playhead = std::clamp(d.playhead + diff * beatSecD * 48000.0, 0.0, static_cast<double>(d.frames()));
+    if(wantPlay && !ensurePlatformAudioForPlayback())return;
+    if(wantPlay && previewDeck_==id)stopTransitionPreview();
+    if(submitControl({AudioControlOp::Play,id,0,0,0,0,wantPlay}) && wantPlay && !d.playing && d.stream)
+      updateTrack(deckMeta_[id].path,"play",true);
+  } else if(op=="seek")submitControl({AudioControlOp::SeekFraction,id,v});
+  else if(op=="tempo")submitControl({AudioControlOp::Rate,id,v});
+  else if(op=="trim")submitControl({AudioControlOp::Trim,id,v});
+  else if(op=="filter")submitControl({AudioControlOp::Filter,id,v});
+  else if(op=="keyLock")submitControl({AudioControlOp::KeyLock,id,0,0,0,0,v>=0.5});
+  else if(op=="slip")submitControl({AudioControlOp::Slip,id,0,0,0,0,v>=0.5});
+  else if(op=="reverse")submitControl({AudioControlOp::Reverse,id,0,0,0,0,v>=0.5});
+  else if(op=="pfl")submitControl({AudioControlOp::Pfl,id,0,0,0,0,v>=0.5});
+  else if(op=="match") {
+    submitControl({AudioControlOp::Match,id,deckMeta_[id^1].smart.beatOffsetSec,deckMeta_[id].smart.beatOffsetSec});
+  } else if(op=="loop") {
+    auto loop=d;
+    if(loop.loopEnabled)loop.loopEnabled=false;
+    else if(loop.bpm>0 && loop.frames()) {
+      const double frames=(60./loop.bpm)*std::clamp(k,1,64)*48000.;
+      loop.loopStart=loop.playhead;loop.loopEnd=std::min(double(loop.frames()),loop.playhead+frames);
+      loop.loopEnabled=loop.loopEnd>loop.loopStart+64.;
     }
-  }
-  else if (op == QStringLiteral("loop")) {
-    if (d.loopEnabled) d.loopEnabled = false;
-    else if (d.bpm > 0.0f) {
-      const double frames = (60.0 / d.bpm) * std::max(1, k) * 48000.0;
-      engine_.setDeckLoop(static_cast<std::size_t>(id), d.playhead, std::min<double>(d.frames(), d.playhead + frames), true);
-    }
-    saveCues(id);
-  } else if (op == QStringLiteral("jump") && d.bpm > 0.0f) {
-    const double delta = (60.0 / d.bpm) * k * 48000.0;
-    d.playhead = std::clamp(d.playhead + delta, 0.0, static_cast<double>(d.frames()));
-  } else if (op == QStringLiteral("pad") && k >= 0 && k < 8) {
-    auto& cue = deckMeta_[id].cues[static_cast<std::size_t>(k)];
-    if (cue < 0.0) { cue = d.playhead; saveCues(id); }
-    else d.playhead = cue;
-  } else if (op == QStringLiteral("clearCue") && k >= 0 && k < 8) {
-    deckMeta_[id].cues[static_cast<std::size_t>(k)] = -1.0; saveCues(id);
-  } else if (op == QStringLiteral("sampler")) {
-    if (!ensurePlatformAudioForPlayback()) return;
+    if(submitControl({AudioControlOp::LoopSet,id,loop.loopStart,loop.loopEnd,0,0,loop.loopEnabled}))saveCues(id,&loop);
+  } else if(op=="jump")submitControl({AudioControlOp::JumpBeats,id,double(k)});
+  else if(op=="pad" && k>=0 && k<8) {
+    auto& cue=deckMeta_[id].cues[std::size_t(k)];
+    if(cue<0.){cue=d.playhead;saveCues(id);}else submitControl({AudioControlOp::SeekFrame,id,cue});
+  } else if(op=="clearCue" && k>=0 && k<8) {
+    deckMeta_[id].cues[std::size_t(k)]=-1.;saveCues(id);
+  } else if(op=="sampler") {
+    if(!ensurePlatformAudioForPlayback())return;
     soundboard_.triggerPad(k);
-  } else if (op == QStringLiteral("wheel")) {
-    const bool drag = cmd.value(QStringLiteral("drag")).toBool();
-    const double bend = cmd.value(QStringLiteral("bend")).toDouble();
-    engine_.setDeckScratch(static_cast<std::size_t>(id), drag, static_cast<float>(bend));
+  } else if(op=="wheel") {
+    submitControl({AudioControlOp::Scratch,id,cmd.value("bend").toDouble(),0,0,0,cmd.value("drag").toBool()});
   }
   emit changed();
 }
@@ -1481,7 +1530,7 @@ QVariantMap StudioBackend::buildLinkSnapshot() const {
 QVariantMap StudioBackend::buildLinkDelta() const {
   QVariantList decks;
   for (int i = 0; i < 4; ++i) {
-    const auto& d = engine_.deck(static_cast<std::size_t>(i));
+    const auto d=deckSnapshot(i);
     const auto& meta = deckMeta_[i];
     const auto sync = deckSyncState(i);
     QVariantList cues;
@@ -1499,11 +1548,13 @@ QVariantMap StudioBackend::buildLinkDelta() const {
       {"beatFrame", static_cast<qint64>(meta.smart.beatOffsetSec * 48000.0)},
       {"ready", d.frames() > 0},
       {"playing", d.frames() > 0 && d.playing},
+      {"decodeStatus",int(d.decodeStatus)},{"buffering",d.decodeStatus==PlaybackAvailability::Buffering},
+      {"decodeFailed",d.decodeStatus==PlaybackAvailability::Failed},
       {"reverse", d.reverse}, {"slipMode", d.slipMode}, {"scratching", d.scratching},
       {"peak", static_cast<double>(d.peakMeter)},
       {"syncState", sync.value("state")}, {"syncLabel", sync.value("label")},
       {"loop", d.loopEnabled}, {"start", d.loopStart}, {"end", d.loopEnd},
-      {"keyLock", d.keyLock}, {"pfl", d.pfl}, {"trim", d.trim.target()},
+      {"keyLock", d.keyLock}, {"pfl", d.pfl}, {"trim", d.trim},
       {"filter", d.filterPos}, {"echo", d.fxSend},
       {"splitCue", splitCue_}, {"cueMix", cueMix_}, {"automix", automix_},
       {"cueMask", mask}, {"cues", cues}
@@ -1577,8 +1628,7 @@ void StudioBackend::prepareForRemoteControl() {
   if (audioSource_) { setEmergencyMicMute(true); enableMicrophone(false); }
   if (recorder_.active()) stopMultitrackRecording();
   for (int i=0;i<4;++i) {
-    engine_.deck(i).playing=false;
-    engine_.setDeckScratch(i,false,0.f);
+    submitControl({AudioControlOp::PauseRelease,i});
   }
 }
 void StudioBackend::linkConnectManual(const QString& ip, int port, const QString& pin, const QString& expectedFp, int mode) {
@@ -1614,10 +1664,10 @@ void StudioBackend::linkRequestTrackTransfer(const QString& canonicalPath, const
 bool StudioBackend::enableMicrophone(bool on, int inputDeviceIndex, bool confirmed) {
   if (on && !confirmed) { emit problem("Confirm the microphone route first."); return false; }
   if (!on) {
+    const bool hadInput=audioIo_.inputActive.exchange(false,std::memory_order_acq_rel) || bool(audioSource_);
     if (audioSource_) { audioSource_->stop(); audioSource_.reset(); }
     micSourceIo_ = nullptr;
-    audioIo_.inputActive=false;
-    audioIo_.clearInput();
+    if(hadInput) audioIo_.clearInput();
     vocal_=VocalAdvisor{};
     emit concertUpdated();
     return true;
@@ -1707,25 +1757,25 @@ bool StudioBackend::enableMicrophone(bool on, int inputDeviceIndex, bool confirm
 
 void StudioBackend::setMicGain(int ch, double gain01) {
   if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return;
-  engine_.mic(static_cast<std::size_t>(ch)).gain.setTarget(static_cast<float>(std::clamp(gain01, 0.0, 0.9)));
+  submitControl({AudioControlOp::MicGain,ch,gain01});
   emit concertUpdated();
 }
 
 void StudioBackend::setMicMute(int ch, bool muted) {
   if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return;
-  engine_.mic(static_cast<std::size_t>(ch)).mute = muted;
+  submitControl({AudioControlOp::MicMute,ch,0,0,0,0,muted});
   emit concertUpdated();
 }
 
 void StudioBackend::setMicMonitor(int ch, bool enabled) {
   if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return;
-  engine_.mic(static_cast<std::size_t>(ch)).monitorEnabled = enabled;
+  submitControl({AudioControlOp::MicMonitor,ch,0,0,0,0,enabled});
   emit concertUpdated();
 }
 
 void StudioBackend::setMicEq(int ch, double hpfHz, double lowDb, double midDb, double highDb) {
   if (ch < 0 || ch >= static_cast<int>(AudioEngine::kMaxMics)) return;
-  engine_.setMicEq(static_cast<std::size_t>(ch), static_cast<float>(hpfHz), static_cast<float>(lowDb), static_cast<float>(midDb), static_cast<float>(highDb));
+  submitControl({AudioControlOp::MicEq,ch,hpfHz,lowDb,midDb,highDb});
   emit concertUpdated();
 }
 
@@ -1839,7 +1889,7 @@ void StudioBackend::setTalkover(bool enabled, double sensDb, double depthDb, dou
   tc.releaseMs = static_cast<float>(relMs);
   tc.frequencySelective = freqSel;
   tc.manualOverride = overrideOn;
-  engine_.setTalkover(tc);
+  AudioControlCommand control{AudioControlOp::Talkover};control.talkover=tc;submitControl(control);
   emit concertUpdated();
 }
 
@@ -1875,15 +1925,16 @@ QStringList StudioBackend::concertScenes() const {
 bool StudioBackend::saveConcertScene(const QString& name) {
   const QString trimmed = name.trimmed().left(80);
   if (trimmed.isEmpty() || !catalog_) return false;
-  const auto& m0 = engine_.mic(0);
+  const auto& rack = engine_.mic(0).rack;
+  const auto m0=audioIo_.engineSnapshot().mics[0];
   QVariantList rackList;
-  for (std::size_t i = 0; i < m0.rack.count(); ++i) {
-    if (auto* p = const_cast<PluginRack&>(m0.rack).pluginAt(i)) {
+  for (std::size_t i = 0; i < rack.count(); ++i) {
+    if (auto* p = const_cast<PluginRack&>(rack).pluginAt(i)) {
       rackList.append(QVariantMap{{"id", QString::fromStdString(p->info().id)}, {"bypass", p->bypassed()}});
     }
   }
   QVariantMap scene{
-    {"mic0Gain", std::min(0.85f, m0.gain.target())},
+    {"mic0Gain", std::min(0.85f, m0.gain)},
     {"mic0Hpf", m0.hpfHz},
     {"mic0Low", m0.eqLowDb},
     {"mic0Mid", m0.eqMidDb},
@@ -1922,12 +1973,9 @@ bool StudioBackend::recallConcertScene(const QString& name) {
 
   // Safe recall: smoothed conservative gain, never stops active deck playback.
   const float safeGain = std::clamp(scene.value("mic0Gain", 0.5).toFloat(), 0.0f, 0.85f);
-  engine_.mic(0).gain.setTarget(safeGain);
-  engine_.setMicEq(0,
-                   scene.value("mic0Hpf", 85.0).toFloat(),
-                   scene.value("mic0Low", 0.0).toFloat(),
-                   scene.value("mic0Mid", 0.0).toFloat(),
-                   scene.value("mic0High", 0.0).toFloat());
+  submitControl({AudioControlOp::MicGain,0,safeGain});
+  submitControl({AudioControlOp::MicEq,0,scene.value("mic0Hpf",85.).toDouble(),scene.value("mic0Low",0.).toDouble(),
+                 scene.value("mic0Mid",0.).toDouble(),scene.value("mic0High",0.).toDouble()});
   soundboard_.setVolume(std::clamp(scene.value("soundboardVolume", 0.75).toFloat(), 0.0f, 1.0f));
   if (!audioSource_ && scene.contains("mic0Rack")) {
     audioIo_.beginDeckChange();
@@ -1973,7 +2021,7 @@ void StudioBackend::soundcheckStopTone() {
 
 QVariantMap StudioBackend::soundcheckStatus() {
   soundcheck_.checkRecordingStorage(QDir::tempPath().toStdString());
-  const auto st = soundcheck_.status(engine_.diagnostics());
+  const auto st = soundcheck_.status(audioIo_.engineSnapshot().diagnostics);
   QVariantMap m;
   m[QStringLiteral("testToneActive")] = st.testToneActive;
   m[QStringLiteral("testToneDb")] = st.testToneDb;
@@ -1989,10 +2037,10 @@ QVariantMap StudioBackend::soundcheckStatus() {
 bool StudioBackend::soundcheckSaveVenue(const QString& venueName) {
   VenueProfile vp;
   vp.name = venueName.isEmpty() ? "Default Venue" : venueName.toStdString();
-  vp.sampleRate = engine_.diagnostics().sampleRate;
-  vp.bufferSize = engine_.diagnostics().bufferSize;
-  vp.mic0Gain = engine_.mic(0).gain.target();
-  vp.mic0HpfHz = engine_.mic(0).hpfHz;
+  vp.sampleRate = audioIo_.engineSnapshot().diagnostics.sampleRate;
+  vp.bufferSize = audioIo_.engineSnapshot().diagnostics.bufferSize;
+  vp.mic0Gain = audioIo_.engineSnapshot().mics[0].gain;
+  vp.mic0HpfHz = audioIo_.engineSnapshot().mics[0].hpfHz;
   const QString path = QDir::tempPath() + QStringLiteral("/djfila_venue_") + QString::fromStdString(vp.name) + QStringLiteral(".cfg");
   return soundcheck_.saveVenueProfile(path.toStdString(), vp);
 }
@@ -2078,11 +2126,11 @@ QVariantMap StudioBackend::analysisProfile(int id) const {
 
 bool StudioBackend::correctGrid(int id,double bpm,double offsetMs) {
   if (id<0 || id>=4 || !std::isfinite(bpm) || !std::isfinite(offsetMs) ||
-      bpm<40 || bpm>260 || offsetMs<0 || offsetMs>60000/bpm || engine_.deck(id).playing) return false;
+      bpm<40 || bpm>260 || offsetMs<0 || offsetMs>60000/bpm || deckSnapshot(id).playing) return false;
   auto& meta=deckMeta_[id];
-  if (meta.path.isEmpty() || !engine_.deck(id).stream) return false;
+  if (meta.path.isEmpty() || !deckSnapshot(id).stream) return false;
   meta.smart=smart_.applyManualOverride(meta.path.toStdString(),bpm,"",offsetMs/1000);
-  engine_.deck(id).bpm=bpm;
+  submitControl({AudioControlOp::Bpm,id,bpm});
   for (auto& row:library_) {
     auto entry=row.toMap();
     if (entry["path"]!=meta.path) continue;
@@ -2098,12 +2146,12 @@ bool StudioBackend::correctGrid(int id,double bpm,double offsetMs) {
 }
 
 bool StudioBackend::halfBpm(int id) {
-  if (id < 0 || id >= 4 || engine_.deck(id).frames() == 0) return false;
-  const double cur = engine_.deck(id).bpm;
+  if (id < 0 || id >= 4 || deckSnapshot(id).frames() == 0) return false;
+  const double cur = deckSnapshot(id).bpm;
   const double next = cur * 0.5;
   if (next < 40.0 || next > 260.0) return false;
   auto& meta = deckMeta_[id];
-  engine_.deck(id).bpm = static_cast<float>(next);
+  submitControl({AudioControlOp::Bpm,id,next});
   meta.smart.bpm = static_cast<float>(next);
   meta.smart.manualOverride = true;
   meta.smart.bpmConfidence = 1.0f;
@@ -2125,12 +2173,12 @@ bool StudioBackend::halfBpm(int id) {
 }
 
 bool StudioBackend::doubleBpm(int id) {
-  if (id < 0 || id >= 4 || engine_.deck(id).frames() == 0) return false;
-  const double cur = engine_.deck(id).bpm;
+  if (id < 0 || id >= 4 || deckSnapshot(id).frames() == 0) return false;
+  const double cur = deckSnapshot(id).bpm;
   const double next = cur * 2.0;
   if (next < 40.0 || next > 260.0) return false;
   auto& meta = deckMeta_[id];
-  engine_.deck(id).bpm = static_cast<float>(next);
+  submitControl({AudioControlOp::Bpm,id,next});
   meta.smart.bpm = static_cast<float>(next);
   meta.smart.manualOverride = true;
   meta.smart.bpmConfidence = 1.0f;
@@ -2152,11 +2200,11 @@ bool StudioBackend::doubleBpm(int id) {
 }
 
 bool StudioBackend::setDownbeatHere(int id) {
-  if (id < 0 || id >= 4 || engine_.deck(id).frames() == 0) return false;
+  if (id < 0 || id >= 4 || deckSnapshot(id).frames() == 0) return false;
   auto& meta = deckMeta_[id];
-  const double bpm = std::max(40.0, static_cast<double>(engine_.deck(id).bpm));
+  const double bpm = std::max(40.0, static_cast<double>(deckSnapshot(id).bpm));
   const double beatSec = 60.0 / bpm;
-  const double curSec = engine_.deck(id).playhead / 48000.0;
+  const double curSec = deckSnapshot(id).playhead / 48000.0;
   const double offsetSec = std::fmod(curSec, beatSec);
   meta.smart.beatOffsetSec = offsetSec;
   meta.smart.manualOverride = true;
@@ -2169,9 +2217,9 @@ bool StudioBackend::setDownbeatHere(int id) {
 }
 
 bool StudioBackend::nudgeGrid(int id, double deltaMs) {
-  if (id < 0 || id >= 4 || engine_.deck(id).frames() == 0 || !std::isfinite(deltaMs)) return false;
+  if (id < 0 || id >= 4 || deckSnapshot(id).frames() == 0 || !std::isfinite(deltaMs)) return false;
   auto& meta = deckMeta_[id];
-  const double bpm = std::max(40.0, static_cast<double>(engine_.deck(id).bpm));
+  const double bpm = std::max(40.0, static_cast<double>(deckSnapshot(id).bpm));
   const double beatSec = 60.0 / bpm;
   const double nextOff = std::fmod(std::fmod(meta.smart.beatOffsetSec + deltaMs / 1000.0, beatSec) + beatSec, beatSec);
   meta.smart.beatOffsetSec = nextOff;
@@ -2187,8 +2235,8 @@ QVariantMap StudioBackend::deckSyncState(int deckIdx) const {
   QVariantMap m{{"state", 0}, {"label", QStringLiteral("Off")}, {"bpmDelta", 0.0}, {"beatPhaseMs", 0.0}, {"phrasePhaseMs", 0.0}};
   if (deckIdx < 0 || deckIdx >= 4) return m;
   const int partner = deckIdx ^ 1;
-  const auto& d = engine_.deck(static_cast<std::size_t>(deckIdx));
-  const auto& p = engine_.deck(static_cast<std::size_t>(partner));
+  const auto d=deckSnapshot(deckIdx);
+  const auto p=deckSnapshot(partner);
   if (d.frames() == 0 || p.frames() == 0 || d.bpm < 20.0f || p.bpm < 20.0f) return m;
 
   const double effD = static_cast<double>(d.bpm) * d.rate;
@@ -2235,7 +2283,7 @@ bool StudioBackend::startTransitionPreview(int fromDeck, int toDeck) {
     emit problem(QStringLiteral("Route an independent headphone pair, or explicitly configure stereo Split Cue, before private preview."));
     return false;
   }
-  auto& d = engine_.deck(static_cast<std::size_t>(toDeck));
+  const auto d=deckSnapshot(toDeck);
   if (d.frames() == 0) {
     emit problem(QStringLiteral("Load a track on Deck %1 before previewing.").arg(QChar('A' + toDeck)));
     return false;
@@ -2245,25 +2293,16 @@ bool StudioBackend::startTransitionPreview(int fromDeck, int toDeck) {
   previewPrevPfl_ = d.pfl;
   previewPrevPlayhead_ = d.playhead;
 
-  // Hard isolation: cuePreviewOnly guarantees 0.0f Master/Audience output while routing cleanly to Headphones.
-  d.cuePreviewOnly = true;
-  d.pfl = true;
-  if (!deckMeta_[toDeck].smart.suggestedCues.empty()) {
-    d.playhead = std::clamp(deckMeta_[toDeck].smart.suggestedCues.front().timeSec * 48000.0,
-                            0.0, static_cast<double>(d.frames()));
-  }
-  d.playing = true;
+  const bool hasCue=!deckMeta_[toDeck].smart.suggestedCues.empty();
+  const double frame=hasCue?deckMeta_[toDeck].smart.suggestedCues.front().timeSec*48000.:0.;
+  if(!submitControl({AudioControlOp::PreviewStart,toDeck,frame,0,0,0,hasCue})) {previewDeck_=-1;return false;}
   emit changed();
   return true;
 }
 
 void StudioBackend::stopTransitionPreview() {
   if (previewDeck_ < 0 || previewDeck_ >= 4) return;
-  auto& d = engine_.deck(static_cast<std::size_t>(previewDeck_));
-  d.cuePreviewOnly = false;
-  d.pfl = previewPrevPfl_;
-  d.playing = previewPrevPlaying_;
-  d.playhead = previewPrevPlayhead_;
+  submitControl({AudioControlOp::PreviewRestore,previewDeck_,previewPrevPlayhead_,0,0,0,previewPrevPlaying_ && deckSnapshot(previewDeck_).decodeStatus!=PlaybackAvailability::Failed,previewPrevPfl_});
   previewDeck_ = -1;
   emit changed();
 }
@@ -2274,7 +2313,7 @@ QVariantList StudioBackend::actionableAlerts() const {
     if (dismissedAlerts_.contains(id)) return;
     alerts.append(QVariantMap{{"id", id}, {"severity", severity}, {"text", text}});
   };
-  const auto diag = engine_.diagnostics();
+  const auto diag = audioIo_.engineSnapshot().diagnostics;
   quint64 stalls = 0;
   for (const auto& s : sources_) if (s) stalls += s->stalls.load();
   if (stalls > 0) push(QStringLiteral("decoder_starvation"), QStringLiteral("warn"), QStringLiteral("Audio decoder stalled (%1). Check storage speed.").arg(stalls));
@@ -2284,7 +2323,8 @@ QVariantList StudioBackend::actionableAlerts() const {
     push(QStringLiteral("cpu_overload"), QStringLiteral("warn"), QStringLiteral("High DSP load (%1%). Increase buffer or enable Safe Mode.").arg(diag.dspLoadPercent, 0, 'f', 0));
   }
   for (int i = 0; i < 4; ++i) {
-    const auto& d = engine_.deck(static_cast<std::size_t>(i));
+    const auto d=deckSnapshot(i);
+    if(d.decodeStatus==PlaybackAvailability::Failed) push(QStringLiteral("deck_decode_failed_%1").arg(i),QStringLiteral("danger"),QStringLiteral("Deck %1 stopped: audio could not be decoded. Press Play to retry or load another track.").arg(QChar('A'+i)));
     if (d.playing && d.frames() > 0 && !deckMeta_[i].smart.manualOverride && deckMeta_[i].smart.bpmConfidence < 0.72f) {
       push(QStringLiteral("uncertain_grid_%1").arg(i), QStringLiteral("info"),
            QStringLiteral("Deck %1 beat grid uncertain (%2%). Tap Sense to confirm.").arg(QChar('A' + i)).arg(int(deckMeta_[i].smart.bpmConfidence * 100)));
@@ -2308,7 +2348,7 @@ QVariantMap StudioBackend::smartTransitionPlan(int fromDeck, int toDeck) {
   m["keyConfidence"]=std::min(a.keyConfidence,b.keyConfidence);
   m["gridWarning"]=a.isVariableTempo || b.isVariableTempo || std::min(a.bpmConfidence,b.bpmConfidence)<0.75;
   m["energyDelta"]=b.energy-a.energy;
-  m["ready"]=engine_.deck(fromDeck).frames()>0 && engine_.deck(toDeck).frames()>0;
+  m["ready"]=deckSnapshot(fromDeck).frames()>0 && deckSnapshot(toDeck).frames()>0;
   for (auto id:{fromDeck,toDeck}) {
     const auto& meta=deckMeta_[id];
     if (meta.smart.manualOverride) continue;
@@ -2319,7 +2359,7 @@ QVariantMap StudioBackend::smartTransitionPlan(int fromDeck, int toDeck) {
   const auto p = SmartEngine::planTransition(deckMeta_[fromDeck].smart, deckMeta_[toDeck].smart, 8);
   if (a.bpm>0 && !m["gridWarning"].toBool() && m["ready"].toBool()) {
     const auto& meta=deckMeta_[fromDeck];
-    const double end=meta.profile.value("exit",engine_.deck(fromDeck).frames()/48000.).toDouble();
+    const double end=meta.profile.value("exit",deckSnapshot(fromDeck).frames()/48000.).toDouble();
     const double phrase=4*8*60/a.bpm;
     const int phrases=int(std::floor((end-p.durationSec-a.beatOffsetSec)/phrase));
     if (phrases>=0) m["suggestedExit"]=a.beatOffsetSec+phrases*phrase;
@@ -2347,7 +2387,7 @@ bool StudioBackend::startMultitrackRecording(const QString& dirPath, bool float3
     {"music", QDir(baseDir).filePath(QStringLiteral("DjFila_%1_music.wav").arg(stamp)).toStdString()},
     {"mic", QDir(baseDir).filePath(QStringLiteral("DjFila_%1_mic.wav").arg(stamp)).toStdString()},
   };
-  const bool ok = recorder_.start(engine_.diagnostics().sampleRate, float32 ? WavFormat::Float32 : WavFormat::Pcm16, stems);
+  const bool ok = recorder_.start(audioIo_.engineSnapshot().diagnostics.sampleRate, float32 ? WavFormat::Float32 : WavFormat::Pcm16, stems);
   if (!ok) emit problem(QString::fromStdString(recorder_.status().lastError));
   emit changed();
   return ok;
@@ -2374,7 +2414,7 @@ QVariantMap StudioBackend::recorderStatus() const {
 }
 
 QVariantMap StudioBackend::diagnosticsMap() const {
-  const auto d = engine_.diagnostics();
+  const auto d = audioIo_.engineSnapshot().diagnostics;
   QVariantMap m;
   m[QStringLiteral("sampleRate")] = d.sampleRate;
   m[QStringLiteral("bufferSize")] = static_cast<int>(d.bufferSize);
@@ -2385,6 +2425,7 @@ QVariantMap StudioBackend::diagnosticsMap() const {
   for (auto& src:sources_) if (src) { stalls+=src->stalls.load(); errors+=src->failures.load(); }
   m["callbackMisses"]=qulonglong(audioIo_.callbackMisses.load());
   m["editConflicts"]=qulonglong(audioIo_.editConflicts.load());
+  m["controlQueueRejected"]=qulonglong(audioIo_.rejectedControls());
   m["inputDrops"]=qulonglong(audioIo_.inputDrops.load());
   m["inputStarved"]=qulonglong(audioIo_.inputStarved.load());
   m["indexPaused"]=pauseIndex_.load();

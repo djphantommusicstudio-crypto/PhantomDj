@@ -17,6 +17,8 @@ Item {
         return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0")
     }
     readonly property string statusText: {
+        if (info && info.decodeFailed) return "ERROR"
+        if (info && info.buffering && info.playing) return "BUFFER"
         if (info && info.scratching) return "SCRATCH"
         if (info && info.slipMode && info.playing) return "SLIP"
         return (info && info.playing) ? "PLAY" : "PAUSE"
@@ -146,7 +148,7 @@ Item {
                 spacing: 4
                 Text {
                     text: root.statusText
-                    color: (root.info && root.info.playing) ? "#9B6DFF" : "#9099B0"
+                    color: root.info && root.info.decodeFailed ? "#EF4444" : root.info && root.info.buffering && root.info.playing ? "#F59E0B" : (root.info && root.info.playing) ? "#9B6DFF" : "#9099B0"
                     font.pixelSize: Math.max(7, root.width * 0.062)
                     font.bold: true
                 }

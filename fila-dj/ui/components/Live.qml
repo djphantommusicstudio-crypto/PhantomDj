@@ -454,7 +454,7 @@ Rectangle {
                         horizontalAlignment: d.rightSide ? Text.AlignRight : Text.AlignLeft
                         color: "#8899ad"; font.pixelSize: 9
                         elide: Text.ElideRight
-                        text: (!liveView.remote && !liveView.audioHardware.outputActive ? "No audio output" : (d.track.key ? (d.track.key + (d.track.bpm ? " · orig " + d.track.bpm.toFixed(1) : "")) : (d.track.count ? "Local audio ready" : "WAV / MP3")))
+                        text: (d.track.decodeFailed ? "Decode failed · retry Play" : d.track.buffering && d.track.playing ? "Buffering audio" : !liveView.remote && !liveView.audioHardware.outputActive ? (liveView.audioHardware.outputError ? "No audio output" : (d.track.count ? "Ready · press Play" : "WAV / MP3")) : (d.track.key ? (d.track.key + (d.track.bpm ? " · orig " + d.track.bpm.toFixed(1) : "")) : (d.track.count ? "Local audio ready" : "WAV / MP3")))
                             + (d.track.keyLock ? " · MT" : "") + (d.track.pfl ? " · PFL" : "")
                     }
                 }

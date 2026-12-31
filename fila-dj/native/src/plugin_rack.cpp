@@ -740,7 +740,7 @@ void PluginRack::prepare(double sampleRate, std::size_t maxBlockSize) {
   backupL_.assign(maxBlockSize_, 0.0f);
   backupR_.assign(maxBlockSize_, 0.0f);
   for (auto& s : slots_) {
-    if (s.plugin) s.plugin->prepare(sampleRate_, maxBlockSize_);
+    if (s.plugin) { s.plugin->prepare(sampleRate_, maxBlockSize_);s.latencySamples=s.plugin->info().latencySamples; }
   }
 }
 
@@ -751,7 +751,8 @@ void PluginRack::reset() noexcept {
 }
 
 bool PluginRack::isBlacklisted(const std::string& id) const {
-  return std::find(blacklist_.begin(), blacklist_.end(), id) != blacklist_.end();
+  for(const auto& f:faultRecords_) if(f->id==id) return f->blocked.load(std::memory_order_relaxed);
+  return false;
 }
 
 int PluginRack::addPlugin(const std::string& id) {
@@ -766,7 +767,13 @@ int PluginRack::addCustomPlugin(std::unique_ptr<IAudioPlugin> plugin) {
   const std::string id = plugin->info().id;
   if (isBlacklisted(id)) return -1;
   plugin->prepare(sampleRate_, maxBlockSize_);
-  slots_.push_back({id, std::move(plugin), false});
+  // Allocate quarantine metadata and read string-valued plugin info only
+  // on the cold control path, never from the render callback.
+  FaultRecord* fault=nullptr;
+  for (const auto& f:faultRecords_)if(f->id==id){fault=f.get();break;}
+  if(!fault){faultRecords_.push_back(std::make_unique<FaultRecord>(id));fault=faultRecords_.back().get();}
+  const auto latency=plugin->info().latencySamples;
+  slots_.push_back({id,std::move(plugin),false,latency,fault});
   return static_cast<int>(slots_.size() - 1);
 }
 
@@ -795,7 +802,7 @@ std::size_t PluginRack::totalLatencySamples() const noexcept {
   std::size_t total = 0;
   for (const auto& s : slots_) {
     if (s.plugin && !s.faulted && !s.plugin->bypassed()) {
-      total += s.plugin->info().latencySamples;
+      total += s.latencySamples;
     }
   }
   return total;
@@ -828,7 +835,7 @@ void PluginRack::process(float* L, float* R, std::size_t n) noexcept {
       s.faulted = true;
       s.plugin->setBypass(true);
       crashCount_.fetch_add(1, std::memory_order_relaxed);
-      if (!isBlacklisted(s.id)) blacklist_.push_back(s.id);
+      if (s.faultRecord) s.faultRecord->blocked.store(true,std::memory_order_relaxed);
     }
   }
 }

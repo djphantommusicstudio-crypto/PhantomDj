@@ -46,14 +46,20 @@ struct HardwareCapabilities {
   bool supportsStageMonitorBus() const noexcept { return physicalOutputChannels >= 8; }
 };
 
+enum class PlaybackAvailability { Ready, Buffering, EndOfStream, Failed };
+
 struct PlaybackSource {
   virtual ~PlaybackSource() = default;
   virtual std::size_t frames() const noexcept = 0;
   virtual bool sample(std::size_t frame, float fraction, float& left, float& right) noexcept = 0;
+  virtual PlaybackAvailability availability(std::size_t) const noexcept { return PlaybackAvailability::Buffering; }
+  virtual void retry() noexcept {}
 };
 
 struct DeckState {
   PlaybackSource* stream{};
+  std::atomic<PlaybackAvailability> decodeStatus{PlaybackAvailability::Ready};
+  std::size_t starvedFrames{}; // audio-thread owned; reset on track replacement
   std::size_t frames() const noexcept { return stream ? stream->frames() : audioL.size(); }
   std::vector<float> audioL;
   std::vector<float> audioR;
@@ -187,6 +193,12 @@ public:
 
   // Master & Crossfader API
   void setCrossfader(float pos01, CrossfaderCurve curve);
+  // Read by the render owner when publishing a coherent control snapshot.
+  float crossfaderPosition() const noexcept { return crossPos_; }
+  CrossfaderCurve crossfaderCurve() const noexcept { return crossCurve_; }
+  float masterGainTarget() const noexcept { return masterGain_.target(); }
+  bool splitCueEnabled() const noexcept { return splitCue_; }
+  float cueBlend() const noexcept { return cueBlend_; }
   void setMasterGain(float linear);
   void setMasterEq(float lowDb, float midDb, float highDb);
   void setMasterBalance(float pan);
@@ -205,6 +217,8 @@ public:
 
   // Live Protection Safety System
   void setEmergencyMicMute(bool mute) noexcept;
+  bool emergencyMicMuted() const noexcept { return emergencyMicMute_.load(std::memory_order_relaxed); }
+  bool safeModeEnabled() const noexcept { return safeMode_.load(std::memory_order_relaxed); }
   void setSafeMode(bool on) noexcept;
   void simulateDeviceDisconnect(bool disconnected) noexcept;
 

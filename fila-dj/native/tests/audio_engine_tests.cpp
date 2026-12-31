@@ -1,6 +1,7 @@
 #include <filesystem>
 #include <ctime>
 #include "djfila/audio_engine.hpp"
+#include "djfila/realtime_control.hpp"
 #include "djfila/multitrack_recorder.hpp"
 #include "djfila/midi_controller.hpp"
 #include "djfila/phantom_link_crypto.hpp"
@@ -21,6 +22,7 @@
 #include <random>
 #include <sqlite3.h>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 using namespace djfila;
@@ -81,6 +83,88 @@ public:
     }
   }
 };
+
+void testRealtimeControlOwnership() {
+  AudioEngine e; e.prepare(48000,256); e.setSafeMode(false);
+  auto samples=makeSine(48000,220,48000,.25f),other=makeSine(48000,440,48000,.25f);
+  std::vector<float> l(256),r(256);
+  e.loadDeckBuffer(0,samples,samples,120);
+  e.loadDeckBuffer(1,other,other,124);
+  for(int i=0;i<2;++i){e.deck(i).playing=true;e.setDeckLoop(i,0,47998,true);}
+  RealtimeControlPlane plane;plane.publish(e);
+  std::atomic<int> requested{},completed{};
+  std::atomic<int> silent{};
+  constexpr int rounds=1200;
+  std::thread render([&] {
+    EngineOutputs out{};out.masterL=l.data();out.masterR=r.data();
+    for(int i=1;i<=rounds;++i){
+      while(requested.load(std::memory_order_acquire)<i)std::this_thread::yield();
+      plane.drain(e);e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+      plane.publish(e);
+      if(measureRms(l)<1e-5f)++silent;
+      completed.store(i,std::memory_order_release);
+    }
+  });
+  for(int i=1;i<=rounds;++i) {
+    assert(plane.submit({AudioControlOp::Rate,0,0.8+(i%50)*0.01}));
+    assert(plane.submit({AudioControlOp::Eq,0,double(i%9)-4,0.,0.}));
+    assert(plane.submit({AudioControlOp::Filter,0,0.25}));
+    assert(plane.submit({AudioControlOp::Crossfade,0,0.3+0.4*(i%17)/16.,1.}));
+    assert(plane.submit({AudioControlOp::Scratch,0,i%2?0.5:0.,0,0,0,i%2!=0}));
+    requested.store(i,std::memory_order_release);
+    do {
+      RealtimeEngineSnapshot s;
+      if(plane.read(s)) {
+        assert(s.decks[0].frames()==samples.size());
+        assert(std::isfinite(s.decks[0].playhead)&&std::isfinite(s.diagnostics.masterPeak));
+      }
+      std::this_thread::yield();
+    } while(completed.load(std::memory_order_acquire)<i);
+  }
+  render.join();
+  assert(!e.deck(0).scratching && e.deck(0).playing && e.deck(1).playing);
+  assert(silent.load()==0 && plane.rejected()==0);
+  assert(plane.submit({AudioControlOp::PreviewStart,0,0,0,0,0,false}));
+  assert(plane.hasPending()); plane.drain(e); assert(e.deck(0).cuePreviewOnly);
+  assert(plane.submit({AudioControlOp::PreviewRestore,0,0,0,0,0,true,false}));
+  assert(plane.hasPending()); plane.drain(e); assert(!e.deck(0).cuePreviewOnly);
+  assert(plane.submit({AudioControlOp::SplitCue,0,.5,0,0,0,true}));
+  plane.drain(e); assert(e.splitCueEnabled());
+  for(std::size_t i=0;i<RealtimeControlPlane::kCapacity-1;++i) assert(plane.submit({AudioControlOp::Rate,0,1.}));
+  assert(!plane.submit({AudioControlOp::PauseRelease,0}));
+  plane.drain(e);
+  assert(!e.deck(0).playing&&!e.deck(1).playing&&!e.deck(0).scratching);
+  assert(e.emergencyMicMuted()&&!e.splitCueEnabled());
+  assert(plane.submit({AudioControlOp::Play,1,0,0,0,0,true}));plane.drain(e);
+  assert(e.deck(1).playing);
+  std::cout<<"[PASS] Bounded real-time control queue, coherent snapshots, no silent hot-control blocks\n";
+}
+
+void testMalformedPcmGuard() {
+  AudioEngine e;e.prepare(48000,256);
+  std::vector<float> l(1024,.2f),r(10,.2f),outL(256),outR(256);
+  l[5]=std::numeric_limits<float>::quiet_NaN();
+  l[10]=std::numeric_limits<float>::infinity();
+  e.loadDeckBuffer(0,l,r,std::numeric_limits<float>::infinity());
+  assert(e.deck(0).audioR.size()==l.size() && e.deck(0).bpm==120.f);
+  e.deck(0).playing=true;
+  EngineOutputs out{};out.masterL=outL.data();out.masterR=outR.data();
+  e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+  assert(std::all_of(outL.begin(),outL.end(),[](float x){return std::isfinite(x);}));
+  assert(std::all_of(outR.begin(),outR.end(),[](float x){return std::isfinite(x);}));
+}
+
+void testPluginFaultQuarantine() {
+  PluginRack rack; rack.prepare(48000,256);
+  assert(rack.addCustomPlugin(std::make_unique<NaNFaultPlugin>())>=0);
+  std::vector<float> left(256,.125f),right(256,.25f);
+  rack.process(left.data(),right.data(),left.size());
+  assert(rack.crashRecoveryCount()==1 && rack.isBlacklisted("faulty_nan"));
+  assert(std::all_of(left.begin(),left.end(),[](float v){return v==.125f;}));
+  rack.clear();
+  assert(rack.addCustomPlugin(std::make_unique<NaNFaultPlugin>())==-1);
+  std::cout<<"[PASS] Plugin faults quarantine without render-side blacklist allocation\n";
+}
 
 // 1. WSOLA Key Lock Pitch Accuracy across multiple frequencies, tempo ratios & stereo coherence
 void testWsolaKeyLockPrecision() {
@@ -766,7 +850,57 @@ void testMidiControllerAndLearn() {
             << midi.backendName() << ")\n";
 }
 
-int main() {
+// Drive the real mixer entry point, not a mock transport state machine.
+void testDecoderRecovery() {
+  struct Source final : PlaybackSource {
+    PlaybackAvailability state{PlaybackAvailability::Buffering};
+    size_t frames() const noexcept override { return 480000; }
+    bool sample(size_t,float,float& l,float& r) noexcept override {
+      if (state!=PlaybackAvailability::Ready) return false;
+      l=r=0.3f; return true;
+    }
+    PlaybackAvailability availability(size_t) const noexcept override { return state; }
+    void retry() noexcept override { state=PlaybackAvailability::Ready; }
+  } source;
+  AudioEngine eng; eng.prepare(48000,256); eng.setSafeMode(true);
+  eng.setCrossfader(0.5f,CrossfaderCurve::Linear);
+  auto& a=eng.deck(0); a.stream=&source; a.playing=true;
+  std::vector<float> tone(480000,0.4f), l(256), r(256);
+  eng.loadDeckBuffer(1,tone,tone,120); auto& b=eng.deck(1); b.playing=true;
+  a.volume.reset(1); a.trim.reset(1); b.volume.reset(1); b.trim.reset(1);
+  EngineOutputs out{}; out.masterL=l.data(); out.masterR=r.data();
+  auto render=[&](){ eng.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256); };
+  render();
+  assert(a.playing && a.playhead==0 && a.decodeStatus.load()==PlaybackAvailability::Buffering);
+  assert(b.playing && b.playhead==256 && l.back()>0.1f);
+  source.state=PlaybackAvailability::Ready;
+  render();
+  assert(a.playing && a.playhead==256 && a.decodeStatus.load()==PlaybackAvailability::Ready);
+  source.state=PlaybackAvailability::Failed;
+  render();
+  assert(!a.playing && a.decodeStatus.load()==PlaybackAvailability::Failed);
+  assert(b.playing && b.playhead==768 && l.back()>0.1f);
+  RealtimeControlPlane recovery;
+  assert(recovery.submit({AudioControlOp::Play,0,0,0,0,0,true}));recovery.drain(eng);
+  render(); assert(a.playing && a.playhead==512);
+  source.state=PlaybackAvailability::EndOfStream;
+  render(); assert(!a.playing && a.decodeStatus.load()==PlaybackAvailability::EndOfStream);
+  // Even a blocked worker which never publishes terminal status cannot keep PLAY forever.
+  source.state=PlaybackAvailability::Buffering;
+  a.playing=true;
+  for (int i=0;i<563;++i) render();
+  assert(!a.playing && a.decodeStatus.load()==PlaybackAvailability::Failed);
+  assert(b.playing && l.back()>0.1f);
+  a.stream=nullptr;
+  std::cout << "[DECODER] transient recovery, EOF, failure, timeout and independent deck playback OK\n";
+}
+
+int main(int argc,char** argv) {
+  if(argc==2 && std::string_view(argv[1])=="--stability-only") {
+    testSmartEngineStability();testRealtimeControlOwnership();testPluginFaultQuarantine();
+    testMalformedPcmGuard();testReverseBoundaries();testDecoderRecovery();
+    std::cout<<"PHANTOM focused stability regressions passed.\n";return 0;
+  }
   testMidiControllerAndLearn();
   testPhantomLinkCryptoAndQr();
   testSoundboardEngine();
@@ -777,7 +911,11 @@ int main() {
   testAll26PluginsRealSignals();
   testNativeSmartEngine();
   testSmartEngineStability();
+  testRealtimeControlOwnership();
+  testPluginFaultQuarantine();
+  testMalformedPcmGuard();
   testReverseBoundaries();
+  testDecoderRecovery();
   testSoundcheckAndMultitrackRecorder();
   testLongDurationSyntheticStress();
   std::cout << "ALL PHASE 7 NATIVE C++20 AUDIO, SMART, SOUNDCHECK & STRESS TESTS PASSED.\n";

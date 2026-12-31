@@ -32,6 +32,7 @@ int main(int argc,char** argv) {
       if ((ext=="wav" || ext=="flac") && std::abs(l-media.left[i])>0.001) return 6;
     }
     if (peak<0.03) return 7;
+    if (media.availability(media.frames())!=PlaybackAvailability::EndOfStream) return 14;
   }
   // Sparse 3 GiB PCM file. A whole-file decoder would need multiple GiB.
   QFile large(dir.filePath("large.wav"));
@@ -55,6 +56,16 @@ int main(int argc,char** argv) {
   for (int i=0;i<1000 && !sparse.sample(bytes/4-48000,0,sl,sr);++i)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   if (!sparse.sample(bytes/4-48000,0,sl,sr) || sl!=0 || sr!=0) return 13;
+  if (!large.resize(44+4*qint64(Media::chunk))) return 15;
+  const auto unavailableFrame=size_t(bytes/4-3*Media::chunk);
+  bool terminal=false;
+  for (int i=0;i<500 && !terminal;++i) {
+    if (sparse.sample(unavailableFrame,0,sl,sr)) return 16;
+    auto state=sparse.availability(unavailableFrame);
+    terminal=state==PlaybackAvailability::Failed || state==PlaybackAvailability::EndOfStream;
+    if (!terminal) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  if (!terminal) return 17;
   QFile bad(dir.filePath("broken.mp3"));
   if (!bad.open(QIODevice::WriteOnly)) return 8;
   bad.write("invalid"); bad.close();

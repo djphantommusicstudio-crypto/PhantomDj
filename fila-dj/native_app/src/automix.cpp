@@ -25,12 +25,12 @@ bool StudioBackend::startPlaylistMix(const QVariantList& rows) {
     return false;
   };
   if (concertMode_ || controlsLocked_) return reject("Enable Automix in unlocked DJ Mode.");
-  const bool playingA=engine_.deck(0).playing,playingB=engine_.deck(1).playing;
-  if (playingA==playingB || engine_.deck(2).playing || engine_.deck(3).playing)
+  const bool playingA=deckSnapshot(0).playing,playingB=deckSnapshot(1).playing;
+  if (playingA==playingB || deckSnapshot(2).playing || deckSnapshot(3).playing)
     return reject("Start one deck on A or B and pause the other decks.");
   int current=playingA ? 0 : 1;
-  if (engine_.deck(current).loopEnabled || engine_.deck(current).reverse ||
-      engine_.deck(current).scratching) return reject("Exit the loop, reverse or scratch before Automix.");
+  if (deckSnapshot(current).loopEnabled || deckSnapshot(current).reverse ||
+      deckSnapshot(current).scratching) return reject("Exit the loop, reverse or scratch before Automix.");
   const auto active=deckMeta_[current].path;
   QStringList paths;
   QSet<QString> seen;
@@ -66,16 +66,19 @@ void StudioBackend::tickAutomix() {
     if (!accepted) endAutomix("Queued file unavailable");
     return;
   }
-  auto& outgoing=engine_.deck(mixDeck_);
-  auto& incoming=engine_.deck(next);
+  const auto snap=audioIo_.engineSnapshot();
+  const auto& outgoing=snap.decks[mixDeck_];
+  const auto& incoming=snap.decks[next];
+  if(outgoing.decodeStatus==PlaybackAvailability::Failed || incoming.decodeStatus==PlaybackAvailability::Failed) {
+    endAutomix("Automix paused: a deck could not be decoded.");return;
+  }
   if (outgoing.frames()==0 || incoming.frames()==0) return;
   const double end=double(outgoing.frames());
   const double fadeFrames=std::clamp(8*60*48000./std::max(40.f,outgoing.bpm),48000.,8.*48000);
   const double start=std::max(0.,end-std::min({fadeFrames,end*0.5,incoming.frames()*0.5}));
   const bool shouldStart=mixStartFrame_<0 && outgoing.playhead>=start;
   if (shouldStart) {
-    incoming.playhead=0;
-    incoming.playing=true;
+    if(!submitControl({AudioControlOp::PlayFrom,next,0.})){endAutomix("Audio controls overloaded");return;}
     mixStartFrame_=outgoing.playhead;
     mixNextFrame_=0;
   }
@@ -89,12 +92,11 @@ void StudioBackend::tickAutomix() {
     position=float(initial+(float(next)-initial)*progress);
     if ((!outgoing.playing || progress>=1.) && incoming.playhead>mixNextFrame_) {
       position=float(next);
-      outgoing.playing=false;
+      submitControl({AudioControlOp::PauseRelease,mixDeck_});
       finished=true;
     }
   }
-  engine_.setCrossfader(position,curveIdx_==0 ? CrossfaderCurve::Linear :
-    (curveIdx_==2 ? CrossfaderCurve::Sharp : CrossfaderCurve::Smooth));
+  submitControl({AudioControlOp::Crossfade,0,position,double(curveIdx_)});
   mixerValues_[0]=position;
   if (shouldStart) { updateTrack(target,"play",true); mixStatus_="Transition in progress"; }
   else if (mixStartFrame_<0) mixStatus_="Next track ready";

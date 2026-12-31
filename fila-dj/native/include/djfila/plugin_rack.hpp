@@ -109,16 +109,23 @@ public:
   void process(float* L, float* R, std::size_t n) noexcept;
 
 private:
+  struct FaultRecord {
+    explicit FaultRecord(std::string name):id(std::move(name)) {}
+    std::string id;
+    std::atomic_bool blocked{};
+  };
   struct Slot {
     std::string id;
     std::unique_ptr<IAudioPlugin> plugin;
     bool faulted{false};
+    std::size_t latencySamples{};
+    FaultRecord* faultRecord{};
   };
 
   double sampleRate_{48000.0};
   std::size_t maxBlockSize_{512};
   std::vector<Slot> slots_;
-  std::vector<std::string> blacklist_;
+  std::vector<std::unique_ptr<FaultRecord>> faultRecords_;
   std::vector<float> backupL_;
   std::vector<float> backupR_;
   std::atomic<bool> safeMode_{false};

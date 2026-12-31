@@ -62,6 +62,30 @@ int main(int argc,char** argv) {
       }
     }
   }
+  // Cached opening window remains playable, even if the backing file
+  // disappears before decoding a second window. Explicit retry can recover it.
+  auto recoverPath=dir.filePath("recover.wav");
+  if (!fixture(recoverPath,16,false,1,48000)) return 10;
+  Media recover(recoverPath);
+  if (!recover.prepare() || !QFile::remove(recoverPath)) return 11;
+  recover.start();
+  float l{},r{};
+  auto target=Media::chunk+100;
+  for (int i=0;i<500 && recover.availability(target)!=djfila::PlaybackAvailability::Failed;++i) {
+    recover.sample(target,0,l,r);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  if (recover.availability(target)!=djfila::PlaybackAvailability::Failed || recover.failures<3) return 12;
+  if (!recover.sample(100,0,l,r)) return 13;
+  if (!fixture(recoverPath,16,false,1,48000)) return 14;
+  recover.retry();
+  bool recovered=false;
+  for (int i=0;i<500 && !recovered;++i) {
+    recovered=recover.sample(target,0,l,r);
+    if (!recovered) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  if (!recovered || !std::isfinite(l) || recover.availability(recover.frames())!=djfila::PlaybackAvailability::EndOfStream) return 15;
+
   auto path=dir.filePath("bad.wav");
   if (!fixture(path,16,false,1,44100)) return 6;
   QFile bad(path);

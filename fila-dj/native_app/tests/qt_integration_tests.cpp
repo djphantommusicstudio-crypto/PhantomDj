@@ -15,6 +15,7 @@
 #include <QQuickItem>
 #include <QProcess>
 #include <QTemporaryDir>
+#include <QUuid>
 #include <QStandardPaths>
 #include "studio_backend.hpp"
 
@@ -28,13 +29,14 @@
 
 class DjFilaQtIntegrationTests : public QObject {
   Q_OBJECT
+  const QString runId_=QUuid::createUuid().toString(QUuid::WithoutBraces);
 private slots:
   void initTestCase() {
     QStandardPaths::setTestModeEnabled(true);
-    QCoreApplication::setApplicationName("DjFilaTest-"+QString::number(QCoreApplication::applicationPid()));
+    QCoreApplication::setApplicationName("DjFilaTest-"+runId_);
   }
   void init() {
-    QCoreApplication::setApplicationName(QString("DjFilaTest-%1-%2").arg(QCoreApplication::applicationPid()).arg(QTest::currentTestFunction()));
+    QCoreApplication::setApplicationName(QString("DjFilaTest-%1-%2").arg(runId_,QString::fromLatin1(QTest::currentTestFunction())));
   }
   void testPlatformImportAndMicrophoneAdapter() {
     QTemporaryDir dir;
@@ -585,6 +587,7 @@ private slots:
 
       auto& io = studio.audioIo();
       io.startStream(256, 2);
+      io.setRealtimeActive(true);
 
       // 1. Concurrent audio callback reads while UI hammers plugin edits, bypasses, meters, and output routing
       std::atomic<bool> stop{false};
@@ -618,14 +621,24 @@ private slots:
         QVERIFY(m.contains(QStringLiteral("input")));
         QVERIFY(m.contains(QStringLiteral("output")));
         QVERIFY(io.setPair(0, 1, 0.85f + 0.001f * (i % 15)));
+        studio.perform({{"id",0},{"op","tempo"},{"value",0.95+0.002*(i%30)}});
+        studio.perform({{"id",0},{"op","filter"},{"value",0.10+0.002*(i%20)}});
+        studio.perform({{"id",0},{"op","level"},{"k",3},{"value",0.85+0.006*(i%20)}});
+        studio.perform({{"id",0},{"op","wheel"},{"drag",bool(i%2==0)},{"bend",0.5}});
+        studio.perform({{"id",4},{"op","level"},{"k",0},{"value",0.25+0.005*(i%40)}});
+        QVERIFY(studio.state(0).value("ready").toBool());
+        QVERIFY(studio.diagnosticsMap().contains("controlQueueRejected"));
       }
       while (blocksRead.load(std::memory_order_relaxed) < 24) {
         std::this_thread::yield();
       }
       stop.store(true, std::memory_order_relaxed);
       audioThread.join();
+      io.setRealtimeActive(false);
 
       QCOMPARE(io.editConflicts.load(), quint64(0));
+      QCOMPARE(io.rejectedControls(), quint64(0));
+      QVERIFY(!studio.state(0).value("scratching").toBool());
       QCOMPARE(silentBlocks.load(), 0);
       QCOMPARE(nonFinite.load(), 0);
       QVERIFY(blocksRead.load() >= 24);

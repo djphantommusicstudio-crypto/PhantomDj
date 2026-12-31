@@ -91,11 +91,13 @@ void AudioEngine::setPerformanceProfile(PerformanceProfile profile) {
 void AudioEngine::loadDeckBuffer(std::size_t deckIdx, const std::vector<float>& L, const std::vector<float>& R, float bpm) {
   auto& d = decks_.at(deckIdx);
   d.stream = nullptr;
+  d.decodeStatus.store(PlaybackAvailability::Ready);
+  d.starvedFrames=0;
   d.audioL = L;
-  d.audioR = R.empty() ? L : R;
+  d.audioR = R.size()==L.size() ? R : L;
   d.playhead = 0.0;
   d.slipHead = 0.0;
-  d.bpm = bpm > 0.0f ? bpm : 120.0f;
+  d.bpm = std::isfinite(bpm) && bpm>=40.0f && bpm<=260.0f ? bpm : 120.0f;
   d.loopEnabled = false;
   d.keyShifter.reset();
 }
@@ -346,6 +348,8 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
   auto& d = decks_[idx];
   const std::size_t len = d.frames();
   if (!len || (!d.playing && !d.scratching)) {
+    d.starvedFrames=0;
+    if (!len && d.playing) { d.playing=false; d.scratching=false; d.decodeStatus.store(PlaybackAvailability::EndOfStream); }
     d.peakMeter *= 0.85f;
     return;
   }
@@ -360,11 +364,6 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
   float pk = 0.0f;
 
   for (std::size_t i = 0; i < n; ++i) {
-    if (d.slipMode && d.playing) {
-      d.slipHead += d.rate;
-      if (d.slipHead >= static_cast<double>(len)) d.slipHead = static_cast<double>(len - 1);
-    }
-
     if (d.playhead < 0.0) {
       d.playhead=0.0;
       // Reverse transport has reached the beginning. A held scratch is
@@ -378,6 +377,7 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
         d.playhead = d.loopStart;
       } else {
         d.playing = false;
+        d.decodeStatus.store(PlaybackAvailability::EndOfStream);
         break;
       }
     }
@@ -387,10 +387,36 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
     const float frac = static_cast<float>(d.playhead - static_cast<double>(i0));
     float sL, sR;
     if (d.stream) {
-      if (!d.stream->sample(i0, frac, sL, sR)) break;
+      if (!d.stream->sample(i0, frac, sL, sR)) {
+        auto availability=d.stream->availability(i0);
+        d.starvedFrames += n-i;
+        // A slow worker may recover; never stop on a single cache miss. A
+        // blocked decoder has a bounded three-second rendered-frame budget.
+        if (availability!=PlaybackAvailability::EndOfStream &&
+            availability!=PlaybackAvailability::Failed)
+          availability=d.starvedFrames>=static_cast<std::size_t>(3*sampleRate_)
+                       ? PlaybackAvailability::Failed : PlaybackAvailability::Buffering;
+        d.decodeStatus.store(availability,std::memory_order_relaxed);
+        if (availability==PlaybackAvailability::Failed || availability==PlaybackAvailability::EndOfStream) {
+          d.playing=false;
+          d.scratching=false;
+          d.starvedFrames=0;
+        }
+        break;
+      }
+      d.starvedFrames=0;
+      d.decodeStatus.store(PlaybackAvailability::Ready,std::memory_order_relaxed);
     } else {
       sL = std::lerp(d.audioL[i0], d.audioL[i1], frac);
       sR = std::lerp(d.audioR[i0], d.audioR[i1], frac);
+    }
+
+    // Do not poison persistent DSP history with invalid decoder samples.
+    sL=isFiniteSample(sL)?std::clamp(sL,-4.0f,4.0f):0.0f;
+    sR=isFiniteSample(sR)?std::clamp(sR,-4.0f,4.0f):0.0f;
+    if (d.slipMode && d.playing) {
+      d.slipHead += d.rate;
+      if (d.slipHead >= static_cast<double>(len)) d.slipHead = static_cast<double>(len - 1);
     }
 
     d.playhead += static_cast<double>(step);

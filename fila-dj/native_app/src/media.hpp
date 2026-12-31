@@ -17,6 +17,8 @@ class Media final : public PlaybackSource {
   bool prepare();
   size_t frames() const noexcept override { return length.load(); }
   bool sample(size_t, float, float&, float&) noexcept override;
+  PlaybackAvailability availability(size_t frame) const noexcept override;
+  void retry() noexcept override;
   QString path;
   QVariantMap tags;
   std::vector<float> left, right;
@@ -34,7 +36,10 @@ class Media final : public PlaybackSource {
   };
   std::array<Slot,3> slots_;
   std::atomic_size_t length{}, requested{};
-  bool fill(size_t);
+  // Published atomically as (chunk index << 2) | PlaybackAvailability.
+  std::atomic_size_t terminal{SIZE_MAX};
+  std::atomic_uint64_t retryGeneration{}, terminalGeneration{};
+  PlaybackAvailability fill(size_t);
 #ifdef DJFILA_HAS_LIBAV
   std::unique_ptr<LocalDecoder> decoder;
   qint64 nextFrame{-1};

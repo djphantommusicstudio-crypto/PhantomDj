@@ -7,6 +7,7 @@
 #include <sqlite3.h>
 
 #include "djfila/audio_engine.hpp"
+#include "djfila/realtime_control.hpp"
 #include "djfila/midi_controller.hpp"
 #include "djfila/multitrack_recorder.hpp"
 #include "djfila/smart_engine.hpp"
@@ -67,13 +68,30 @@ public:
   bool hasRoute(int bus) const;
   bool hasIndependentCueRoute() const;
   bool hasSplitCueRoute() const;
-  void setSplitCueOutput(bool enabled) noexcept { splitCueOutput_.store(enabled, std::memory_order_relaxed); }
-  void clearInput() { micInRing_.clear(); }
+  // Only used during stopped-sink configuration. Live split-cue commands
+  // update routing and DSP together on the render owner.
+  void setSplitCueOutput(bool enabled) noexcept {
+    controlPlane_.setSplitCueState(enabled);
+    splitCueOutput_.store(enabled,std::memory_order_relaxed);
+  }
+  bool submitControl(const AudioControlCommand& cmd);
+  void setRealtimeActive(bool active);
+  RealtimeEngineSnapshot engineSnapshot() const noexcept;
+  std::uint64_t rejectedControls() const noexcept { return controlPlane_.rejected(); }
+  bool hasPendingControls() const noexcept { return controlPlane_.hasPending(); }
+  // Producer must be stopped. Only the render owner (or exclusive cold edit) may move the consumer tail.
+  void clearInput() { beginDeckChange();micInRing_.clear();endDeckChange(); }
   std::atomic_uint64_t callbackMisses{}, slowCallbacks{}, editConflicts{}, inputDrops{}, inputStarved{};
   std::atomic_bool inputActive{};
   bool tryEdit() { return !processing_.test_and_set(); }
-  void beginDeckChange() { while (processing_.test_and_set()) std::this_thread::yield(); }
-  void endDeckChange() { processing_.clear(); }
+  void beginDeckChange() {
+    while (processing_.test_and_set()) std::this_thread::yield();
+    if(engine_) controlPlane_.drain(*engine_,RealtimeControlPlane::kCapacity);
+  }
+  void endDeckChange() {
+    if(engine_) controlPlane_.publish(*engine_);
+    processing_.clear();
+  }
   void stopStream();
   void pushLiveMicBlock(const float* samples, std::size_t n);
 
@@ -92,10 +110,12 @@ private:
   std::vector<float> outL_, outR_, hpL_, hpR_, musL_, musR_, micL_, micR_, sbL_, sbR_;
   LockFreeSpsc<float, 16384> micInRing_;
   std::atomic_flag processing_{};
+  RealtimeControlPlane controlPlane_;
+  std::atomic_bool realtimeActive_{};
+  mutable RealtimeEngineSnapshot uiSnapshot_{};
   int blockFrames_{256}, channels_{2};
   std::array<float,512> boothL_{},boothR_{},stageL_{},stageR_{};
-  std::array<std::atomic<int>,4> routeBus_{};
-  std::array<std::atomic<float>,4> routeLevel_{};
+  std::array<std::atomic<std::uint64_t>,4> routePair_{};
   std::atomic<float> micInPeak_{0.0f}, micOutPeak_{0.0f}, micFeedbackHz_{0.0f};
   std::atomic<bool> micClipped_{false}, micMuted_{false};
   std::vector<float> micScratch_;
@@ -132,9 +152,9 @@ public:
   void setStageView(bool on);
   bool controlsLocked() const noexcept { return controlsLocked_; }
   void setControlsLocked(bool on);
-  bool safeMode() const noexcept { return engine_.diagnostics().safeMode; }
+  bool safeMode() const noexcept { return engine_.safeModeEnabled(); }
   void setSafeMode(bool on);
-  bool emergencyMicMute() const noexcept { return engine_.diagnostics().emergencyMicMute; }
+  bool emergencyMicMute() const noexcept { return engine_.emergencyMicMuted(); }
   void setEmergencyMicMute(bool on);
 
   // ---- Build-106 Main.qml & Live.qml Q_INVOKABLE API ----
@@ -173,8 +193,8 @@ public:
   Q_INVOKABLE void updates(bool silent);
   Q_INVOKABLE bool recording() const { return recorder_.status().active; }
   Q_INVOKABLE void record();
-  Q_INVOKABLE double limiterGr() const { return engine_.diagnostics().limiterGainReduction; }
-  Q_INVOKABLE bool clipped() const { return engine_.diagnostics().clippingEvents > 0; }
+  Q_INVOKABLE double limiterGr() const { return audioIo_.engineSnapshot().diagnostics.limiterGainReduction; }
+  Q_INVOKABLE bool clipped() const { return audioIo_.engineSnapshot().diagnostics.clippingEvents > 0; }
   Q_INVOKABLE void setKeepAwake(bool on);
   Q_INVOKABLE QVariantMap androidInsets() const;
   Q_INVOKABLE void setPlatformPickerActive(bool active);
@@ -364,7 +384,11 @@ private:
   QVariantList library_;
   sqlite3* catalog_{};
   bool saveEntry(const QVariantMap&);
-  void saveCues(int);
+  std::array<bool,4> reportedDecodeFailure_{};
+  std::uint64_t pendingControlRecovery_{};
+  void saveCues(int,const RealtimeDeckSnapshot* stateOverride=nullptr);
+  bool submitControl(const AudioControlCommand& cmd);
+  RealtimeDeckSnapshot deckSnapshot(int id) const { return audioIo_.engineSnapshot().decks[std::size_t(id)]; }
   QThreadPool pool_, indexer_;
   std::atomic_bool pauseIndex_{};
   quint64 lastPressure_{};

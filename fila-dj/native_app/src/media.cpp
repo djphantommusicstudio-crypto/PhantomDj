@@ -65,7 +65,7 @@ bool Media::prepare() {
   length = size_t(std::ceil(seconds*48000));
   wave=QString(int(std::clamp<size_t>(frames()/480,1,65536)),QChar(48));
   tags = format["tags"].toMap();
-  if (!fill(0) || frames()<2) return false;
+  if (fill(0)!=PlaybackAvailability::Ready || frames()<2) return false;
   for (size_t i=0;i<std::min(chunk,frames());++i) {
     left.push_back(slots_[0].pcm[2*i]);
     right.push_back(slots_[0].pcm[2*i+1]);
@@ -73,15 +73,23 @@ bool Media::prepare() {
   return true;
 }
 
-bool Media::fill(size_t index) {
+PlaybackAvailability Media::fill(size_t index) {
   auto& slot = slots_[index%3];
-  if (slot.index==index || index*chunk>=frames()) return true;
+  if (slot.index==index) return PlaybackAvailability::Ready;
+  if (index*chunk>=frames()) return PlaybackAvailability::EndOfStream;
 #ifdef DJFILA_HAS_LIBAV
+  // Reopen after a read/seek error rather than retrying a poisoned codec.
+  if (!decoder) {
+    auto replacement=std::make_unique<LocalDecoder>();
+    if (!replacement->open(path)) return PlaybackAvailability::Failed;
+    decoder=std::move(replacement);
+  }
   const qint64 start=qint64(index*chunk);
   const int guard=start==nextFrame ? 1 : 0;
   if (guard) std::copy(overlap.begin(),overlap.end(),scratch.begin());
   const int received=decoder->read(start+guard,scratch.data()+2*guard,int(chunk+1)-guard);
-  if (received<0 || (!received && !guard)) return false;
+  if (received<0) { nextFrame=-1; decoder.reset(); return PlaybackAvailability::Failed; }
+  if (!received && !guard) return PlaybackAvailability::EndOfStream;
   size_t n=size_t(received)+guard;
   const void* pcm=scratch.data();
   if (n==chunk+1) {
@@ -90,10 +98,11 @@ bool Media::fill(size_t index) {
   } else nextFrame=-1;
 #elif defined(Q_OS_ANDROID) || defined(PHANTOM_TEST_WAV_FALLBACK)
   WavReader reader;
-  if (!reader.open(path)) return false;
+  if (!reader.open(path)) return PlaybackAvailability::Failed;
   std::vector<float> tmp;
   const int received = reader.read(qint64(index * chunk), int(chunk + 1), tmp);
-  if (received <= 0) return false;
+  if (received<0) return PlaybackAvailability::Failed;
+  if (!received) return PlaybackAvailability::EndOfStream;
   const size_t n = size_t(received);
   const void* pcm = tmp.data();
 #else
@@ -103,11 +112,11 @@ bool Media::fill(size_t index) {
   size_t n = bytes.size()/8;
   const void* pcm=bytes.constData();
 #endif
-  if (!n) return false;
-  if (n<=chunk) length = index*chunk+n;
+  if (!n) return PlaybackAvailability::Failed;
   while (slot.busy.test_and_set()) std::this_thread::yield();
   std::memcpy(slot.pcm.data(),pcm,n*8);
   slot.index=index;
+  if (n<=chunk) length = index*chunk+n;
   slot.busy.clear();
   // Build peaks off the callback. Unseen regions stay empty.
   QString peaks=waveform();
@@ -124,7 +133,7 @@ bool Media::fill(size_t index) {
     if (amp>((peaks.at(bin).unicode()-48)&15)) peaks[bin]=QChar(48+band*16+amp);
   }
   { std::lock_guard lock(waveMutex); wave=std::move(peaks); }
-  return true;
+  return PlaybackAvailability::Ready;
 }
 
 Media::~Media() {
@@ -140,15 +149,40 @@ void Media::start() {
 #if defined(Q_OS_ANDROID)
   stopWorker.store(false, std::memory_order_relaxed);
   worker=std::thread([this]{
+    size_t last=SIZE_MAX; unsigned attempts=0; bool prefetched=false; uint64_t generation=retryGeneration.load();
     while (!stopWorker.load(std::memory_order_relaxed)) {
 #else
   worker=std::jthread([this](std::stop_token stop){
+    size_t last=SIZE_MAX; unsigned attempts=0; bool prefetched=false; uint64_t generation=retryGeneration.load();
     while (!stop.stop_requested()) {
 #endif
       auto i=requested.load();
-      if (!fill(i) || !fill(i+1) || (i && !fill(i-1))) {
-        ++failures;
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      const auto retry=retryGeneration.load();
+      if (i!=last || generation!=retry) {
+        last=i; attempts=0; prefetched=false; generation=retry;
+        terminal.store(SIZE_MAX);
+      }
+      if (attempts<3) {
+        const auto result=fill(i);
+        if (result==PlaybackAvailability::Ready) {
+          attempts=0;
+          terminal.store(SIZE_MAX);
+          // Prefetch failure must not disable the currently playable window.
+          if (!prefetched) {
+            prefetched=true;
+            fill(i+1);
+            if (i) fill(i-1);
+          }
+        } else {
+          if (result==PlaybackAvailability::Failed) ++failures;
+          if (result==PlaybackAvailability::EndOfStream) attempts=3;
+          else ++attempts;
+          if (attempts>=3 && requested.load()==i) {
+            terminal.store((i<<2)|static_cast<size_t>(result));
+            terminalGeneration.store(generation);
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
@@ -160,16 +194,29 @@ bool Media::sample(size_t frame,float frac,float& l,float& r) noexcept {
   if (requested.load(std::memory_order_relaxed)!=index) requested.store(index);
   auto& slot=slots_[index%3];
   if (!slot.busy.test_and_set()) {
-    bool ok=slot.index==index && frame+1<frames();
+    bool ok=slot.index==index && frame<frames();
     if (ok) {
       auto p=slot.pcm.data()+2*(frame%chunk);
-      l=std::lerp(p[0],p[2],frac);
-      r=std::lerp(p[1],p[3],frac);
+      const bool next=frame+1<frames();
+      l=std::lerp(p[0],next?p[2]:p[0],frac);
+      r=std::lerp(p[1],next?p[3]:p[1],frac);
     }
     slot.busy.clear();
     if (ok) return true;
   }
   ++stalls;
   return false;
+}
+PlaybackAvailability Media::availability(size_t frame) const noexcept {
+  if (frame>=frames()) return PlaybackAvailability::EndOfStream;
+  const auto value=terminal.load();
+  if (terminalGeneration.load()==retryGeneration.load() && value!=SIZE_MAX && (value>>2)==frame/chunk)
+    return static_cast<PlaybackAvailability>(value&3);
+  return PlaybackAvailability::Buffering;
+}
+
+void Media::retry() noexcept {
+  terminal.store(SIZE_MAX);
+  retryGeneration.fetch_add(1);
 }
 }

@@ -1,0 +1,240 @@
+#pragma once
+#include "audio_engine.hpp"
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+
+namespace djfila {
+
+// Small, trivially copyable messages from the one UI/MIDI/LAN event thread.
+// The render owner applies complete commands before processing a block.
+enum class AudioControlOp : std::uint8_t {
+  Play, PlayFrom, TogglePlay, StopReset, PauseRelease, SeekFrame, SeekFraction, JumpBeats,
+  Rate, Volume, Trim, Eq, Filter, KeyLock, Slip, Reverse, Pfl, Match, LoopSet,
+  Scratch, Bpm, PreviewStart, PreviewRestore, Crossfade, SplitCue, MasterGain,
+  MicGain, MicMute, MicMonitor, MicEq, Talkover
+};
+struct AudioControlCommand {
+  AudioControlOp op{};
+  int deck{};
+  double a{}, b{}, c{}, d{};
+  bool flag{}, second{};
+  TalkoverConfig talkover{};
+};
+static_assert(std::is_trivially_copyable_v<AudioControlCommand>);
+
+struct RealtimeDeckSnapshot {
+  std::size_t count{};
+  double playhead{},loopStart{},loopEnd{};
+  float rate{1},bpm{120},peakMeter{},trim{1},filterPos{},fxSend{},volume{0.85f},eqLowDb{},eqMidDb{},eqHighDb{};
+  bool stream{},playing{},reverse{},slipMode{},scratching{},loopEnabled{},keyLock{},pfl{},cuePreviewOnly{},isolatorMode{};
+  PlaybackAvailability decodeStatus{PlaybackAvailability::Ready};
+  std::size_t frames() const noexcept { return count; }
+};
+struct RealtimeMicSnapshot {
+  float gain{},hpfHz{},eqLowDb{},eqMidDb{},eqHighDb{};
+  bool mute{},monitorEnabled{};
+};
+struct RealtimeEngineSnapshot {
+  std::array<RealtimeDeckSnapshot,AudioEngine::kMaxDecks> decks{};
+  std::array<RealtimeMicSnapshot,AudioEngine::kMaxMics> mics{};
+  AudioDiagnostics diagnostics{};
+  float talkoverGain{1},crossfade{0.5f},masterGain{0.85f},cueBlend{0.25f};
+  int curve{1};
+  bool splitCue{};
+  std::uint64_t rejectedHandled{};
+};
+
+// One writer, many readers. All object-representation words are atomic; unlike
+// a seqlock over ordinary fields, even a failed read has no C++ data race.
+// A bounded retry returns false rather than making the UI or callback wait.
+template<class T> class AtomicAudioSnapshot {
+  static_assert(std::is_trivially_copyable_v<T>);
+  static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+  static constexpr std::size_t words=(sizeof(T)+sizeof(std::uint64_t)-1)/sizeof(std::uint64_t);
+public:
+  void publish(const T& value) noexcept {
+    std::array<std::uint64_t,words> raw{};
+    std::memcpy(raw.data(),&value,sizeof(T));
+    sequence_.fetch_add(1,std::memory_order_seq_cst);
+    for(std::size_t i=0;i<words;++i) data_[i].store(raw[i],std::memory_order_seq_cst);
+    sequence_.fetch_add(1,std::memory_order_seq_cst);
+  }
+  bool read(T& value) const noexcept {
+    for (int attempt=0;attempt<4;++attempt) {
+      const auto seq=sequence_.load(std::memory_order_seq_cst);
+      if (!seq || (seq&1)) continue;
+      std::array<std::uint64_t,words> raw{};
+      for(std::size_t i=0;i<words;++i) raw[i]=data_[i].load(std::memory_order_seq_cst);
+      if (seq==sequence_.load(std::memory_order_seq_cst)) {
+        std::memcpy(static_cast<void*>(&value),raw.data(),sizeof(T)); return true;
+      }
+    }
+    return false;
+  }
+private:
+  std::atomic<std::uint64_t> sequence_{};
+  std::array<std::atomic<std::uint64_t>,words> data_{};
+};
+
+class RealtimeControlPlane {
+public:
+  static constexpr std::size_t kCapacity=512;
+  static constexpr std::size_t kCommandsPerBlock=32;
+
+  bool submit(const AudioControlCommand& cmd) noexcept {
+    if (!valid(cmd)) return false;
+    if (pending_.push(&cmd,1)==1) return true;
+    // Never silently lose a stop/scratch-release command. Overflow is a
+    // deliberate transport safety stop, not an unbounded render-thread wait.
+    rejected_.fetch_add(1,std::memory_order_relaxed);
+    overflow_.store(true,std::memory_order_release);
+    return false;
+  }
+  void drain(AudioEngine& engine,std::size_t maxCommands=kCommandsPerBlock) noexcept {
+    if (overflow_.exchange(false,std::memory_order_acq_rel)) {
+      pending_.clear();
+      emergencyStop(engine);
+      return;
+    }
+    AudioControlCommand cmd;
+    std::size_t n=0;
+    while (n<maxCommands && pending_.pop(&cmd,1)==1) { apply(engine,cmd); ++n; }
+    if (overflow_.exchange(false,std::memory_order_acq_rel)) {
+      pending_.clear();
+      emergencyStop(engine);
+    }
+  }
+  // Call only with the render owner stopped or under the documented cold-edit guard.
+  void clearPending() noexcept { pending_.clear(); overflow_.store(false,std::memory_order_release); }
+  std::uint64_t rejected() const noexcept { return rejected_.load(std::memory_order_relaxed); }
+  bool hasPending() const noexcept { return pending_.available()!=0 || overflow_.load(std::memory_order_acquire); }
+  bool splitCueEnabled() const noexcept { return splitCue_; }
+  void setSplitCueState(bool v) noexcept { splitCue_=v; }
+
+  void apply(AudioEngine& e,const AudioControlCommand& c) noexcept {
+    if (!valid(c)) return;
+    switch(c.op) {
+    case AudioControlOp::Crossfade:
+      e.setCrossfader(float(c.a),static_cast<CrossfaderCurve>(int(std::clamp(c.b,0.,2.)))); return;
+    case AudioControlOp::MasterGain:e.setMasterGain(float(c.a)); return;
+    case AudioControlOp::SplitCue: splitCue_=c.flag; e.setSplitCue(c.flag,float(c.a)); return;
+    case AudioControlOp::Talkover: e.setTalkover(c.talkover); return;
+    case AudioControlOp::MicGain:e.mic(c.deck).gain.setTarget(float(std::clamp(c.a,0.,0.9)));return;
+    case AudioControlOp::MicMute:e.mic(c.deck).mute=c.flag;return;
+    case AudioControlOp::MicMonitor:e.mic(c.deck).monitorEnabled=c.flag;return;
+    case AudioControlOp::MicEq:e.setMicEq(c.deck,float(c.a),float(c.b),float(c.c),float(c.d));return;
+    default: break;
+    }
+    auto& d=e.deck(c.deck);
+    auto seek=[&](double frame) noexcept {
+      d.playhead=std::clamp(frame,0.,double(d.frames()?d.frames()-1:0));
+      d.starvedFrames=0;
+      if (d.stream && d.decodeStatus.load()==PlaybackAvailability::Failed) d.stream->retry();
+      d.decodeStatus.store(PlaybackAvailability::Ready,std::memory_order_relaxed);
+      if (d.keyLock) d.keyShifter.reset();
+    };
+    auto start=[&]() noexcept {
+      if (!d.frames()) { d.playing=false;return; }
+      if(d.decodeStatus.load()==PlaybackAvailability::Failed) {
+        if(d.stream) d.stream->retry();
+        d.starvedFrames=0;
+        d.decodeStatus.store(PlaybackAvailability::Ready,std::memory_order_relaxed);
+      } else if(d.decodeStatus.load()==PlaybackAvailability::EndOfStream && !d.reverse) seek(0);
+      d.playing=true;
+    };
+    switch(c.op) {
+    case AudioControlOp::Play: if(c.flag) start();else d.playing=false;break;
+    case AudioControlOp::PlayFrom:seek(c.a);start();break;
+    case AudioControlOp::TogglePlay: if(d.playing)d.playing=false;else start();break;
+    case AudioControlOp::StopReset:d.playing=false;e.setDeckScratch(c.deck,false,0);seek(0);break;
+    case AudioControlOp::PauseRelease:d.playing=false;e.setDeckScratch(c.deck,false,0);break;
+    case AudioControlOp::SeekFrame:seek(c.a);break;
+    case AudioControlOp::SeekFraction:seek(std::clamp(c.a,0.,1.)*d.frames());break;
+    case AudioControlOp::JumpBeats:if(d.bpm>0)seek(d.playhead+60./d.bpm*c.a*48000.);break;
+    case AudioControlOp::Rate:d.rate=float(std::clamp(c.a,0.5,2.));break;
+    case AudioControlOp::Volume:d.volume.setTarget(float(std::clamp(c.a,0.,1.)));break;
+    case AudioControlOp::Trim:d.trim.setTarget(float(std::clamp(c.a,0.,2.)));break;
+    case AudioControlOp::Eq:e.setDeckEq(c.deck,float(c.a),float(c.b),float(c.c),d.isolatorMode);break;
+    case AudioControlOp::Filter:e.setDeckFilter(c.deck,float(c.a));break;
+    case AudioControlOp::KeyLock:if(d.keyLock!=c.flag)d.keyShifter.reset();d.keyLock=c.flag;break;
+    case AudioControlOp::Slip:d.slipMode=c.flag;break;
+    case AudioControlOp::Reverse:if(d.reverse!=c.flag&&d.keyLock)d.keyShifter.reset();d.reverse=c.flag;break;
+    case AudioControlOp::Pfl:d.pfl=c.flag;break;
+    case AudioControlOp::Match:{
+      auto partner=std::size_t(c.deck^1);
+      const auto& p=e.deck(partner);
+      e.syncDeckBpm(c.deck,partner);
+      if (p.frames() && d.frames() && p.bpm>20 && d.bpm>20) {
+        const double pBeat=60./p.bpm,dBeat=60./d.bpm;
+        const double pSec=p.playhead/48000.-c.a,dSec=d.playhead/48000.-c.b;
+        const auto phase=[](double t,double beat){return std::fmod(std::fmod(t,beat)+beat,beat)/beat;};
+        double diff=phase(pSec,pBeat)-phase(dSec,dBeat);
+        if(diff>0.5) diff-=1;
+        if(diff< -0.5) diff+=1;
+        seek(d.playhead+diff*dBeat*48000.);
+      }break;}
+    case AudioControlOp::LoopSet:e.setDeckLoop(c.deck,c.a,std::min(c.b,double(d.frames())),c.flag);break;
+    case AudioControlOp::Scratch:{
+      const bool wasScratching=d.scratching;
+      e.setDeckScratch(c.deck,c.flag,float(c.a));
+      if(wasScratching && !c.flag && d.keyLock)d.keyShifter.reset();
+      if(!c.flag && std::abs(c.b)>1e-4 && d.frames()) seek(d.playhead+c.b*480.);
+      break;}
+    case AudioControlOp::Bpm:d.bpm=float(std::clamp(c.a,40.,260.));break;
+    case AudioControlOp::PreviewStart:
+      d.cuePreviewOnly=true;d.pfl=true;if(c.flag)seek(c.a);start();break;
+    case AudioControlOp::PreviewRestore:
+      d.cuePreviewOnly=false;d.pfl=c.second;seek(c.a);if(c.flag)start();else d.playing=false;break;
+    default:break;
+    }
+  }
+  static RealtimeEngineSnapshot capture(const AudioEngine& e) noexcept {
+    RealtimeEngineSnapshot s{};
+    for(std::size_t i=0;i<s.decks.size();++i) {
+      const auto& d=e.deck(i);auto& o=s.decks[i];
+      o.count=d.frames();o.playhead=d.playhead;o.loopStart=d.loopStart;o.loopEnd=d.loopEnd;
+      o.rate=d.rate;o.bpm=d.bpm;o.peakMeter=d.peakMeter;o.trim=d.trim.target();o.filterPos=d.filterPos;
+      o.fxSend=d.fxSend;o.volume=d.volume.target();o.eqLowDb=d.eqLowDb;o.eqMidDb=d.eqMidDb;o.eqHighDb=d.eqHighDb;o.stream=d.stream!=nullptr;o.playing=d.playing;
+      o.reverse=d.reverse;o.slipMode=d.slipMode;o.scratching=d.scratching;o.loopEnabled=d.loopEnabled;
+      o.keyLock=d.keyLock;o.pfl=d.pfl;o.cuePreviewOnly=d.cuePreviewOnly;o.isolatorMode=d.isolatorMode;
+      o.decodeStatus=d.decodeStatus.load(std::memory_order_relaxed);
+    }
+    for(std::size_t i=0;i<s.mics.size();++i) {
+      const auto& m=e.mic(i);s.mics[i]={m.gain.target(),m.hpfHz,m.eqLowDb,m.eqMidDb,m.eqHighDb,m.mute,m.monitorEnabled};
+    }
+    s.diagnostics=e.diagnostics();s.talkoverGain=e.currentTalkoverGain();
+    s.crossfade=e.crossfaderPosition();s.curve=int(e.crossfaderCurve());s.masterGain=e.masterGainTarget();
+    s.splitCue=e.splitCueEnabled();s.cueBlend=e.cueBlend();
+    return s;
+  }
+  void publish(const AudioEngine& e) noexcept { auto s=capture(e);s.rejectedHandled=rejectedHandled_;snapshot_.publish(s); }
+  bool read(RealtimeEngineSnapshot& s) const noexcept { return snapshot_.read(s); }
+  static bool valid(const AudioControlCommand& c) noexcept {
+    if (!std::isfinite(c.a)||!std::isfinite(c.b)||!std::isfinite(c.c)||!std::isfinite(c.d)) return false;
+    switch(c.op) {
+    case AudioControlOp::Crossfade:case AudioControlOp::MasterGain:case AudioControlOp::SplitCue:return true;
+    case AudioControlOp::Talkover:return std::isfinite(c.talkover.sensitivityDb)&&std::isfinite(c.talkover.depthDb)&&
+      std::isfinite(c.talkover.attackMs)&&std::isfinite(c.talkover.holdMs)&&std::isfinite(c.talkover.releaseMs);
+    default:return c.deck>=0&&c.deck<int(AudioEngine::kMaxDecks);
+    }
+  }
+private:
+  void emergencyStop(AudioEngine& e) noexcept {
+    for(std::size_t i=0;i<AudioEngine::kMaxDecks;++i) {
+      e.deck(i).playing=false;e.deck(i).cuePreviewOnly=false;e.setDeckScratch(i,false,0);
+    }
+    // No private or live-microphone signal survives a discarded safety command.
+    e.setEmergencyMicMute(true);splitCue_=false;e.setSplitCue(false,0.f);
+    rejectedHandled_=rejected_.load(std::memory_order_relaxed);
+  }
+  std::uint64_t rejectedHandled_{};
+  LockFreeSpsc<AudioControlCommand,kCapacity> pending_;
+  AtomicAudioSnapshot<RealtimeEngineSnapshot> snapshot_;
+  std::atomic<std::uint64_t> rejected_{};
+  std::atomic_bool overflow_{};
+  bool splitCue_{}; // only the render owner, or synchronized cold path, touches it
+};
+}
