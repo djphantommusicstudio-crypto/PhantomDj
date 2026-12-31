@@ -106,7 +106,7 @@ ScrollView {
         width: root.availableWidth - 24
         x: 12; y: 12; spacing: 12
 
-        Label { text: "AUDIO ENGINE DIAGNOSTICS & MULTITRACK RECORDING"; color: "#20d8ff"; font.bold: true; font.pixelSize: 18 }
+        Label { text: "AUDIO ENGINE DIAGNOSTICS & MULTITRACK RECORDING"; color: "#20d8ff"; font.bold: true; font.pixelSize: 18; Layout.fillWidth: true; wrapMode: Text.Wrap }
         OutputMatrix { Layout.fillWidth: true }
         Rectangle {
             Layout.fillWidth: true

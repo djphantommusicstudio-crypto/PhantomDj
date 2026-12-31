@@ -24,7 +24,7 @@ ScrollView {
         width: root.availableWidth - 24
         x: 12; y: 12; spacing: 12
 
-        Label { text: "PHANTOM QUANTUM DSP — SMART ENGINE (SQLite3 CACHE)"; color: "#9B6DFF"; font.bold: true; font.pixelSize: 18 }
+        Label { text: "PHANTOM QUANTUM DSP — SMART ENGINE (SQLite3 CACHE)"; color: "#9B6DFF"; font.bold: true; font.pixelSize: 18; Layout.fillWidth: true; wrapMode: Text.Wrap }
         GridLayout {
             columns: root.width < 580 ? 2 : 4
             Button { text: "1. Manual"; highlighted: root.mode === 0; onClicked: { studio.setSmartMode(0); root.mode=studio.smartMode() } }
@@ -57,7 +57,11 @@ ScrollView {
             Layout.fillWidth: true
             Layout.preferredHeight: 82
             visible: !!root.profile.curve
+            onWidthChanged: if (visible) requestPaint()
+            onHeightChanged: if (visible) requestPaint()
+            onVisibleChanged: if (visible) requestPaint()
             onPaint: {
+                if (width <= 0 || height <= 0) return
                 let c=getContext("2d")
                 c.clearRect(0,0,width,height)
                 let data=root.profile.curve || []

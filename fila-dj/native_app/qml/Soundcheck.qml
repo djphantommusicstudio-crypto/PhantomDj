@@ -17,13 +17,14 @@ ScrollView {
         width: root.availableWidth - 24
         x: 12; y: 12; spacing: 12
 
-        Label { text: "PHANTOM PRE-EVENT SOUNDCHECK"; color: "#9B6DFF"; font.bold: true; font.pixelSize: 18 }
+        Label { text: "PHANTOM PRE-EVENT SOUNDCHECK"; color: "#9B6DFF"; font.bold: true; font.pixelSize: 18; Layout.fillWidth: true; wrapMode: Text.Wrap }
         Label {
             text: "Safety Notice: All test tones require explicit activation and are capped <= -12 dBFS (default -24 dBFS). Never auto-played."
             color: "#fde68a"; wrapMode: Text.Wrap; Layout.fillWidth: true
         }
 
-        RowLayout {
+        Flow {
+            Layout.fillWidth: true
             spacing: 8
             Button { text: "Test Left (-24 dB)"; onClicked: studio.soundcheckActivateTone(1, 1000, -24) }
             Button { text: "Test Right (-24 dB)"; onClicked: studio.soundcheckActivateTone(2, 1000, -24) }

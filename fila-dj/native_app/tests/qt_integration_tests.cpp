@@ -689,6 +689,21 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(scope->property("paintKey").toString()!=scopeAfter,500);
     live->setProperty("zoom",1);
 
+    // Verify demo smallWave, hub-gated Smart Hub sync, and portrait secondary views preserve playback with zero QML warnings.
+    QVERIFY(!studio.state(0).value("smallWave").toString().isEmpty());
+    const int tickBefore = live->property("stateTick").toInt();
+    live->setProperty("hubOpen", true);
+    QTRY_VERIFY_WITH_TIMEOUT(live->property("stateTick").toInt() != tickBefore, 500);
+    QVERIFY(studio.state(0).value("playing").toBool());
+    live->setProperty("hubOpen", false);
+    window->resize(390, 844);
+    for (int ws : {2, 3, 4, 0}) {
+      window->setProperty("activeWorkspace", ws);
+      QTest::qWait(80);
+      QVERIFY(studio.state(0).value("playing").toBool());
+    }
+    window->resize(1200, 780);
+
     // 2. Also verify untouched build-106 Main.qml compiles & loads cleanly against authoritative StudioBackend
     QQmlApplicationEngine mainEngine;
     mainEngine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
