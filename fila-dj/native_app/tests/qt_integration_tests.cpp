@@ -1,8 +1,11 @@
 #include <bit>
+#include <cstring>
 #include <atomic>
 #include <cmath>
 #include <thread>
 #include "recording_export.hpp"
+#include "android_saf.hpp"
+#include "mic_input_adapter.hpp"
 #include "update_verifier.hpp"
 #include "djfila/phantom_link_crypto.hpp"
 #include <QtEndian>
@@ -31,6 +34,46 @@ private slots:
   void init() {
     QCoreApplication::setApplicationName(QString("DjFilaTest-%1-%2").arg(QCoreApplication::applicationPid()).arg(QTest::currentTestFunction()));
   }
+  void testPlatformImportAndMicrophoneAdapter() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path=dir.filePath("example.wav");
+    QFile f(path);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    QCOMPARE(f.write("test"),4);
+    f.close();
+    QString display,error;
+    QCOMPARE(djfila::resolveMediaSourcePath(QUrl::fromLocalFile(path).toString(), display,error),
+             QFileInfo(path).canonicalFilePath());
+    QCOMPARE(display,QStringLiteral("example.wav"));
+    QVERIFY(error.isEmpty());
+    QVERIFY(djfila::resolveMediaSourcePath(dir.filePath("missing.wav"),display,error).isEmpty());
+    QVERIFY(!error.isEmpty());
+    QVERIFY(!djfila::PlatformAudioSession::isAndroidPlatform());
+    QCOMPARE(djfila::PlatformAudioSession::windowInsets().value("top").toInt(),0);
+    QCOMPARE(djfila::PlatformAudioSession::takeInterruptionEvents(),0);
+    QVERIFY(djfila::resolveMediaSourcePath("content://no-document",display,error).isEmpty());
+
+    QAudioFormat fmt;
+    fmt.setSampleRate(24000);
+    fmt.setChannelCount(2);
+    fmt.setSampleFormat(QAudioFormat::Int16);
+    const qint16 input[]={0,32767,16384,-32768,0,32767};
+    const QByteArray data(reinterpret_cast<const char*>(input), sizeof(input));
+    djfila::MicInputAdapter complete(fmt), fragmented(fmt);
+    const auto expected=complete.consume(data);
+    QCOMPARE(expected.size(),size_t(5));
+    QVERIFY(std::abs(expected[0])<1e-5f);
+    QVERIFY(std::abs(expected[1]-0.25f)<0.001f);
+    QVERIFY(std::abs(expected[2]-0.5f)<0.001f);
+    QVERIFY(std::abs(expected[3]-0.25f)<0.001f);
+    QVERIFY(std::abs(expected[4])<1e-5f);
+    auto partial=fragmented.consume(data.left(3));
+    QVERIFY(partial.empty());
+    const auto tail=fragmented.consume(data.mid(3));
+    QVERIFY(tail==expected);
+  }
+
   void testPlaylistMixAndTakeover() {
     QTemporaryDir folder;
     QVERIFY(folder.isValid());
@@ -166,6 +209,69 @@ private slots:
     QCOMPARE(io.inputStarved.load(),quint64(512));
     QVERIFY(!backend.mapOutput(0,1,1,false));
   }
+  void testNegotiatedDevicePcmAndSplitCue() {
+    // 48 kHz engine remains fixed while the QIODevice transports 44.1 kHz
+    // stereo Int16. Read in uneven blocks; timing and channel isolation survive.
+    djfila::AudioEngine engine;
+    engine.prepare(48000,256);
+    std::vector<float> test(60000), silence(test.size(),0.f);
+    for (size_t i=0;i<test.size();++i) test[i]=0.15f*std::sin(6.283185307179586*997*i/48000.0);
+    engine.loadDeckBuffer(0,test,silence,120);
+    engine.deck(0).playing=true;
+    djfila::EngineAudioIoDevice io(&engine,nullptr,nullptr);
+    io.startStream(256,2,44100,djfila::DevicePcm::Int16);
+    int positiveCrossings=0, last=0;
+    for (int frames=0;frames<44100;) {
+      const int n=std::min(251,44100-frames);
+      const auto bytes=io.read(n*4);
+      QCOMPARE(bytes.size(),n*4);
+      for (int j=0;j<n;++j) {
+        qint16 l=0;
+        std::memcpy(&l,bytes.constData()+j*4,2);
+        if (last<0 && l>=0) ++positiveCrossings;
+        last=l;
+      }
+      frames+=n;
+    }
+    QVERIFY(std::abs(engine.deck(0).playhead-48000.0)<40.0);
+    QVERIFY(std::abs(positiveCrossings-997)<3);
+    io.stopStream();
+
+    // Route split cue explicitly. Master has no cue bleed; the designated right
+    // channel carries the private preview only when the user opts in.
+    djfila::HardwareCapabilities caps;
+    caps.physicalOutputChannels=2;
+    engine.setHardwareCapabilities(caps);
+    engine.deck(0).playhead=0;
+    engine.deck(0).cuePreviewOnly=true;
+    engine.deck(0).pfl=true;
+    engine.setSplitCue(true,0.f);
+    io.startStream(256,2);
+    QVERIFY(!io.hasSplitCueRoute());
+    io.setSplitCueOutput(true);
+    QVERIFY(io.hasSplitCueRoute());
+    auto bytes=io.read(256*2*4);
+    QCOMPARE(bytes.size(),2048);
+    float rightPeak=0;
+    for (int i=0;i<256;++i) {
+      float l,r;
+      std::memcpy(&l,bytes.constData()+i*8,4);
+      std::memcpy(&r,bytes.constData()+i*8+4,4);
+      QCOMPARE(l,0.f);
+      rightPeak=std::max(rightPeak,std::abs(r));
+    }
+    QVERIFY(rightPeak>0.001f);
+
+    // Unsigned PCM silence must be 0x80, not a large DC step.
+    io.stopStream();
+    io.setSplitCueOutput(false);
+    io.startStream(256,1,48000,djfila::DevicePcm::UInt8);
+    io.beginDeckChange();
+    auto muted=io.read(256);
+    io.endDeckChange();
+    QCOMPARE(muted,QByteArray(256,char(0x80)));
+  }
+
   void testLocalMediaAndCatalog() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -255,6 +361,47 @@ private slots:
     auto* window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
     QVERIFY(window);
     auto* touch=QTest::createTouchDevice();
+    QTest::qWait(1100); // let the nonblocking startup splash finish
+    // The restored Live page retains its original geometry; its Studio button
+    // must actually open the navigation menu rather than reload Live.
+    auto* studioButton = window->findChild<QQuickItem*>(QStringLiteral("phantomStudioButton"));
+    QVERIFY(studioButton);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+        studioButton->mapToScene(studioButton->boundingRect().center()).toPoint());
+    auto* studioMenu = window->findChild<QObject*>(QStringLiteral("phantomStudioMenu"));
+    QVERIFY(studioMenu);
+    QTRY_VERIFY_WITH_TIMEOUT(studioMenu->property("opened").toBool(), 1500);
+    QVERIFY(QMetaObject::invokeMethod(studioMenu, "close"));
+    QTRY_VERIFY_WITH_TIMEOUT(!studioMenu->property("opened").toBool(), 1500);
+    // Original platter holds at zero velocity after a move when the pointer
+    // stops, then releases exactly once. Keepalive samples never release it.
+    auto* wheel = window->findChild<QQuickItem*>(QStringLiteral("phantomPlatter0"));
+    QVERIFY(wheel);
+    QSignalSpy gestures(wheel, SIGNAL(gesture(double,double,bool)));
+    QVERIFY(gestures.isValid());
+    const auto center = wheel->mapToScene(wheel->boundingRect().center()).toPoint();
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier,center);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.audioEngine().deck(0).scratching, 500);
+    QTest::mouseMove(window,center + QPoint(12,0));
+    QTest::qWait(120);
+    QVERIFY(studio.audioEngine().deck(0).scratching);
+    QVERIFY(std::abs(studio.audioEngine().deck(0).scratchVelocity) < 1e-4f);
+    bool observedMove = false;
+    for(const auto& sample : gestures) {
+      QVERIFY(sample.at(2).toBool());
+      if(std::abs(sample.at(1).toDouble()) > 1e-4) observedMove = true;
+    }
+    QVERIFY(observedMove);
+    QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,center + QPoint(12,0));
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.audioEngine().deck(0).scratching, 500);
+    const int stoppedCount = gestures.count();
+    QTest::qWait(100);
+    QCOMPARE(gestures.count(), stoppedCount); // timer stopped, no duplicate release
+    int releases = 0;
+    for(const auto& sample : gestures) if(!sample.at(2).toBool()) ++releases;
+    QCOMPARE(releases,1);
+    // Diagnostics exposes full audio routing and emergency controls on both sizes.
+    window->setProperty("activeWorkspace",5);
     for (QSize size:{QSize(390,844),QSize(844,390)}) {
       window->resize(size);
       QTest::qWait(150);
@@ -279,8 +426,16 @@ private slots:
     window->setProperty("activeWorkspace",7);
     QTest::qWait(120);
     QCOMPARE(window->property("activeWorkspace").toInt(),7);
+    window->setProperty("activeWorkspace",8); // full-window Prepare library
+    QTest::qWait(120);
+    QCOMPARE(window->property("activeWorkspace").toInt(),8);
+    QVERIFY(studio.state(0).value("playing").toBool());
     window->setProperty("activeWorkspace",0);
     window->resize(1200,780);
+    window->setProperty("desktopLibraryOpen", true);
+    QTest::qWait(80);
+    QVERIFY(studio.state(0).value("playing").toBool());
+    window->setProperty("desktopLibraryOpen", false);
 
     // 2. Also verify untouched build-106 Main.qml compiles & loads cleanly against authoritative StudioBackend
     QQmlApplicationEngine mainEngine;
@@ -533,6 +688,15 @@ private slots:
     QCOMPARE(studio.deckSyncState(0).value("state").toInt(), 3);
     QCOMPARE(studio.deckSyncState(0).value("label").toString(), QStringLiteral("Phrase"));
 
+    // Different source BPMs can still have identical beat phase after pitch
+    // matching. The source-frame grid must use its unpitched BPM.
+    eng.deck(1).bpm = 100.0f; eng.deck(1).rate = 1.24f;
+    eng.deck(0).playhead = beatFrames * 0.75;
+    eng.deck(1).playhead = 48000.0 * 60.0 / 100.0 * 0.75;
+    QCOMPARE(studio.deckSyncState(0).value("state").toInt(), 3);
+    eng.deck(1).bpm = 124.0f; eng.deck(1).rate = 1.0f;
+    eng.deck(0).playhead = 0.0; eng.deck(1).playhead = 0.0;
+
     // 5. Beat-grid correction tools preserve manual override
     QVERIFY(studio.halfBpm(0));
     QVERIFY(std::abs(studio.state(0).value("bpm").toDouble() - 62.0) < 0.05);
@@ -550,6 +714,11 @@ private slots:
     djfila::HardwareCapabilities caps4;
     caps4.physicalOutputChannels = 4;
     eng.setHardwareCapabilities(caps4);
+    // Four channels advertised alone is insufficient: a real headphone route
+    // must be mapped. This opens only the deterministic test QIODevice, not hardware.
+    studio.audioIo().startStream(256,4);
+    QVERIFY(!studio.startTransitionPreview(0, 1));
+    QVERIFY(studio.audioIo().setPair(1,2,1.f));
     QVERIFY(studio.startTransitionPreview(0, 1));
     QCOMPARE(studio.transitionPreviewDeck(), 1);
     QVERIFY(studio.state(1).value("cuePreview").toBool());
@@ -569,6 +738,7 @@ private slots:
     QVERIFY2(hpPeak > 0.05f, "Private transition preview MUST produce audible signal in Headphones!");
 
     studio.stopTransitionPreview();
+    studio.audioIo().stopStream();
     QCOMPARE(studio.transitionPreviewDeck(), -1);
     QVERIFY(!studio.state(1).value("cuePreview").toBool());
     QVERIFY(!studio.state(1).value("playing").toBool());

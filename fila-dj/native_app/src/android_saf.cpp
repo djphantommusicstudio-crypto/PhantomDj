@@ -4,6 +4,13 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QSaveFile>
+#include <QVariantMap>
+#include <QGuiApplication>
+#include <QWindow>
+#include <QtMath>
 #include <QStandardPaths>
 #include <QUrl>
 
@@ -47,9 +54,16 @@ QString resolveMediaSourcePath(const QString& uriOrPath, QString& displayNameOut
     return fi.canonicalFilePath();
   }
 
-  // Android Storage Access Framework content:// URI
+#ifndef Q_OS_ANDROID
+  errorOut = QStringLiteral("Android document URI is unavailable on this platform.");
+  return {};
+#else
+  // Keep a durable private import rather than a cache entry Android can evict.
+  // A valid completed copy remains usable after the transient SAF grant expires.
+  // Serialize duplicate imports so two decks cannot race on the same destination.
+  static QMutex importMutex;
+  const QMutexLocker locker(&importMutex);
   QString friendlyName;
-#ifdef Q_OS_ANDROID
   const QJniObject jUri = QJniObject::fromString(uriOrPath);
   const QJniObject jName = QJniObject::callStaticObjectMethod(
       "org/filadj/studio/PhantomBridge",
@@ -57,18 +71,29 @@ QString resolveMediaSourcePath(const QString& uriOrPath, QString& displayNameOut
       "(Ljava/lang/String;)Ljava/lang/String;",
       jUri.object<jstring>());
   if (jName.isValid()) friendlyName = jName.toString();
-#endif
   if (friendlyName.isEmpty()) friendlyName = QUrl(uriOrPath).fileName();
   if (friendlyName.isEmpty()) friendlyName = QStringLiteral("Android_Track");
   displayNameOut = friendlyName;
 
   const QByteArray key = QCryptographicHash::hash(uriOrPath.toUtf8(), QCryptographicHash::Sha256).toHex().left(24);
-  const QString cacheDir = QDir(QStandardPaths::writableLocation(QStandardPaths::CacheLocation)).filePath(QStringLiteral("phantom_saf"));
-  QDir().mkpath(cacheDir);
-  const QString outPath = QDir(cacheDir).filePath(QString::fromLatin1(key) + inferExtension(friendlyName));
-  if (QFileInfo::exists(outPath) && QFileInfo(outPath).size() > 0) {
-    return outPath;
+  const QString dataDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+  if (dataDir.isEmpty()) {
+    errorOut = QStringLiteral("PHANTOM private import storage unavailable.");
+    return {};
   }
+  const QString importDir = QDir(dataDir).filePath(QStringLiteral("imported-audio"));
+  if (!QDir().mkpath(importDir)) {
+    errorOut = QStringLiteral("Cannot create PHANTOM private import storage.");
+    return {};
+  }
+  // The document URI is the import identity, even if its provider later
+  // changes the display name or the grant expires.
+  const QDir imports(importDir);
+  for (const char* ext:{".flac",".wav",".mp3",".m4a",".aac",".ogg",".opus",".aiff",".aif",".audio"}) {
+    const QFileInfo existing(imports.filePath(QString::fromLatin1(key)+QString::fromLatin1(ext)));
+    if (existing.isFile() && existing.size()>0) return existing.absoluteFilePath();
+  }
+  const QString outPath = imports.filePath(QString::fromLatin1(key) + inferExtension(friendlyName));
 
   // Bounded 64 KiB streaming copy (never allocates full track buffer in RAM; capped at 512 MiB).
   QFile src(uriOrPath);
@@ -76,10 +101,10 @@ QString resolveMediaSourcePath(const QString& uriOrPath, QString& displayNameOut
     errorOut = QStringLiteral("Unable to open Android SAF content URI: %1").arg(uriOrPath);
     return {};
   }
-  const QString partPath = outPath + QStringLiteral(".part");
-  QFile dst(partPath);
-  if (!dst.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-    errorOut = QStringLiteral("Unable to prepare bounded SAF cache file.");
+  QSaveFile dst(outPath);
+  dst.setDirectWriteFallback(false);
+  if (!dst.open(QIODevice::WriteOnly)) {
+    errorOut = QStringLiteral("Unable to prepare bounded private import.");
     return {};
   }
   constexpr qint64 kMaxBytes = 512LL * 1024LL * 1024LL;
@@ -88,34 +113,34 @@ QString resolveMediaSourcePath(const QString& uriOrPath, QString& displayNameOut
   while (true) {
     const qint64 n = src.read(buf, sizeof(buf));
     if (n < 0) {
-      dst.close();
-      QFile::remove(partPath);
+      dst.cancelWriting();
       errorOut = QStringLiteral("Read error from Android SAF URI.");
       return {};
     }
     if (n == 0) break;
     total += n;
     if (total > kMaxBytes) {
-      dst.close();
-      QFile::remove(partPath);
-      errorOut = QStringLiteral("SAF file exceeds 512 MiB bounded cache limit.");
+      dst.cancelWriting();
+      errorOut = QStringLiteral("SAF file exceeds 512 MiB import limit.");
       return {};
     }
     if (dst.write(buf, n) != n) {
-      dst.close();
-      QFile::remove(partPath);
-      errorOut = QStringLiteral("Insufficient cache storage for SAF stream.");
+      dst.cancelWriting();
+      errorOut = QStringLiteral("Insufficient private storage for SAF import.");
       return {};
     }
   }
-  dst.close();
-  QFile::remove(outPath);
-  if (!QFile::rename(partPath, outPath)) {
-    QFile::remove(partPath);
-    errorOut = QStringLiteral("Failed to finalize SAF stream file.");
+  if (total == 0) {
+    dst.cancelWriting();
+    errorOut = QStringLiteral("Selected audio document is empty.");
+    return {};
+  }
+  if (!dst.commit()) {
+    errorOut = QStringLiteral("Failed to finalize SAF import.");
     return {};
   }
   return outPath;
+#endif
 }
 
 bool PlatformAudioSession::requestAudioFocus() {
@@ -141,6 +166,32 @@ void PlatformAudioSession::setKeepScreenOn(bool on) {
 #else
   Q_UNUSED(on);
 #endif
+}
+
+int PlatformAudioSession::takeInterruptionEvents() {
+#ifdef Q_OS_ANDROID
+  return QJniObject::callStaticMethod<jint>(
+      "org/filadj/studio/PhantomBridge", "takeInterruptionEvents", "()I");
+#else
+  return 0;
+#endif
+}
+
+QVariantMap PlatformAudioSession::windowInsets() {
+  QVariantMap result{{"left", 0}, {"top", 0}, {"right", 0}, {"bottom", 0}};
+#ifdef Q_OS_ANDROID
+  // Java reads Android WindowInsets on its UI thread; returned values are physical px.
+  const auto insets = QJniObject::callStaticMethod<jlong>(
+      "org/filadj/studio/PhantomBridge", "windowInsets", "()J");
+  const auto packed = static_cast<quint64>(insets);
+  const auto windows = QGuiApplication::topLevelWindows();
+  const qreal dpr = windows.isEmpty() ? 1.0 : qMax(qreal(1.0), windows.first()->devicePixelRatio());
+  result["left"] = qCeil(qreal((packed >> 48) & 0xffff) / dpr);
+  result["top"] = qCeil(qreal((packed >> 32) & 0xffff) / dpr);
+  result["right"] = qCeil(qreal((packed >> 16) & 0xffff) / dpr);
+  result["bottom"] = qCeil(qreal(packed & 0xffff) / dpr);
+#endif
+  return result;
 }
 
 bool PlatformAudioSession::isAndroidPlatform() noexcept {

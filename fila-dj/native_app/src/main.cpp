@@ -48,7 +48,7 @@ int main(int argc, char* argv[]) {
       Qt::QueuedConnection);
   engine.load(entry);
   if (engine.rootObjects().isEmpty()) return -1;
-  studio.configure(0,256);
+  studio.configure(-1,256);
   if (app.arguments().contains("--check-startup")) return 0;
   return app.exec();
 }

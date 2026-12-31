@@ -4,21 +4,16 @@ import QtQuick.Layouts
 ColumnLayout {
     id: root
     property var hardware: studio.hardwareCapsMap()
-    property int activePairs: Math.floor(hardware.outputChannels/2)
+    property int activePairs: Math.ceil(hardware.outputChannels/2)
     property var busNames: ["Off","Master","Headphones","Booth","Stage"]
     property int pendingPair: -1
     property int pendingBus: 0
     property real pendingLevel: 0
-    property var routes: [1,0,0,0]
-    property var levels: [1,0,0,0]
+    property var routes: hardware.routeBuses || [0,0,0,0]
+    property var levels: hardware.routeLevels || [0,0,0,0]
     function commit(pair,bus,level,confirmed) {
         if (!studio.mapOutput(pair,bus,level,confirmed)) return
-        let next = routes.slice()
-        let gains = levels.slice()
-        next[pair] = bus
-        gains[pair] = level
-        routes = next
-        levels = gains
+        root.hardware = studio.hardwareCapsMap()
     }
     function request(pair,bus,level) {
         if (studio.micConnected() && bus && level > 0 && (bus !== routes[pair] || level > levels[pair])) {
@@ -37,7 +32,7 @@ ColumnLayout {
         standardButtons: Dialog.Yes | Dialog.Cancel
         Label { text: "This output may carry microphone audio. Reduce speaker gain first. Continue?"; wrapMode: Text.Wrap; width: 245 }
         onAccepted: root.commit(root.pendingPair,root.pendingBus,root.pendingLevel,true)
-        onRejected: { root.routes=root.routes.slice(); root.levels=root.levels.slice() }
+        onRejected: { root.hardware=studio.hardwareCapsMap() }
     }
     Connections {
         target: studio
@@ -48,7 +43,7 @@ ColumnLayout {
         }
     }
     Label { text: "Output routing"; color: "#7dd3fc"; font.bold: true }
-    ComboBox { id: output; Layout.fillWidth: true; model: studio.devices() }
+    ComboBox { id: output; Layout.fillWidth: true; model: studio.devices(); Component.onCompleted: currentIndex = Math.max(0,root.hardware.outputIndex) }
     RowLayout {
         ComboBox { id: channels; model: studio.channelOptions(output.currentIndex); Layout.fillWidth: true; displayText: count ? currentText + " ch" : "Unavailable" }
         ComboBox { id: block; model: [128,256,512,1024,2048]; currentIndex: 1; displayText: currentText + " frames" }
@@ -56,17 +51,14 @@ ColumnLayout {
             text: "Apply"
             enabled: channels.count > 0 && !studio.micConnected()
             onClicked: {
-                if (studio.configureOutputs(output.currentIndex,Number(block.currentText),Number(channels.currentText))) {
-                    root.routes=[1,0,0,0]
-                    root.levels=[1,0,0,0]
-                }
+                studio.configureOutputs(output.currentIndex,Number(block.currentText),Number(channels.currentText))
             }
         }
     }
     Label {
         Layout.fillWidth: true; wrapMode: Text.Wrap; color: "#9ba8bc"
-        text: root.activePairs ? "Active output · " + root.hardware.outputDevice + " · " + root.hardware.outputChannels + " channels" :
-            "No active output. Connect a 48 kHz float device."
+        text: root.hardware.outputActive ? "Active output · " + root.hardware.outputDevice + " · " + root.hardware.outputChannels + " ch · " + root.hardware.outputSampleRate + " Hz" :
+            (root.hardware.outputError || "No active output. Select a compatible device and Apply.")
     }
     Repeater {
         model: root.activePairs
@@ -74,7 +66,7 @@ ColumnLayout {
             id: mapping
             required property int index
             Layout.fillWidth: true
-            Label { text: (2*mapping.index+1)+" / "+(2*mapping.index+2); color: "white" }
+            Label { text: root.hardware.outputChannels === 1 ? "1 (mono)" : (2*mapping.index+1)+" / "+(2*mapping.index+2); color: "white" }
             ComboBox {
                 Layout.fillWidth: true
                 model: root.busNames.slice(0,root.activePairs+1)

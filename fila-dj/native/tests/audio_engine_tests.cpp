@@ -654,6 +654,9 @@ void testMidiControllerAndLearn() {
   assert(std::abs(events.back().relativeDelta - 4.5f) < 1e-4f);
   midi.processIncomingMessage(0x90, 0x24, 127, "test-deck");
   assert(events.back().target == "deckA.play" && events.back().pressed);
+  midi.processIncomingMessage(0x80,0x24,64,"test-deck"); // hardware Note Off can use nonzero release velocity
+  assert(events.back().target=="deckA.play" && !events.back().pressed);
+
 
   // LED feedback writes outgoing message to monitor log (and winmm on Windows when connected)
   midi.sendLedFeedback("deckA.play", true);
@@ -663,7 +666,7 @@ void testMidiControllerAndLearn() {
   // 4. Profile JSON export/import round-trip & file persistence
   midi.setProfileMetadata("PHANTOM Test Controller", "PHANTOM", "DualDeck-1");
   const std::string json = midi.exportProfileJson();
-  const std::string tmpPath = "/tmp/phantom_midi_profile_test.json";
+  const std::string tmpPath = (std::filesystem::temp_directory_path()/"phantom_midi_profile_test.json").string();
   assert(midi.saveProfileToFile(tmpPath));
 
   MidiControllerManager restored;
@@ -672,6 +675,19 @@ void testMidiControllerAndLearn() {
   assert(restored.activeProfile().name == "PHANTOM Test Controller");
   assert(restored.mappings().size() == 3);
   std::remove(tmpPath.c_str());
+
+  // Clock/active-sensing and release packets must not steal MIDI Learn.
+  restored.startLearn("deckB.tempo",MidiControlType::Fader);
+  restored.processIncomingMessage(0xF8,0,0,"test-deck");
+  restored.processIncomingMessage(0x80,0x24,64,"test-deck");
+  assert(restored.isLearning());
+  restored.processIncomingMessage(0xE1,12,40,"test-deck");
+  assert(!restored.isLearning());
+  restored.setControlCallback([&](const MidiControlEvent& ev){events.push_back(ev);});
+  restored.processIncomingMessage(0xE1,127,127,"test-deck");
+  assert(events.back().target=="deckB.tempo" && std::abs(events.back().normalizedValue-1.f)<1e-6f);
+  restored.processIncomingMessage(0xE1,0,0,"test-deck");
+  assert(events.back().target=="deckB.tempo" && events.back().normalizedValue==0.f);
 
   std::cout << "[MIDI-CONTROLLER] Learn, Fader, JogWheel, Pad/Button, LED Feedback & JSON Profile I/O OK ("
             << midi.backendName() << ")\n";

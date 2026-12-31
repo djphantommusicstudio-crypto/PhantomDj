@@ -68,6 +68,9 @@ if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
 
 & cmake --build $BuildDir
 if ($LASTEXITCODE -ne 0) { throw "Native Windows build failed." }
+# CMake may have created the manifest install directory during configure/build.
+# Re-resolve it now, before tests, runtime deployment and ZIP creation.
+if (Test-Path $LocalVcpkgInstalled) { $VcpkgInstalled = $LocalVcpkgInstalled }
 
 $ExePath = Join-Path $BuildDir "PHANTOM.exe"
 if (-not (Test-Path $ExePath)) { throw "Expected executable not found at $ExePath" }
@@ -90,7 +93,7 @@ Copy-Item (Join-Path $Root "docs\THIRD_PARTY_LICENSES.txt") (Join-Path $StageDir
 & (Join-Path $QtDir "bin\windeployqt.exe") `
   --release `
   --compiler-runtime `
-  --qmldir (Join-Path $Root "native_app\qml") `
+  --qmldir (Join-Path $BuildDir "qml_stage") `
   (Join-Path $StageDir "PHANTOM.exe")
 if ($LASTEXITCODE -ne 0) { throw "windeployqt failed." }
 
@@ -118,6 +121,7 @@ if (Test-Path $PortableZip) { Remove-Item -Force $PortableZip }
 Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $PortableZip -CompressionLevel Optimal
 
 $SetupExe = Join-Path $DistDir "PHANTOM-Setup-x64.exe"
+if (Test-Path $SetupExe) { Remove-Item -Force $SetupExe }
 if (Test-Path $InnoSetup) {
   & $InnoSetup (Join-Path $Root "scripts\windows\phantom-setup.iss")
   if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
@@ -141,11 +145,21 @@ foreach ($file in @($SetupExe, $PortableZip)) {
   }
 }
 $HashLines | Set-Content -Encoding ascii (Join-Path $DistDir "PHANTOM-Windows-x64.sha256")
+$SourceCommit = $env:GITHUB_SHA
+if (-not $SourceCommit -and (Get-Command git -ErrorAction SilentlyContinue)) {
+  $SourceCommit = & git -C $Root rev-parse HEAD 2>$null
+  if ($LASTEXITCODE -ne 0) { $SourceCommit = $null }
+}
+$VersionMatch = [regex]::Match((Get-Content (Join-Path $Root 'native_app\CMakeLists.txt') -Raw), 'project\(djfila_studio VERSION ([0-9.]+)')
+if (-not $VersionMatch.Success) { throw "Unable to identify PHANTOM source version" }
 ([ordered]@{
   name = "PHANTOM"
   tagline = "Command the Sound."
-  version = "0.7.0"
+  version = $VersionMatch.Groups[1].Value
+  sourceCommit = $SourceCommit
   build = 109
+  automatedTests = $(if ($SkipTests) { "not-run-in-package-script" } else { "passed" })
+  hardwareVerified = $false
   platform = "windows-x64"
   builtAtUtc = (Get-Date).ToUniversalTime().ToString("o")
   artifacts = $Artifacts

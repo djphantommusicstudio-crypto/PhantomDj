@@ -18,7 +18,7 @@ android {
         applicationId "org.filadj.studio"
         minSdk 28
         targetSdk 35
-        versionCode 109
+        versionCode (System.getenv("PHANTOM_ANDROID_VERSION_CODE") ?: "109").toInteger()
         versionName "0.7.0"
         ndk {
             abiFilters 'arm64-v8a'

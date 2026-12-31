@@ -3,7 +3,7 @@ name: PHANTOM Windows Build
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, compatibility-stabilization]
     paths:
       - "fila-dj/**"
       - ".github/workflows/windows-build.yml"
@@ -72,7 +72,16 @@ jobs:
           path: |
             fila-dj/build/windows-stage/PHANTOM
             fila-dj/dist/PHANTOM-Portable-x64.zip
+            fila-dj/dist/PHANTOM-Setup-x64.exe
             fila-dj/dist/PHANTOM-Windows-x64.sha256
             fila-dj/dist/PHANTOM-Windows-x64.json
           if-no-files-found: error
           retention-days: 14
+
+      # The original packaging route remains unchanged. Run automated regression checks
+      # after uploading the artifact so a failing test never erases packaging evidence.
+      - name: Verify compatibility branch native tests
+        if: github.ref_name == 'compatibility-stabilization'
+        shell: pwsh
+        working-directory: fila-dj
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\test-windows.ps1

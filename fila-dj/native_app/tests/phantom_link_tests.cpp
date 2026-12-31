@@ -176,6 +176,14 @@ private slots:
     QVERIFY(c2Err.last().first().toString().contains(QStringLiteral("ERR_MIXER_DENIED")));
     QVERIFY(std::abs(host.value(0) - 0.5) < 1e-4);
 
+    // An authorized mixer client cannot spoof a global id to edit an unowned deck.
+    QSignalSpy c1Err(&c1, &djfila::PhantomLinkService::linkNotice);
+    const double oldDeckC = host.value(10);
+    c1.sendCommand({{"id", 4}, {"op", "level"}, {"k", 10}, {"value", 0.1}});
+    QTRY_VERIFY_WITH_TIMEOUT(!c1Err.isEmpty(), 2000);
+    QVERIFY(c1Err.last().first().toString().contains(QStringLiteral("ERR_DECK_OWNED")));
+    QCOMPARE(host.value(10), oldDeckC);
+
     // Disconnecting Controller 1 leaves Controller 2 operational and Deck A still playing!
     c1.stopSession();
     QTRY_COMPARE_WITH_TIMEOUT(host.linkConnectedControllers().size(), 1, 3000);
@@ -235,6 +243,22 @@ private slots:
     QTest::qWait(80);
     QVERIFY(std::abs(host.audioEngine().deck(0).scratchVelocity - (-2.0f)) < 1e-4f);
 
+    // A genuine stationary held platter periodically sends zero velocity.
+    // It remains touched beyond a watchdog cycle without moving the playhead.
+    for (int i = 0; i < 24; ++i) {
+      client.sendJogEvent(0, true, 0.0, 0.0);
+      QTest::qWait(30);
+      QVERIFY(host.audioEngine().deck(0).scratching);
+    }
+    QVERIFY(std::abs(host.audioEngine().deck(0).scratchVelocity) < 1e-4f);
+    // A dropped release (or stalled controller) still releases through the
+    // host watchdog, without stopping host playback or disconnecting the peer.
+    QTRY_VERIFY_WITH_TIMEOUT(!host.audioEngine().deck(0).scratching, 1500);
+    QVERIFY(host.state(0).value("playing").toBool());
+    QCOMPARE(client.status().value("state").toInt(), static_cast<int>(djfila::LinkConnectionState::Connected));
+    client.sendJogEvent(0, true, -1.0, 0.0);
+    QTRY_VERIFY_WITH_TIMEOUT(host.audioEngine().deck(0).scratching, 500);
+
     // Abrupt disconnect mid-scratch -> host MUST safely release scratch & keep playback alive!
     client.stopSession();
     QTRY_VERIFY_WITH_TIMEOUT(!host.audioEngine().deck(0).scratching, 2000);
@@ -247,6 +271,64 @@ private slots:
                               static_cast<int>(djfila::LinkConnectionState::Connected), 3000);
 
     io.stopStream();
+  }
+
+  void testOriginalLiveControllerSnapshotAndNoLocalFallback() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    djfila::PhantomLinkService host(tmp.filePath("snapshot-host.sqlite"), QStringLiteral("Host"));
+    host.startHost(static_cast<int>(djfila::LinkOperatingMode::RemoteController), QStringLiteral("Host"), 0, false);
+    QTRY_VERIFY_WITH_TIMEOUT(host.status().value("tcpPort").toInt() > 0, 3000);
+    QVariantList decks{QVariantMap{{"name","Host Track A"},{"frame",0},{"wave","123"},{"count",48000},{"rate",48000}},
+                       QVariantMap{{"name","Host Track B"},{"frame",0},{"wave","234"},{"count",48000},{"rate",48000}}};
+    host.publishHostStateSnapshot({{"kind","snapshot"},{"decks",decks},{"mixer",QVariantList{0.5,0.8,0.85,1.0}}});
+
+    djfila::StudioBackend client;
+    QVERIFY(client.loadDemoTracks());
+    client.linkConnectManual(QStringLiteral("127.0.0.1"), host.status().value("tcpPort").toInt(),
+        host.pairingInfo().value("pin").toString(), host.status().value("fingerprint").toString(), 1);
+    QCOMPARE(client.linkState().value("role").toString(), QStringLiteral("client"));
+    // Pairing must not accidentally start a local demo track.
+    client.perform({{"id",0},{"op","play"},{"value",1}});
+    QVERIFY(!client.state(0).value("playing").toBool());
+    QTRY_COMPARE_WITH_TIMEOUT(client.linkState().value("state").toInt(), 4, 4000);
+    QTRY_VERIFY_WITH_TIMEOUT(client.linkRemoteState().value("kind").toString() == QStringLiteral("snapshot"), 4000);
+
+    QSignalSpy hostCommands(&host, &djfila::PhantomLinkService::hostRemoteCommand);
+    client.perform({{"id",0},{"op","play"},{"value",1}});
+    client.perform({{"id",1},{"op","play"},{"value",1}});
+    QTRY_COMPARE_WITH_TIMEOUT(hostCommands.count(), 2, 3000);
+    QVERIFY(!client.state(0).value("playing").toBool());
+    QVERIFY(!client.state(1).value("playing").toBool());
+
+    host.publishHostStateDelta({{"kind","delta"},
+      {"decks",QVariantList{QVariantMap{{"id",0},{"frame",1234},{"playing",true}}}},
+      {"crossfade",0.25}});
+    QTRY_COMPARE_WITH_TIMEOUT(client.linkRemoteState().value("decks").toList().value(0).toMap().value("frame").toInt(), 1234, 3000);
+    auto merged = client.linkRemoteState();
+    QCOMPARE(merged.value("decks").toList().value(0).toMap().value("wave").toString(), QStringLiteral("123"));
+    QCOMPARE(merged.value("decks").toList().value(1).toMap().value("name").toString(), QStringLiteral("Host Track B"));
+    QCOMPARE(merged.value("mixer").toList().value(0).toDouble(), 0.25);
+
+    const QString controller = host.connectedControllers().first().toMap().value("deviceId").toString();
+    host.setControllerAssignment(controller, 1, false, false, false);
+    QTRY_COMPARE_WITH_TIMEOUT(client.linkState().value("deckMask").toInt(), 1, 3000);
+    client.perform({{"id",1},{"op","play"},{"value",0}});
+    client.perform({{"id",4},{"op","level"},{"k",0},{"value",0.9}});
+    QTest::qWait(100);
+    QCOMPARE(hostCommands.count(), 2);
+    host.disconnectController(controller);
+    QTRY_VERIFY_WITH_TIMEOUT(client.linkState().value("state").toInt()!=4, 3000);
+    client.perform({{"id",0},{"op","play"},{"value",1}});
+    client.action(1, 1);
+    QVERIFY(!client.state(0).value("playing").toBool());
+    QVERIFY(!client.state(1).value("playing").toBool());
+    QVERIFY(client.linkRemoteState().isEmpty());
+
+    client.linkStopSession();
+    QTRY_COMPARE_WITH_TIMEOUT(client.linkState().value("role").toString(),QStringLiteral("standalone"),3000);
+    client.perform({{"id",0},{"op","play"},{"value",1}});
+    QVERIFY(client.state(0).value("playing").toBool());
   }
 
   void testAuthorizedLibraryBrowseSafeTransferAndLoopbackLatency() {

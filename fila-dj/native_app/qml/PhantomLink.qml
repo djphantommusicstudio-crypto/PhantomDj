@@ -129,15 +129,16 @@ ScrollView {
                 anchors.margins: 10
                 spacing: 8
 
-                Label { text: "HOST SESSION (AUTHORITATIVE PC MIXER)"; color: "#9B6DFF"; font.bold: true }
+                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "HOST SESSION (AUTHORITATIVE PC MIXER)"; color: "#9B6DFF"; font.bold: true }
 
                 Flow {
                     Layout.fillWidth: true
+                    Layout.preferredHeight: implicitHeight
                     spacing: 8
                     ComboBox {
                         id: hostModeBox
                         model: ["Remote Controller (Decks A-D)", "Extended Deck (Host A/B · Mobile C/D)", "Collaborative (Multi-Controller)"]
-                        implicitWidth: 260
+                        width: Math.min(parent.width, 260)
                     }
                     TextField {
                         id: sessionNameField
@@ -352,9 +353,10 @@ ScrollView {
                 anchors.margins: 10
                 spacing: 8
 
-                Label { text: "FIND DEVICES · SCAN QR · MANUAL CONNECTION"; color: "#9B6DFF"; font.bold: true }
+                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "FIND DEVICES · SCAN QR · MANUAL CONNECTION"; color: "#9B6DFF"; font.bold: true }
 
                 RowLayout {
+                    Layout.fillWidth: true
                     spacing: 8
                     Button {
                         text: root.st.state === 1 ? "Stop Discovery" : "Find Devices"
@@ -364,6 +366,8 @@ ScrollView {
                     Label {
                         text: "mDNS (_phantomlink._tcp.local) + LAN broadcast fallback"
                         color: "#9099B0"
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
                     }
                 }
 
@@ -376,6 +380,7 @@ ScrollView {
                             text: modelData.name + " · " + modelData.ip + ":" + modelData.port + " · " + modelData.fingerprint
                             color: "#ddd6fe"
                             Layout.fillWidth: true
+                            elide: Text.ElideRight
                         }
                         Button {
                             text: "Use Host"
@@ -407,23 +412,24 @@ ScrollView {
                     Layout.fillWidth: true
                     spacing: 8
                     TextField { id: manualIp; placeholderText: "Host IP (e.g. 192.168.1.10)"; implicitWidth: 180 }
-                    TextField { id: manualPort; placeholderText: "Port"; implicitWidth: 85 }
-                    TextField { id: manualPin; placeholderText: "6-digit PIN"; implicitWidth: 110 }
+                    TextField { id: manualPort; placeholderText: "Port"; implicitWidth: 85; inputMethodHints: Qt.ImhDigitsOnly; validator: IntValidator { bottom:1; top:65535 } }
+                    TextField { id: manualPin; placeholderText: "6-digit PIN"; implicitWidth: 110; inputMethodHints: Qt.ImhDigitsOnly; maximumLength:6 }
                     TextField { id: manualFp; placeholderText: "Host Fingerprint (optional)"; implicitWidth: 190 }
                     Button {
                         text: "Manual Connect"
                         highlighted: true
+                        enabled: manualIp.text.trim().length > 0 && manualPort.acceptableInput && manualPin.text.length === 6
                         onClicked: studio.linkConnectManual(manualIp.text, parseInt(manualPort.text || "0"), manualPin.text, manualFp.text, 1)
                     }
                 }
 
                 // Remote Library Browser when connected as a controller
                 ColumnLayout {
-                    visible: root.st.role === "client" && root.st.state === 4
+                    visible: root.st.role === "client" && root.st.state === 4 && !!root.st.allowLibrary
                     Layout.fillWidth: true
                     spacing: 6
 
-                    Label { text: "HOST MUSIC LIBRARY (AUTHORIZED REMOTE BROWSE)"; color: "#9B6DFF"; font.bold: true }
+                    Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "HOST MUSIC LIBRARY (AUTHORIZED REMOTE BROWSE)"; color: "#9B6DFF"; font.bold: true }
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 8
@@ -444,10 +450,10 @@ ScrollView {
                                 Layout.fillWidth: true
                                 elide: Text.ElideRight
                             }
-                            Button { text: "Load A"; onClicked: studio.linkLoadRemoteTrack(0, modelData.path) }
-                            Button { text: "Load B"; onClicked: studio.linkLoadRemoteTrack(1, modelData.path) }
-                            Button { text: "Load C"; onClicked: studio.linkLoadRemoteTrack(2, modelData.path) }
-                            Button { text: "Load D"; onClicked: studio.linkLoadRemoteTrack(3, modelData.path) }
+                            Button { text: "A"; enabled: !!(root.st.deckMask & 1); onClicked: studio.linkLoadRemoteTrack(0, modelData.path) }
+                            Button { text: "B"; enabled: !!(root.st.deckMask & 2); onClicked: studio.linkLoadRemoteTrack(1, modelData.path) }
+                            Button { text: "C"; enabled: !!(root.st.deckMask & 4); visible: root.width >= 650 || !!(root.st.deckMask & 4); onClicked: studio.linkLoadRemoteTrack(2, modelData.path) }
+                            Button { text: "D"; enabled: !!(root.st.deckMask & 8); visible: root.width >= 650 || !!(root.st.deckMask & 8); onClicked: studio.linkLoadRemoteTrack(3, modelData.path) }
                         }
                     }
                 }

@@ -3,7 +3,7 @@ name: PHANTOM Android APK
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, compatibility-stabilization]
     paths:
       - "fila-dj/native/**"
       - "fila-dj/native_app/**"
@@ -73,6 +73,15 @@ jobs:
           "$VCPKG_ROOT/vcpkg" install             --triplet arm64-android             --x-manifest-root "$GITHUB_WORKSPACE/fila-dj"
           echo "VCPKG_ROOT=$VCPKG_ROOT" >> "$GITHUB_ENV"
 
+      - name: Set APK build identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          # CI build codes increase across runs; reruns keep the same identity.
+          echo "PHANTOM_ANDROID_VERSION_CODE=$((109 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+          VERSION="$(python3 -c 'import re,pathlib; print(re.search(r"project\(djfila_studio VERSION ([0-9.]+)",pathlib.Path("fila-dj/native_app/CMakeLists.txt").read_text()).group(1))')"
+          echo "PHANTOM_ANDROID_VERSION_NAME=$VERSION" >> "$GITHUB_ENV"
+
       - name: Configure and build PHANTOM APK
         shell: bash
         working-directory: fila-dj
@@ -84,7 +93,7 @@ jobs:
           test -x "$QT6_ANDROID_ARM64_DIR/bin/qt-cmake"
           test -f "$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake"
 
-          "$QT6_ANDROID_ARM64_DIR/bin/qt-cmake"             -S "$GITHUB_WORKSPACE/fila-dj/native_app"             -B "$BUILD_DIR"             -G Ninja             -DCMAKE_BUILD_TYPE=Release             -DQT_HOST_PATH="$QT6_HOST_DIR"             -DANDROID_NDK="$ANDROID_NDK_ROOT"             -DANDROID_SDK_ROOT="$ANDROID_HOME"             -DANDROID_ABI=arm64-v8a             -DANDROID_PLATFORM=android-28             -DCMAKE_PREFIX_PATH="$QT6_ANDROID_ARM64_DIR;$DEPS_DIR"             -DCMAKE_FIND_ROOT_PATH="$DEPS_DIR"             -DOPENSSL_ROOT_DIR="$DEPS_DIR"             -DPHANTOM_ANDROID_DEPS_DIR="$DEPS_DIR"             -DDJFILA_LIBAV=ON
+          "$QT6_ANDROID_ARM64_DIR/bin/qt-cmake"             -S "$GITHUB_WORKSPACE/fila-dj/native_app"             -B "$BUILD_DIR"             -G Ninja             -DCMAKE_BUILD_TYPE=Release             -DQT_HOST_PATH="$QT6_HOST_DIR"             -DANDROID_NDK="$ANDROID_NDK_ROOT"             -DANDROID_SDK_ROOT="$ANDROID_HOME"             -DANDROID_ABI=arm64-v8a             -DANDROID_PLATFORM=android-28             -DCMAKE_PREFIX_PATH="$QT6_ANDROID_ARM64_DIR;$DEPS_DIR"             -DCMAKE_FIND_ROOT_PATH="$DEPS_DIR"             -DOPENSSL_ROOT_DIR="$DEPS_DIR"             -DPHANTOM_ANDROID_DEPS_DIR="$DEPS_DIR"             -DDJFILA_LIBAV=ON -DPHANTOM_ANDROID_VERSION_CODE="$PHANTOM_ANDROID_VERSION_CODE"
 
           cmake --build "$BUILD_DIR" --target djfila_studio --parallel 2
 
@@ -118,6 +127,8 @@ jobs:
           buildDir=build
           EOF
           sed -i "/android.bundle.enableUncompressedNativeLibs/d" "$ANDROID_BUILD_DIR/build.gradle"
+          # Both the custom Gradle project and the Qt deployment template use the staged manifest.
+          sed -i -E "s/android:versionCode=\"[0-9]+\"/android:versionCode=\"${PHANTOM_ANDROID_VERSION_CODE}\"/" "$ANDROID_BUILD_DIR/AndroidManifest.xml"
           (cd "$ANDROID_BUILD_DIR" && ./gradlew assembleRelease --no-daemon)
 
           RAW_APK="$(find "$ANDROID_BUILD_DIR" -type f -path "*/outputs/apk/*/*.apk" | head -n 1)"
@@ -127,30 +138,68 @@ jobs:
 
       - name: Sign and verify test APK
         shell: bash
+        env:
+          PHANTOM_KEYSTORE_B64: ${{ secrets.PHANTOM_ANDROID_KEYSTORE_B64 }}
+          PHANTOM_STORE_PASS: ${{ secrets.PHANTOM_ANDROID_STORE_PASSWORD }}
+          PHANTOM_KEY_PASS: ${{ secrets.PHANTOM_ANDROID_KEY_PASSWORD }}
+          PHANTOM_KEY_ALIAS: ${{ secrets.PHANTOM_ANDROID_KEY_ALIAS }}
         run: |
           set -euo pipefail
+          umask 077
           BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
           OUT="$GITHUB_WORKSPACE/fila-dj/dist/android"
           KEYSTORE="$RUNNER_TEMP/phantom-dev.jks"
           ALIGNED="$RUNNER_TEMP/phantom-aligned.apk"
-          APK="$OUT/PHANTOM-0.7.0-109-arm64-v8a.apk"
+          APK="$OUT/PHANTOM-${PHANTOM_ANDROID_VERSION_NAME}-${PHANTOM_ANDROID_VERSION_CODE}-arm64-v8a.apk"
+          trap 'rm -f "$KEYSTORE" "$ALIGNED"' EXIT
 
-          keytool -genkeypair -v             -keystore "$KEYSTORE"             -alias phantom-dev             -keyalg RSA             -keysize 2048             -validity 10000             -storepass phantom-local-dev             -keypass phantom-local-dev             -dname "CN=PHANTOM Local Dev, OU=Audio, O=PHANTOM, C=US"
-
+          if [[ -n "$PHANTOM_KEYSTORE_B64" ]]; then
+            : "${PHANTOM_STORE_PASS:?Persistent signing requires store password}"
+            : "${PHANTOM_KEY_PASS:?Persistent signing requires key password}"
+            : "${PHANTOM_KEY_ALIAS:?Persistent signing requires key alias}"
+            printf '%s' "$PHANTOM_KEYSTORE_B64" | base64 --decode > "$KEYSTORE"
+            SIGNING_MODE=persistent-test-key
+          else
+            # No secrets are committed. An ephemeral certificate cannot replace another installed build.
+            if [[ -n "$PHANTOM_STORE_PASS$PHANTOM_KEY_PASS$PHANTOM_KEY_ALIAS" ]]; then
+              echo "Incomplete PHANTOM signing secret configuration" >&2; exit 1
+            fi
+            PHANTOM_STORE_PASS="$(openssl rand -hex 24)"
+            PHANTOM_KEY_PASS="$PHANTOM_STORE_PASS"
+            PHANTOM_KEY_ALIAS=phantom-dev
+            keytool -genkeypair -keystore "$KEYSTORE" -alias "$PHANTOM_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -storepass "$PHANTOM_STORE_PASS" -keypass "$PHANTOM_KEY_PASS" -dname "CN=PHANTOM Ephemeral Test, O=PHANTOM, C=US"
+            SIGNING_MODE=fresh-install-only
+            echo "::warning::No persistent PHANTOM test signer configured. This APK is fresh-install-only."
+          fi
+          export PHANTOM_STORE_PASS PHANTOM_KEY_PASS
           "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED"
-          "$BUILD_TOOLS/apksigner" sign             --ks "$KEYSTORE"             --ks-key-alias phantom-dev             --ks-pass pass:phantom-local-dev             --key-pass pass:phantom-local-dev             --out "$APK"             "$ALIGNED"
-
-          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK"
-          "$BUILD_TOOLS/aapt2" dump badging "$APK" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:"
-          unzip -l "$APK" | grep "lib/arm64-v8a/"
-          sha256sum "$APK" | tee "$APK.sha256"
+          "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$PHANTOM_KEY_ALIAS" --ks-pass env:PHANTOM_STORE_PASS --key-pass env:PHANTOM_KEY_PASS --out "$APK" "$ALIGNED"
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK" | tee "$OUT/signer.txt"
+          "$BUILD_TOOLS/aapt2" dump badging "$APK" > "$OUT/badging.txt"
+          grep -E "package: name='org\.filadj\.studio' versionCode='${PHANTOM_ANDROID_VERSION_CODE}'" "$OUT/badging.txt"
+          grep -E "native-code:.*arm64-v8a" "$OUT/badging.txt"
+          unzip -l "$APK" | grep 'lib/arm64-v8a/'
+          (cd "$OUT" && sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256")
+          export APK SIGNING_MODE
+          python3 - <<'PYMETA'
+          import hashlib, json, os, pathlib
+          apk = pathlib.Path(os.environ['APK'])
+          data = {'sourceCommit': os.environ['GITHUB_SHA'], 'runId': os.environ['GITHUB_RUN_ID'],
+                  'versionName': os.environ['PHANTOM_ANDROID_VERSION_NAME'], 'versionCode': int(os.environ['PHANTOM_ANDROID_VERSION_CODE']),
+                  'signingMode': os.environ['SIGNING_MODE'], 'file': apk.name, 'bytes': apk.stat().st_size,
+                  'sha256': hashlib.sha256(apk.read_bytes()).hexdigest(), 'hardwareVerified': False}
+          (apk.parent / 'PHANTOM-Android-build.json').write_text(json.dumps(data, indent=2) + '\n')
+          PYMETA
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: PHANTOM-Android-arm64-v8a
           path: |
-            fila-dj/dist/android/PHANTOM-0.7.0-109-arm64-v8a.apk
-            fila-dj/dist/android/PHANTOM-0.7.0-109-arm64-v8a.apk.sha256
+            fila-dj/dist/android/PHANTOM-*-arm64-v8a.apk
+            fila-dj/dist/android/PHANTOM-*-arm64-v8a.apk.sha256
+            fila-dj/dist/android/PHANTOM-Android-build.json
+            fila-dj/dist/android/signer.txt
+            fila-dj/dist/android/badging.txt
           if-no-files-found: error
           retention-days: 14

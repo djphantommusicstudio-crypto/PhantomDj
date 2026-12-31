@@ -11,8 +11,13 @@ import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.view.WindowManager;
+import android.view.WindowInsets;
+import android.graphics.Insets;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.qtproject.qt.android.QtNative;
 
 /**
@@ -25,6 +30,13 @@ import org.qtproject.qt.android.QtNative;
 public final class PhantomBridge {
     private static AudioFocusRequest sFocusRequest = null;
     private static BroadcastReceiver sNoisyReceiver = null;
+    private static volatile int sFocusGeneration = 0;
+    private static volatile boolean sFocusHeld = false;
+    private static Context sAudioContext = null;
+    private static final AtomicInteger sInterruptionEvents = new AtomicInteger();
+    private static volatile long sWindowInsets = 0L;
+    private static final int FOCUS_LOST = 1;
+    private static final int BECOMING_NOISY = 2;
 
     private PhantomBridge() {}
 
@@ -46,28 +58,36 @@ public final class PhantomBridge {
         return "";
     }
 
-    public static boolean requestAudioFocus() {
+    // Callbacks never directly change native audio state on Android's UI thread.
+    // The native StudioBackend polls event bits and handles interruption on its own thread.
+    public static synchronized boolean requestAudioFocus() {
         Activity act = QtNative.activity();
         if (act == null) return false;
-        AudioManager am = (AudioManager) act.getSystemService(Context.AUDIO_SERVICE);
+        Context context = act.getApplicationContext();
+        AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
         if (am == null) return false;
 
-        if (sNoisyReceiver == null) {
-            sNoisyReceiver = new BroadcastReceiver() {
-                @Override
-                public void onReceive(Context context, Intent intent) {
-                    // Handled safely when wired/USB headphones disconnect
+        if (sFocusRequest != null && sFocusHeld) return true;
+        abandonAudioFocus();
+        sAudioContext = context;
+        final int generation = ++sFocusGeneration;
+        sNoisyReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context ctx, Intent intent) {
+                if (generation == sFocusGeneration &&
+                    AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                    sInterruptionEvents.getAndUpdate(bits -> bits | BECOMING_NOISY);
                 }
-            };
-            IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
-            if (Build.VERSION.SDK_INT >= 33) {
-                act.registerReceiver(sNoisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-            } else {
-                act.registerReceiver(sNoisyReceiver, filter);
             }
-        }
+        };
+        IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(sNoisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                context.registerReceiver(sNoisyReceiver, filter);
+            }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             AudioAttributes attrs = new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -75,25 +95,65 @@ public final class PhantomBridge {
             sFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                     .setAudioAttributes(attrs)
                     .setAcceptsDelayedFocusGain(false)
-                    .setOnAudioFocusChangeListener(focusChange -> {})
+                    .setWillPauseWhenDucked(true)
+                    .setOnAudioFocusChangeListener(focusChange -> {
+                        if (generation == sFocusGeneration) {
+                            sFocusHeld = focusChange == AudioManager.AUDIOFOCUS_GAIN;
+                            if (focusChange < 0) sInterruptionEvents.getAndUpdate(bits -> bits | FOCUS_LOST);
+                        }
+                    }, new Handler(Looper.getMainLooper()))
                     .build();
-            return am.requestAudioFocus(sFocusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+            if (am.requestAudioFocus(sFocusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                sFocusHeld = true;
+                return true;
+            }
+        } catch (RuntimeException ignored) {
         }
-        return true;
+        abandonAudioFocus();
+        return false;
     }
 
-    public static void abandonAudioFocus() {
-        Activity act = QtNative.activity();
-        if (act == null) return;
-        AudioManager am = (AudioManager) act.getSystemService(Context.AUDIO_SERVICE);
-        if (am != null && sFocusRequest != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            am.abandonAudioFocusRequest(sFocusRequest);
-            sFocusRequest = null;
+    public static synchronized void abandonAudioFocus() {
+        ++sFocusGeneration;
+        sFocusHeld = false;
+        Context context = sAudioContext;
+        AudioManager am = context == null ? null :
+                (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+        if (am != null && sFocusRequest != null) {
+            try { am.abandonAudioFocusRequest(sFocusRequest); } catch (RuntimeException ignored) {}
         }
-        if (sNoisyReceiver != null) {
-            try { act.unregisterReceiver(sNoisyReceiver); } catch (Throwable ignored) {}
-            sNoisyReceiver = null;
+        sFocusRequest = null;
+        if (context != null && sNoisyReceiver != null) {
+            try { context.unregisterReceiver(sNoisyReceiver); } catch (RuntimeException ignored) {}
         }
+        sNoisyReceiver = null;
+        sAudioContext = null;
+        sInterruptionEvents.set(0);
+    }
+
+    public static int takeInterruptionEvents() {
+        return sInterruptionEvents.getAndSet(0);
+    }
+
+    // Android 15+ targetSdk 35 enforces edge-to-edge. Earlier releases already fit
+    // the Qt content area to system bars; avoid applying those insets twice.
+    // Read decor insets on Android's UI thread; return latest cached physical px.
+    public static long windowInsets() {
+        if (Build.VERSION.SDK_INT < 35) return 0L;
+        final Activity act = QtNative.activity();
+        if (act == null) return 0L;
+        act.runOnUiThread(() -> {
+            WindowInsets window = act.getWindow().getDecorView().getRootWindowInsets();
+            if (window == null) return;
+            Insets insets = window.getInsets(WindowInsets.Type.systemBars() |
+                    WindowInsets.Type.displayCutout());
+            // Qt safe-area values should remain valid when bars animate.
+            sWindowInsets = ((long)(insets.left & 0xffff) << 48) |
+                    ((long)(insets.top & 0xffff) << 32) |
+                    ((long)(insets.right & 0xffff) << 16) |
+                    ((long)(insets.bottom & 0xffff));
+        });
+        return sWindowInsets;
     }
 
     public static void setKeepScreenOn(final boolean keepOn) {

@@ -67,6 +67,7 @@ public:
   using ControlCallback = std::function<void(const MidiControlEvent&)>;
   using MonitorCallback = std::function<void(const MidiMessage&)>;
   using LearnCallback = std::function<void(const MidiMappingEntry&)>;
+  using PlatformSendCallback = std::function<bool(uint8_t,uint8_t,uint8_t)>;
 
   MidiControllerManager();
   ~MidiControllerManager();
@@ -81,6 +82,9 @@ public:
 
   // Hardware discovery & connection (Windows winmm on WIN32; safe no-op enumeration elsewhere)
   void refreshDevices();
+  // Drain native callback packets on the application thread; WinMM callbacks
+  // never invoke application code or take the controller mapping mutex.
+  void pollHardwareInput();
   std::vector<MidiDeviceInfo> inputDevices() const;
   std::vector<MidiDeviceInfo> outputDevices() const;
   bool openInputDevice(int deviceId);
@@ -94,6 +98,8 @@ public:
   void setControlCallback(ControlCallback cb);
   void setMonitorCallback(MonitorCallback cb);
   void setLearnCallback(LearnCallback cb);
+  // For application-owned native transports (e.g. Android MidiManager/JNI).
+  void setPlatformSendCallback(PlatformSendCallback cb);
 
   // MIDI Learn workflow
   void startLearn(const std::string& targetAction, MidiControlType type = MidiControlType::Knob);
@@ -146,6 +152,7 @@ private:
   ControlCallback onControl_;
   MonitorCallback onMonitor_;
   LearnCallback onLearn_;
+  PlatformSendCallback platformSend_;
   std::vector<MidiMessage> monitorLog_;
   static constexpr std::size_t kMaxMonitorLog = 256;
 

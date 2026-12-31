@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QString>
+#include <QVariantMap>
 
 namespace djfila {
 
@@ -16,6 +17,8 @@ public:
   static bool requestAudioFocus();
   static void abandonAudioFocus();
   static void setKeepScreenOn(bool on);
+  static int takeInterruptionEvents();
+  static QVariantMap windowInsets();
   static bool isAndroidPlatform() noexcept;
 };
 

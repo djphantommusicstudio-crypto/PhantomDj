@@ -1,5 +1,6 @@
 #pragma once
 #include "media.hpp"
+#include "audio_output_adapter.hpp"
 #include "phantom_link.hpp"
 #include "vocal_advisor.hpp"
 #include <QThreadPool>
@@ -56,10 +57,17 @@ public:
   void setSoundboard(SoundboardEngine* sb) noexcept { soundboard_ = sb; }
 
   bool isSequential() const override { return true; }
-  qint64 bytesAvailable() const override { return QIODevice::bytesAvailable()+blockFrames_*channels_*4; }
-  void startStream(int frames=256,int channels=2);
+  qint64 bytesAvailable() const override { return QIODevice::bytesAvailable()+blockFrames_*outputAdapter_.frameBytes(); }
+  void startStream(int frames=256,int channels=2,int sampleRate=48000,
+                   DevicePcm sampleFormat=DevicePcm::Float32);
   bool setPair(int pair,int bus,float level);
-  int channels() const { return channels_; }
+  int channels() const { return outputAdapter_.channels(); }
+  int routeBus(int pair) const;
+  float routeLevel(int pair) const;
+  bool hasRoute(int bus) const;
+  bool hasIndependentCueRoute() const;
+  bool hasSplitCueRoute() const;
+  void setSplitCueOutput(bool enabled) noexcept { splitCueOutput_.store(enabled, std::memory_order_relaxed); }
   void clearInput() { micInRing_.clear(); }
   std::atomic_uint64_t callbackMisses{}, slowCallbacks{}, editConflicts{}, inputDrops{}, inputStarved{};
   std::atomic_bool inputActive{};
@@ -74,6 +82,9 @@ protected:
   qint64 writeData(const char* data, qint64 len) override;
 
 private:
+  void renderFloatFrames(float* data, std::size_t n) noexcept;
+  AudioOutputAdapter outputAdapter_;
+  std::atomic_bool splitCueOutput_{};
   AudioEngine* engine_{nullptr};
   SoundcheckEngine* soundcheck_{nullptr};
   MultitrackWavRecorder* recorder_{nullptr};
@@ -165,6 +176,8 @@ public:
   Q_INVOKABLE double limiterGr() const { return engine_.diagnostics().limiterGainReduction; }
   Q_INVOKABLE bool clipped() const { return engine_.diagnostics().clippingEvents > 0; }
   Q_INVOKABLE void setKeepAwake(bool on);
+  Q_INVOKABLE QVariantMap androidInsets() const;
+  Q_INVOKABLE void setPlatformPickerActive(bool active);
   Q_INVOKABLE void action(int deckIdx, int op);
   Q_INVOKABLE double value(int channelKey) const;
   Q_INVOKABLE QVariantMap state(int deckIdx) const;
@@ -253,6 +266,10 @@ public:
   Q_INVOKABLE void stopMultitrackRecording();
   Q_INVOKABLE QVariantMap recorderStatus() const;
   Q_INVOKABLE void exportRecording(const QUrl& file,bool normalize);
+  Q_INVOKABLE QStringList privateRecordings() const;
+  Q_INVOKABLE void exportPrivateRecording(const QString& path,bool normalize);
+  Q_INVOKABLE void preparePrivateRecordingExport(const QString& path);
+  Q_INVOKABLE void savePreparedRecording(const QString& path,const QUrl& destination);
   Q_INVOKABLE QVariantMap diagnosticsMap() const;
   Q_INVOKABLE QVariantMap hardwareCapsMap() const;
 
@@ -283,18 +300,26 @@ signals:
   void catalogChanged();
   void analysisReady(int deck);
   void exportResult(const QString& message);
+  void recordingExportReady(const QString& privatePath);
   void modeChanged();
   void safetyChanged();
   void concertUpdated();
   void linkUpdated();
+  void linkRemoteLibraryUpdated();
   void midiUpdated();
   void linkTransferDone(const QString& path, const QString& sha256, bool ok, const QString& error);
 
 private:
   void initMidi();
+  void releaseMidiJogs();
   void handleMidiControl(const MidiControlEvent& ev);
   QString midiProfilePath() const;
   void refreshAudioDevices();
+  void stopOutput(const QString& reason);
+  bool outputActive() const;
+  void interruptPlatformAudio(const QString& reason);
+  void prepareForRemoteControl();
+  bool ensurePlatformAudioForPlayback();
   void rebuildWaveSummary(int deckIdx);
   QVariantMap buildLinkSnapshot() const;
   QVariantMap buildLinkDelta() const;
@@ -321,7 +346,14 @@ private:
   std::unique_ptr<QAudioSource> audioSource_;
   QIODevice* micSourceIo_{nullptr};
   PhantomLinkService link_;
+  // Remote control remains selected until an explicit stop or start-host action.
+  bool linkClientRequested_{false};
   MidiControllerManager midi_;
+  std::array<std::uint64_t,4> midiJogGeneration_{};
+  std::array<bool,4> midiJogActive_{};
+#ifdef Q_OS_ANDROID
+  QVariantMap midiAndroidState_;
+#endif
   QSettings settings_;
 
   std::array<DeckMeta, 4> deckMeta_{};
@@ -358,6 +390,12 @@ private:
   QString sessionFolder_;
   VocalAdvisor vocal_;
   int activeBufferSize_{256};
+  QString outputError_;
+  bool platformAudioInterrupted_{false};
+  QByteArray interruptedOutputId_;
+  int interruptedChannels_{2};
+  bool platformPickerActive_{false};
+  bool micPermissionPending_{false};
 
   // Phantom Sense private headphone preview & alert/recommendation state
   int previewDeck_{-1};

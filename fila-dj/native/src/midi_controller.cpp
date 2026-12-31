@@ -1,6 +1,8 @@
 #include "djfila/midi_controller.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -101,23 +103,49 @@ struct MidiControllerManager::PlatformHandles {
   HMIDIOUT outHandle{nullptr};
   std::string inName;
   std::string outName;
+  struct Packet { DWORD_PTR bytes{}, timestamp{}; };
+  static constexpr unsigned kQueueSize=2048;
+  std::array<Packet,kQueueSize> queue{};
+  std::atomic<unsigned> write{0}, read{0};
+  std::atomic<HMIDIIN> acceptedInput{nullptr};
+
+  static void CALLBACK midiInProc(HMIDIIN handle, UINT msg, DWORD_PTR instance,
+                                 DWORD_PTR bytes, DWORD_PTR timestamp) {
+    // WinMM forbids calling multimedia APIs from its callback. Do not acquire
+    // the mapping mutex, allocate strings, save profiles, or call QObject code
+    // here: midiInStop/Close can wait for this callback to return.
+    if (msg!=MIM_DATA || !instance) return;
+    auto* self=reinterpret_cast<PlatformHandles*>(instance);
+    if (self->acceptedInput.load(std::memory_order_acquire)!=handle) return;
+    const auto w=self->write.load(std::memory_order_relaxed);
+    const auto next=(w+1)%kQueueSize;
+    if (next==self->read.load(std::memory_order_acquire)) return;
+    self->queue[w]={bytes,timestamp};
+    self->write.store(next,std::memory_order_release);
+  }
+
+  void closeInput() {
+    acceptedInput.store(nullptr,std::memory_order_release);
+    if (inHandle) {
+      midiInStop(inHandle);
+      midiInClose(inHandle);
+      inHandle=nullptr;
+      inName.clear();
+    }
+    read.store(write.load(std::memory_order_acquire),std::memory_order_release);
+  }
+  bool pop(Packet& out) {
+    const auto r=read.load(std::memory_order_relaxed);
+    if (r==write.load(std::memory_order_acquire)) return false;
+    out=queue[r];
+    read.store((r+1)%kQueueSize,std::memory_order_release);
+    return true;
+  }
 #else
   bool virtualInputOpen{false};
   bool virtualOutputOpen{false};
 #endif
 };
-
-#ifdef _WIN32
-static void CALLBACK winmmMidiInProc(HMIDIIN /*hMidiIn*/, UINT wMsg, DWORD_PTR dwInstance,
-                                     DWORD_PTR dwParam1, DWORD_PTR dwParam2) {
-  if (wMsg != MIM_DATA || dwInstance == 0) return;
-  auto* mgr = reinterpret_cast<MidiControllerManager*>(dwInstance);
-  const uint8_t status = static_cast<uint8_t>(dwParam1 & 0xFFu);
-  const uint8_t data1  = static_cast<uint8_t>((dwParam1 >> 8) & 0x7Fu);
-  const uint8_t data2  = static_cast<uint8_t>((dwParam1 >> 16) & 0x7Fu);
-  mgr->processIncomingMessage(status, data1, data2, "winmm", static_cast<uint64_t>(dwParam2));
-}
-#endif
 
 MidiControllerManager::MidiControllerManager()
   : handles_(new PlatformHandles()) {
@@ -132,6 +160,9 @@ MidiControllerManager::~MidiControllerManager() {
 
 std::string MidiControllerManager::makeMidiKey(uint8_t status, uint8_t data1) {
   const int channel = static_cast<int>(status & 0x0Fu) + 1;
+  // Pitch bend has two value bytes, no controller number. Keep one learn key
+  // regardless of the low 7 bits of the fader position.
+  if ((status & 0xF0u)==0xE0u) data1=0;
   char buf[32];
   std::snprintf(buf, sizeof(buf), "%x:%d:%u",
                 static_cast<unsigned>(status), channel, static_cast<unsigned>(data1));
@@ -171,6 +202,11 @@ void MidiControllerManager::refreshDevices() {
   inputs_.clear();
   outputs_.clear();
 #ifdef _WIN32
+  UINT inputId=static_cast<UINT>(-1),outputId=static_cast<UINT>(-1);
+  if (handles_->inHandle && midiInGetID(handles_->inHandle,&inputId)!=MMSYSERR_NOERROR)
+    inputId=static_cast<UINT>(-1);
+  if (handles_->outHandle && midiOutGetID(handles_->outHandle,&outputId)!=MMSYSERR_NOERROR)
+    outputId=static_cast<UINT>(-1);
   const UINT numIn = midiInGetNumDevs();
   for (UINT i = 0; i < numIn; ++i) {
     MIDIINCAPSA caps{};
@@ -179,7 +215,7 @@ void MidiControllerManager::refreshDevices() {
       info.id = static_cast<int>(i);
       info.name = caps.szPname;
       info.isInput = true;
-      info.connected = (handles_->inHandle != nullptr && handles_->inName == info.name);
+      info.connected = (handles_->inHandle != nullptr && inputId==i && handles_->inName == info.name);
       inputs_.push_back(std::move(info));
     }
   }
@@ -191,9 +227,36 @@ void MidiControllerManager::refreshDevices() {
       info.id = static_cast<int>(i);
       info.name = caps.szPname;
       info.isInput = false;
-      info.connected = (handles_->outHandle != nullptr && handles_->outName == info.name);
+      info.connected = (handles_->outHandle != nullptr && outputId==i && handles_->outName == info.name);
       outputs_.push_back(std::move(info));
     }
+  }
+  if (handles_->inHandle && std::none_of(inputs_.begin(),inputs_.end(),[](const auto& d){return d.connected;}))
+    handles_->closeInput();
+  if (handles_->outHandle && std::none_of(outputs_.begin(),outputs_.end(),[](const auto& d){return d.connected;})) {
+    midiOutClose(handles_->outHandle);
+    handles_->outHandle=nullptr;
+    handles_->outName.clear();
+  }
+#endif
+}
+
+void MidiControllerManager::pollHardwareInput() {
+#ifdef _WIN32
+  // Called regularly by the owning application. Copy the packet/name under
+  // the mutex, but invoke registered callbacks after releasing it.
+  for (unsigned i=0;i<PlatformHandles::kQueueSize;++i) {
+    PlatformHandles::Packet packet;
+    std::string name;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!handles_->inHandle || !handles_->pop(packet)) break;
+      name=handles_->inName;
+    }
+    processIncomingMessage(static_cast<uint8_t>(packet.bytes & 0xFFu),
+        static_cast<uint8_t>((packet.bytes >> 8) & 0x7Fu),
+        static_cast<uint8_t>((packet.bytes >> 16) & 0x7Fu),
+        name.empty() ? "winmm" : name,static_cast<uint64_t>(packet.timestamp));
   }
 #endif
 }
@@ -211,24 +274,24 @@ std::vector<MidiDeviceInfo> MidiControllerManager::outputDevices() const {
 bool MidiControllerManager::openInputDevice(int deviceId) {
   std::lock_guard<std::mutex> lock(mu_);
 #ifdef _WIN32
-  if (handles_->inHandle) {
-    midiInStop(handles_->inHandle);
-    midiInClose(handles_->inHandle);
-    handles_->inHandle = nullptr;
-    handles_->inName.clear();
-  }
   if (deviceId < 0 || static_cast<UINT>(deviceId) >= midiInGetNumDevs()) return false;
+  handles_->closeInput();
+  for (auto& d : inputs_) d.connected=false;
   HMIDIIN h = nullptr;
   const MMRESULT res = midiInOpen(&h, static_cast<UINT>(deviceId),
-                                  reinterpret_cast<DWORD_PTR>(&winmmMidiInProc),
-                                  reinterpret_cast<DWORD_PTR>(this),
+                                  reinterpret_cast<DWORD_PTR>(&PlatformHandles::midiInProc),
+                                  reinterpret_cast<DWORD_PTR>(handles_),
                                   CALLBACK_FUNCTION);
   if (res != MMSYSERR_NOERROR || !h) return false;
-  midiInStart(h);
   handles_->inHandle = h;
   MIDIINCAPSA caps{};
   if (midiInGetDevCapsA(static_cast<UINT>(deviceId), &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
     handles_->inName = caps.szPname;
+  }
+  handles_->acceptedInput.store(h,std::memory_order_release);
+  if (midiInStart(h)!=MMSYSERR_NOERROR) {
+    handles_->closeInput();
+    return false;
   }
   for (auto& d : inputs_) d.connected = (d.id == deviceId);
   return true;
@@ -241,12 +304,13 @@ bool MidiControllerManager::openInputDevice(int deviceId) {
 bool MidiControllerManager::openOutputDevice(int deviceId) {
   std::lock_guard<std::mutex> lock(mu_);
 #ifdef _WIN32
+  if (deviceId < 0 || static_cast<UINT>(deviceId) >= midiOutGetNumDevs()) return false;
   if (handles_->outHandle) {
     midiOutClose(handles_->outHandle);
     handles_->outHandle = nullptr;
     handles_->outName.clear();
   }
-  if (deviceId < 0 || static_cast<UINT>(deviceId) >= midiOutGetNumDevs()) return false;
+  for (auto& d : outputs_) d.connected=false;
   HMIDIOUT h = nullptr;
   const MMRESULT res = midiOutOpen(&h, static_cast<UINT>(deviceId), 0, 0, CALLBACK_NULL);
   if (res != MMSYSERR_NOERROR || !h) return false;
@@ -266,12 +330,7 @@ bool MidiControllerManager::openOutputDevice(int deviceId) {
 void MidiControllerManager::closeAllDevices() {
   std::lock_guard<std::mutex> lock(mu_);
 #ifdef _WIN32
-  if (handles_->inHandle) {
-    midiInStop(handles_->inHandle);
-    midiInClose(handles_->inHandle);
-    handles_->inHandle = nullptr;
-    handles_->inName.clear();
-  }
+  handles_->closeInput();
   if (handles_->outHandle) {
     midiOutClose(handles_->outHandle);
     handles_->outHandle = nullptr;
@@ -321,6 +380,11 @@ void MidiControllerManager::setMonitorCallback(MonitorCallback cb) {
 void MidiControllerManager::setLearnCallback(LearnCallback cb) {
   std::lock_guard<std::mutex> lock(mu_);
   onLearn_ = std::move(cb);
+}
+
+void MidiControllerManager::setPlatformSendCallback(PlatformSendCallback cb) {
+  std::lock_guard<std::mutex> lock(mu_);
+  platformSend_ = std::move(cb);
 }
 
 void MidiControllerManager::startLearn(const std::string& targetAction, MidiControlType type) {
@@ -482,6 +546,9 @@ void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1
                                                    const std::string& deviceName,
                                                    uint64_t timestampMs) {
   const MidiMessage msg{status, data1, data2, timestampMs ? timestampMs : nowMs(), deviceName, false};
+  const uint8_t msgType = status & 0xF0u;
+  const bool isNoteOff = (msgType == 0x80u) || (msgType == 0x90u && data2 == 0);
+  const bool channelMessage = msgType>=0x80u && msgType<=0xE0u;
   const std::string key = makeMidiKey(status, data1);
 
   MonitorCallback monCb;
@@ -497,7 +564,7 @@ void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1
     appendMonitorLocked(msg);
     monCb = onMonitor_;
 
-    if (learning_) {
+    if (learning_ && channelMessage && !isNoteOff) {
       learnedEntry.midiKey = key;
       learnedEntry.target = learnTarget_;
       learnedEntry.type = learnType_;
@@ -506,17 +573,25 @@ void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1
       learnTarget_.clear();
       learnCb = onLearn_;
       didLearn = true;
-    } else {
+    } else if (!learning_ && channelMessage) {
       auto it = byKey_.find(key);
+      if (it==byKey_.end() && msgType==0x80u)
+        it=byKey_.find(makeMidiKey(static_cast<uint8_t>(0x90u | (status & 0x0Fu)),data1));
+      if (it==byKey_.end() && msgType==0xE0u) {
+        // Accept older profiles which captured a pitch-bend low byte as a key.
+        char oldKey[32];
+        std::snprintf(oldKey,sizeof(oldKey),"%x:%d:%u",static_cast<unsigned>(status),
+            static_cast<int>(status & 0x0Fu)+1,static_cast<unsigned>(data1));
+        it=byKey_.find(oldKey);
+      }
       if (it != byKey_.end()) {
         const auto& m = it->second;
         ctrlEvent.target = m.target;
         ctrlEvent.type = m.type;
         ctrlEvent.deviceName = deviceName;
 
-        const uint8_t msgType = status & 0xF0u;
-        const bool isNoteOff = (msgType == 0x80u) || (msgType == 0x90u && data2 == 0);
-        float norm = static_cast<float>(data2) / 127.0f;
+        float norm = msgType==0xE0u ? static_cast<float>((data2 << 7) | data1)/16383.f
+                                   : static_cast<float>(data2)/127.f;
         if (m.invert) norm = 1.0f - norm;
 
         if (m.type == MidiControlType::JogWheel) {
@@ -567,6 +642,19 @@ bool MidiControllerManager::sendRawShortMessage(uint8_t status, uint8_t data1, u
   MonitorCallback monCb;
   MidiMessage msg{status, data1, data2, nowMs(), "midi-out", true};
 
+#ifndef _WIN32
+  // The Android Java port may close/error during a send. Never cross the
+  // JNI/application boundary while holding the mapping mutex.
+  PlatformSendCallback send;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    send=platformSend_;
+  }
+  if (send) {
+    sentToHardware=send(status,data1,data2);
+    msg.deviceName="platform-midi-out";
+  }
+#endif
   {
     std::lock_guard<std::mutex> lock(mu_);
 #ifdef _WIN32

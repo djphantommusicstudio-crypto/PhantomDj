@@ -9,26 +9,96 @@ ScrollView {
     property var diag: studio.diagnosticsMap()
     property var rec: studio.recorderStatus()
     property bool exporting: false
+    readonly property bool android: Qt.platform.os === "android"
+    property var recordingChoices: []
+    property string pendingPrivateExport: ""
+
+    function refreshRecordings() {
+        if (!android || !recordingPicker) return
+        var prior = recordingPicker.currentValue
+        var choices = [{label: "Browse another WAV…", path: ""}]
+        var paths = studio.privateRecordings()
+        for (var i = 0; i < paths.length; ++i)
+            choices.push({label: paths[i].split("/").pop(), path: paths[i]})
+        recordingChoices = choices
+        var match = choices.findIndex(function (item) { return item.path === prior })
+        // Prefer the newest private stem if no prior valid record exists.
+        recordingPicker.currentIndex = match > 0 ? match : (paths.length ? 1 : 0)
+    }
+    function processRecording(normalize) {
+        if (android && recordingPicker.currentValue) {
+            exporting = true
+            result.text = "Writing a separate copy…"
+            studio.exportPrivateRecording(recordingPicker.currentValue, normalize)
+        } else {
+            source.normalize = normalize
+            studio.setPlatformPickerActive(true)
+            source.open()
+        }
+    }
+    Component.onCompleted: refreshRecordings()
+    onVisibleChanged: if (visible) refreshRecordings()
+
     FileDialog {
         id: source
         property bool normalize: false
         nameFilters: ["PHANTOM / DjFila recordings (*.wav *.WAV)"]
         onAccepted: {
+            studio.setPlatformPickerActive(false)
             root.exporting = true
             result.text = "Writing a separate copy…"
             studio.exportRecording(selectedFile,normalize)
         }
+        onRejected: studio.setPlatformPickerActive(false)
+    }
+    FileDialog {
+        id: destination
+        title: "Save recording copy"
+        fileMode: FileDialog.SaveFile
+        nameFilters: ["WAV audio (*.wav)"]
+        defaultSuffix: "wav"
+        onAccepted: {
+            studio.setPlatformPickerActive(false)
+            result.text = "Saving recording copy…"
+            studio.savePreparedRecording(root.pendingPrivateExport, selectedFile)
+            root.pendingPrivateExport = ""
+        }
+        onRejected: {
+            studio.setPlatformPickerActive(false)
+            root.pendingPrivateExport = ""
+            root.exporting = false
+            result.text = "Cancelled. Private recording retained."
+            root.refreshRecordings()
+        }
     }
     Connections {
         target: studio
-        function onExportResult(message) { root.exporting=false; result.text=message }
+        function onExportResult(message) {
+            root.exporting=false
+            result.text=message
+            root.refreshRecordings()
+        }
+        function onRecordingExportReady(path) {
+            root.refreshRecordings()
+            if (!root.visible) {
+                root.exporting=false
+                result.text="Private recording retained. Select it to export."
+                return
+            }
+            root.pendingPrivateExport=path
+            root.exporting=true
+            studio.setPlatformPickerActive(true)
+            destination.open()
+        }
     }
 
     Timer {
         interval: 250; running: root.visible; repeat: true
         onTriggered: {
             root.diag = studio.diagnosticsMap()
+            var wasRecording = root.rec.active
             root.rec = studio.recorderStatus()
+            if (wasRecording && !root.rec.active) root.refreshRecordings()
         }
     }
 
@@ -81,11 +151,26 @@ ScrollView {
                   " · Queued: " + root.rec.queuedFrames + " · Dropped: " + root.rec.droppedFrames +
                   " · Bytes: " + root.rec.bytesWritten + (root.rec.folder ? "\n" + root.rec.folder : "")
         }
+        ComboBox {
+            id: recordingPicker
+            visible: root.android
+            enabled: !root.rec.active && !root.exporting
+            Layout.fillWidth: true
+            model: root.recordingChoices
+            textRole: "label"
+            valueRole: "path"
+        }
         GridLayout {
             columns: root.width < 520 ? 1 : 2
             enabled: !root.rec.active && !root.exporting
-            Button { text: "Recover interrupted WAV"; onClicked: { source.normalize=false; source.open() } }
-            Button { text: "Normalize copy to −1 dBFS"; onClicked: { source.normalize=true; source.open() } }
+            Button { text: "Recover interrupted WAV"; onClicked: root.processRecording(false) }
+            Button { text: "Normalize copy to −1 dBFS"; onClicked: root.processRecording(true) }
+            Button {
+                visible: root.android
+                enabled: !!recordingPicker.currentValue
+                text: "Save WAV copy"
+                onClicked: studio.preparePrivateRecordingExport(recordingPicker.currentValue)
+            }
         }
         Label { id: result; Layout.fillWidth: true; wrapMode: Text.Wrap; color: "#99acc4" }
     }
