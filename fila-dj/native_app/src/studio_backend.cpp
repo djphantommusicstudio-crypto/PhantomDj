@@ -352,6 +352,10 @@ StudioBackend::StudioBackend(QObject* parent)
     }
   });
   protection->start(250);
+  // Release a local momentary cue even if the QML control loses its grab.
+  connect(qGuiApp,&QGuiApplication::applicationStateChanged,this,[this](Qt::ApplicationState state) {
+    if (state!=Qt::ApplicationActive) releaseTransportCues();
+  });
   // Default mixer values: 0=crossfade(0.5), 1=master(0.8), 2+4*d={vol,low,mid,high}
   mixerValues_.fill(1.0);
   mixerValues_[0] = 0.5;
@@ -383,7 +387,7 @@ StudioBackend::StudioBackend(QObject* parent)
     // The transport snapshot is authoritative; never keep an idle FGS alive.
     const auto snapshot=audioIo_.engineSnapshot();
     bool playing=false;
-    for (const auto& deck:snapshot.decks) playing |= deck.playing;
+    for (const auto& deck:snapshot.decks) playing |= deck.playing && !deck.transportCueHeld;
     if (backgroundPlaybackRequested_) {
       if (playing) backgroundIdleTicks_=0;
       else if (++backgroundIdleTicks_ >= 12) {
@@ -531,6 +535,7 @@ StudioBackend::StudioBackend(QObject* parent)
 StudioBackend::~StudioBackend() {
   phantomStartupTrace("backend: destructor begin");
   tempoChangedTimer_->stop();
+  releaseTransportCues();
   checkpointRecovery();
   // Detach native callbacks before backend members begin shutting down.
   midi_.setControlCallback({});
@@ -568,6 +573,7 @@ void StudioBackend::stopOutput(const QString& reason) {
     audioSink_->stop();
     audioSink_.reset();
   }
+  releaseTransportCues();
   audioIo_.stopStream();
   if (audioSource_) {
     setEmergencyMicMute(true);
@@ -579,6 +585,7 @@ void StudioBackend::stopOutput(const QString& reason) {
   for (int i=0;i<4;++i) {
     auto& d=engine_.deck(i);
     d.playing=false;
+    d.transportCueDown=false;d.transportCueHeld=false;
     engine_.setDeckScratch(i,false,0.f);
   }
   if (recorder_.active()) stopMultitrackRecording();
@@ -653,6 +660,7 @@ void StudioBackend::setConcertMode(bool on) {
   if (concertMode_ == on) return;
   // Switching DJ Mode <-> Concert Mode NEVER stops playback or recreates the audio device.
   if (on && automix_) endAutomix("Concert Mode");
+  if (on) releaseTransportCues();
   concertMode_ = on;
   pauseIndex_=platformBackground_ || on || cooldownTicks_>0 || recorder_.active();
   emit modeChanged();
@@ -660,12 +668,14 @@ void StudioBackend::setConcertMode(bool on) {
 
 void StudioBackend::setStageView(bool on) {
   if (stageView_ == on) return;
+  if (on) releaseTransportCues();
   stageView_ = on;
   emit modeChanged();
 }
 
 void StudioBackend::setControlsLocked(bool on) {
   if (controlsLocked_ == on) return;
+  if (on) releaseTransportCues();
   controlsLocked_ = on;
   emit safetyChanged();
 }
@@ -889,6 +899,7 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
     return false;
   }
   const auto librarySnapshot=library_;
+  transportCue(id,false,cuePressToken_[id]);
   if (previewDeck_ == id) stopTransitionPreview();
   if (automix_ && !mixInternalLoad_ && id<2) endAutomix("Manual track load");
   auto gen=++generation_[id];
@@ -989,6 +1000,7 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
       meta.tempoGeneration=gen;
       meta.key=QString::fromStdString(analysis.key);
       meta.cues.fill(-1);
+      transportCue(id,false,cuePressToken_[id]);
       audioIo_.beginDeckChange();
       // The render fallback is never a detected BPM or a verified beat grid.
       engine_.loadDeckBuffer(id,{}, {},hasKnownTempo(analysis)?analysis.bpm:120);
@@ -1208,6 +1220,7 @@ bool StudioBackend::load(int deckIdx, const QUrl& url) {
 }
 
 bool StudioBackend::loadDemoTracks() {
+  releaseTransportCues();
   const double sr = 48000.0;
   const double bpm = 124.0;
   const double beat = 60.0 / bpm;
@@ -1358,6 +1371,7 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
     emit problem(reason + QStringLiteral(" Return to PHANTOM and press Play to retry."));
     return false;
   }
+  releaseTransportCues();
   std::array<int,4> buses{};
   std::array<float,4> levels{};
   const bool sameRoute=audioSink_ && outputId_==device.id() && audioIo_.channels()==channels;
@@ -1578,6 +1592,46 @@ bool StudioBackend::submitManualControl(const AudioControlCommand& cmd) {
   return submitControl(cmd);
 }
 
+quint32 StudioBackend::transportCue(int deckIdx,bool pressed,quint32 gesture) {
+  if (deckIdx<0 || deckIdx>=4) return 0;
+  // CueUp always has priority over locks/recovery/role changes. A stale QML
+  // release cannot operate a newly installed track (render epoch guard).
+  if (!pressed) {
+    if (!gesture || cuePressToken_[deckIdx]!=gesture) return 0;
+    cuePressToken_[deckIdx]=0;
+    const bool ok=submitControl({AudioControlOp::CueUp,deckIdx,double(cuePressEpoch_[deckIdx])});
+    emit changed();
+    return ok ? gesture : 0;
+  }
+  if (cuePressToken_[deckIdx]) return 0; // another local press owns this gesture
+  if (controlsLocked_ || platformBackground_ || concertMode_ || recoveryRestoring_ ||
+      linkClientRequested_ || link_.status().value("role")==QLatin1String("client") ||
+      previewDeck_>=0) return 0;
+  const auto d=deckSnapshot(deckIdx);
+  if (!d.frames() || d.scratching || d.cuePreviewOnly) return 0;
+  // Marker-only placement and return do not need a new audio endpoint. Only
+  // a paused deck at its marker may start a momentary audible transport.
+  bool audition=false;
+  if (!d.playing && std::abs(d.playhead-d.transportCueFrame)<=1.0) {
+    if (d.reverse || d.loopEnabled || d.decodeStatus==PlaybackAvailability::Failed) {
+      emit problem(QStringLiteral("Exit reverse/loop or resolve decode failure before CUE audition."));
+    } else audition=ensurePlatformAudioForPlayback();
+  }
+  cuePressEpoch_[deckIdx]=d.transportCueEpoch;
+  if (!submitManualControl({AudioControlOp::CueDown,deckIdx,double(d.transportCueEpoch),0,0,0,audition}))
+    return 0;
+  // Local UI releases identify the exact press. A stale cancel/release
+  // from an earlier view cannot cancel a newer gesture on the same deck.
+  if (++nextCuePressToken_==0) ++nextCuePressToken_;
+  cuePressToken_[deckIdx]=nextCuePressToken_;
+  emit changed();
+  return cuePressToken_[deckIdx];
+}
+
+void StudioBackend::releaseTransportCues() {
+  for (int id=0;id<4;++id) if (cuePressToken_[id]) transportCue(id,false,cuePressToken_[id]);
+}
+
 void StudioBackend::action(int deckIdx, int op) {
   if (recoveryRestoring_) cancelRecoveryRestore();
   if (deckIdx < 0 || deckIdx >= 4) return;
@@ -1660,6 +1714,8 @@ QVariantMap StudioBackend::state(int deckIdx) const {
   m[QStringLiteral("buffering")]=d.decodeStatus==PlaybackAvailability::Buffering;
   m[QStringLiteral("decodeFailed")]=d.decodeStatus==PlaybackAvailability::Failed;
   m[QStringLiteral("cuePreview")] = d.cuePreviewOnly;
+  m[QStringLiteral("transportCueFrame")] = static_cast<qint64>(d.transportCueFrame);
+  m[QStringLiteral("transportCueHeld")] = d.transportCueHeld;
   m[QStringLiteral("syncState")] = syncInfo.value("state");
   m[QStringLiteral("syncLabel")] = syncInfo.value("label");
   m[QStringLiteral("gridConfirmed")] = knownBpm && meta.smart.manualOverride;
@@ -1728,6 +1784,8 @@ QVariantMap StudioBackend::deckTransportState(int deckIdx) const {
   m[QStringLiteral("buffering")] = d.decodeStatus == PlaybackAvailability::Buffering;
   m[QStringLiteral("decodeFailed")] = d.decodeStatus == PlaybackAvailability::Failed;
   m[QStringLiteral("cuePreview")] = d.cuePreviewOnly;
+  m[QStringLiteral("transportCueFrame")] = static_cast<qint64>(d.transportCueFrame);
+  m[QStringLiteral("transportCueHeld")] = d.transportCueHeld;
   m[QStringLiteral("syncState")] = syncInfo.value(QStringLiteral("state"));
   m[QStringLiteral("syncLabel")] = syncInfo.value(QStringLiteral("label"));
   m[QStringLiteral("gridConfirmed")] = knownBpm && meta.smart.manualOverride;
@@ -2058,6 +2116,7 @@ void StudioBackend::linkStartDiscovery() { link_.startDiscovery(); }
 void StudioBackend::linkStopDiscovery() { link_.stopDiscovery(); }
 void StudioBackend::prepareForRemoteControl() {
   if (linkClientRequested_) return;
+  releaseTransportCues();
   // Entering controller mode explicitly ends any local performance. A phone
   // must never output a second master mix while it is controlling the PC.
   for (auto& gen : generation_) ++gen;

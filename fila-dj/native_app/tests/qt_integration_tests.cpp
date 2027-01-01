@@ -13,6 +13,7 @@
 #include <QtEndian>
 #include "track_profile.hpp"
 #include <QQuickWindow>
+#include <QTouchEvent>
 #include <QQuickItem>
 #include <QProcess>
 #include <QTemporaryDir>
@@ -2196,6 +2197,110 @@ private slots:
     QCOMPARE(remaining.size(), 2);
     QVERIFY(remaining.contains(QStringLiteral("PHANTOM-build-000111.apk")));
     QVERIFY(remaining.contains(QStringLiteral("PHANTOM-build-000112.apk")));
+  }
+
+  void testLocalTransportCueButtonAndLifecycle() {
+    auto storage=std::make_unique<djfila::StudioBackend>();auto& studio=*storage;
+    QVERIFY(studio.loadDemoTracks());
+    studio.action(0,-2);studio.action(1,-2);
+    QVERIFY(studio.state(0).value("loop").toBool());
+    // Demo loops must be explicitly left before a valid held audition.
+    studio.perform({{"id",0},{"op","seek"},{"value",.1}});
+    studio.perform({{"id",0},{"op","pad"},{"k",0}});
+    const auto hot=studio.state(0).value("cues").toList().first().toDouble();
+    studio.perform({{"id",0},{"op","seek"},{"value",.2}});
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"),&studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath("AppRoot.qml")));
+    QVERIFY(!engine.rootObjects().isEmpty());
+    auto* window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());QVERIFY(window);
+    window->setProperty("splashVisible",false);
+    window->resize(844,390);window->show();QTest::qWait(160);
+    auto find=[](auto&& self,QQuickItem* root,const QString& name)->QQuickItem* {
+      if(!root)return nullptr;if(root->objectName()==name)return root;
+      for(auto* child:root->childItems())if(auto* found=self(self,child,name))return found;
+      return nullptr;
+    };
+    auto* live=find(find,window->contentItem(),QStringLiteral("phantomOriginalLive"));
+    auto* key=find(find,window->contentItem(),QStringLiteral("phantomTransportCue0"));
+    QVERIFY(live&&key&&key->isVisible()&&key->isEnabled());
+    auto point=key->mapToScene(key->boundingRect().center()).toPoint();
+    QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,point);
+    const qint64 cue=studio.state(0).value("transportCueFrame").toLongLong();
+    QVERIFY(cue>0);
+    QCOMPARE(studio.state(0).value("cues").toList().first().toDouble(),hot);
+    QVERIFY(!studio.state(0).value("playing").toBool());
+    // A loaded loop must refuse audition, not silently play through it.
+    QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,point);
+    QVERIFY(!studio.state(0).value("transportCueHeld").toBool());
+    QVERIFY(!studio.state(0).value("playing").toBool());
+    QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,point);
+    studio.perform({{"id",0},{"op","loop"},{"k",4}});
+    QVERIFY(!studio.state(0).value("loop").toBool());
+    QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,point);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("transportCueHeld").toBool(),1000);
+    QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,point);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0).value("transportCueHeld").toBool(),1000);
+    QVERIFY(!studio.state(0).value("playing").toBool());
+    QCOMPARE(studio.state(0).value("frame").toLongLong(),cue);
+    auto* touch=QTest::createTouchDevice();
+    QTest::touchEvent(window,touch).press(0,point,window);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("transportCueHeld").toBool(),1000);
+    QTest::touchEvent(window,touch).release(0,point,window);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0).value("transportCueHeld").toBool(),1000);
+    QTest::touchEvent(window,touch).press(0,point,window);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("transportCueHeld").toBool(),1000);
+    QTouchEvent cancelled(QEvent::TouchCancel,touch,Qt::NoModifier,QList<QEventPoint>{});
+    QCoreApplication::sendEvent(window,&cancelled);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0).value("transportCueHeld").toBool(),1000);
+    QTest::touchEvent(window,touch).release(0,point,window);
+    // Overlay or hidden deck invalidates a real held touch even without release.
+    QTest::touchEvent(window,touch).press(0,point,window);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("transportCueHeld").toBool(),1000);
+    live->setProperty("externalModalOpen",true);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0).value("transportCueHeld").toBool(),1000);
+    QTest::touchEvent(window,touch).release(0,point,window);
+    live->setProperty("externalModalOpen",false);
+    QTRY_VERIFY_WITH_TIMEOUT(key->isEnabled(),1000);
+    QTest::touchEvent(window,touch).press(0,point,window);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("transportCueHeld").toBool(),1000);
+    live->setVisible(false);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0).value("transportCueHeld").toBool(),1000);
+    QTest::touchEvent(window,touch).release(0,point,window);
+    live->setVisible(true);
+    QTRY_VERIFY_WITH_TIMEOUT(key->isVisible()&&key->isEnabled(),1000);
+    QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,point);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("transportCueHeld").toBool(),1000);
+    studio.setControlsLocked(true);
+    QVERIFY(!studio.state(0).value("transportCueHeld").toBool());
+    QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,point);
+    studio.setControlsLocked(false);
+    QVERIFY(!studio.state(0).value("playing").toBool());
+    QCOMPARE(studio.state(0).value("cues").toList().first().toDouble(),hot);
+    // A stale release token from an earlier press cannot stop a new hold.
+    const auto oldToken=studio.transportCue(0,true,0);QVERIFY(oldToken);
+    QCOMPARE(studio.transportCue(0,false,oldToken),oldToken);
+    const auto newToken=studio.transportCue(0,true,0);QVERIFY(newToken&&newToken!=oldToken);
+    QCOMPARE(studio.transportCue(0,false,oldToken),quint32(0));
+    QVERIFY(studio.state(0).value("transportCueHeld").toBool());
+    QVERIFY(QMetaObject::invokeMethod(qGuiApp,"applicationStateChanged",Qt::DirectConnection,Q_ARG(Qt::ApplicationState,Qt::ApplicationHidden)));
+    QVERIFY(!studio.state(0).value("transportCueHeld").toBool());
+    QVERIFY(!studio.state(0).value("playing").toBool());
+    QVERIFY(QMetaObject::invokeMethod(qGuiApp,"applicationStateChanged",Qt::DirectConnection,Q_ARG(Qt::ApplicationState,Qt::ApplicationActive)));
+    QVERIFY(!studio.platformBackground_);
+    // Actual backend stopOutput and queue drain with deterministic synthetic
+    // transport (not a claim of testing a physical device or endpoint).
+    auto& io=studio.audioIo();
+    io.startStream(256,2);io.setRealtimeActive(true);
+    QVERIFY(studio.transportCue(0,true,0));
+    QByteArray packet(256*2*sizeof(float),0);
+    QVERIFY(io.pullTransport(packet.data(),packet.size())>0);
+    QVERIFY(studio.state(0).value("transportCueHeld").toBool());
+    studio.stopOutput(QStringLiteral("Synthetic CUE output stop"));
+    QVERIFY(!studio.state(0).value("transportCueHeld").toBool());
+    QVERIFY(!studio.state(0).value("playing").toBool());
+    QCOMPARE(studio.state(0).value("frame").toLongLong(),cue);
   }
 
   void testNativeMidiLearnAndControlDispatch() {

@@ -71,6 +71,10 @@ struct DeckState {
   bool keyLock{false};
   bool pfl{false};
   bool cuePreviewOnly{false};
+  // Independent transport cue, owned by the render thread (not Hot Cue 1).
+  double transportCueFrame{0.0};
+  std::uint32_t transportCueEpoch{0};
+  bool transportCueDown{false}, transportCueHeld{false};
   bool isolatorMode{false};
   bool loopEnabled{false};
   double loopStart{0.0};

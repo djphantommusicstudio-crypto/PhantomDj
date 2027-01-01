@@ -91,6 +91,12 @@ void AudioEngine::setPerformanceProfile(PerformanceProfile profile) {
 void AudioEngine::loadDeckBuffer(std::size_t deckIdx, const std::vector<float>& L, const std::vector<float>& R, float bpm) {
   auto& d = decks_.at(deckIdx);
   if (deckIdx<2) cancelDeckTransition();
+  // A replacement invalidates queued cue gestures and never carries an
+  // audition forward into the newly installed source.
+  if (d.transportCueHeld) d.playing=false;
+  d.transportCueFrame=0.0;
+  ++d.transportCueEpoch;
+  d.transportCueDown=false; d.transportCueHeld=false;
   d.stream = nullptr;
   d.decodeStatus.store(PlaybackAvailability::Ready);
   d.starvedFrames=0;
@@ -168,7 +174,7 @@ bool AudioEngine::startDeckTransition(int outgoing,double seconds,double incomin
   auto& from=decks_[outgoing];auto& to=decks_[outgoing^1];
   if (!from.playing || !from.frames() || !to.frames() || from.loopEnabled || to.loopEnabled ||
       from.reverse || to.reverse || from.scratching || to.scratching ||
-      from.cuePreviewOnly || to.cuePreviewOnly || decks_[2].playing || decks_[3].playing ||
+      from.cuePreviewOnly || to.cuePreviewOnly || from.transportCueHeld || to.transportCueHeld || decks_[2].playing || decks_[3].playing ||
       decks_[2].scratching || decks_[3].scratching ||
       from.decodeStatus.load()==PlaybackAvailability::Failed || to.decodeStatus.load()==PlaybackAvailability::Failed)
     { transitionStatus_=DeckTransitionStatus::Failed;return false; }
@@ -426,6 +432,11 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
   if (!len || (!d.playing && !d.scratching)) {
     d.starvedFrames=0;
     if (!len && d.playing) { d.playing=false; d.scratching=false; d.decodeStatus.store(PlaybackAvailability::EndOfStream); }
+    if (d.transportCueHeld && !d.playing) {
+      d.transportCueHeld=false; d.transportCueDown=false;
+      d.playhead=std::clamp(d.transportCueFrame,0.,double(len?len-1:0));
+      if (d.keyLock) d.keyShifter.reset();
+    }
     d.peakMeter *= 0.85f;
     return;
   }
@@ -549,6 +560,11 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
     outL[i] += sL * gain;
     outR[i] += sR * gain;
     if (reverseEnd) { d.playhead=0.0; d.playing=false; break; }
+  }
+  if (d.transportCueHeld && !d.playing) {
+    d.transportCueHeld=false; d.transportCueDown=false;
+    d.playhead=std::clamp(d.transportCueFrame,0.,double(len?len-1:0));
+    if (d.keyLock) d.keyShifter.reset();
   }
   d.peakMeter = pk;
 }

@@ -388,8 +388,19 @@ Item {
                     Layout.minimumWidth: 0
                     implicitHeight: 36
                     text: "CUE"
-                    enabled: !!(pane.info && pane.info.ready)
-                    onClicked: studio.perform({ id: pane.deckId, op: "pad", k: 0 })
+                    objectName: "phantomLegacyTransportCue" + pane.deckId
+                    property double cueToken: 0
+                    highlighted: !!(pane.info && pane.info.transportCueHeld)
+                    enabled: !!(pane.info && pane.info.ready) && !studio.controlsLocked && studio.linkState().role !== "client"
+                    function releaseCue() {
+                        if (cueToken !== 0) { const token = cueToken; cueToken = 0; studio.transportCue(pane.deckId, false, token) }
+                    }
+                    onPressed: cueToken = studio.transportCue(pane.deckId, true, 0)
+                    onReleased: releaseCue()
+                    onCanceled: releaseCue()
+                    onEnabledChanged: if (!enabled) releaseCue()
+                    onVisibleChanged: if (!visible) releaseCue()
+                    Component.onDestruction: releaseCue()
                 }
                 Button {
                     Layout.fillWidth: true
