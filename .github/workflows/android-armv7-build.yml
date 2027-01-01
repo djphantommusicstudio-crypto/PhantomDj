@@ -67,6 +67,7 @@ jobs:
           yes | sdkmanager --licenses >/dev/null || true
           sdkmanager             "platform-tools"             "platforms;android-35"             "build-tools;34.0.0"             "ndk;26.1.10909125"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/26.1.10909125" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> "$GITHUB_ENV"
 
       - name: Install Qt 6.8.3 host and Android kits
         shell: bash
@@ -88,7 +89,12 @@ jobs:
           export VCPKG_CMAKE_SYSTEM_NAME=Android
           export VCPKG_CMAKE_SYSTEM_VERSION=28
           export VCPKG_TARGET_ARCHITECTURE=arm
-          "$VCPKG_ROOT/vcpkg" install             --triplet arm-android             --x-manifest-root "$GITHUB_WORKSPACE/fila-dj"
+          "$VCPKG_ROOT/vcpkg" install             --triplet arm-android             --x-manifest-root "$GITHUB_WORKSPACE/fila-dj" || {
+            for log in "$VCPKG_ROOT"/buildtrees/detect_compiler/config-arm-android-rel-{out,err}.log; do
+              if [ -f "$log" ]; then tail -100 "$log"; fi
+            done
+            exit 1
+          }
           echo "VCPKG_ROOT=$VCPKG_ROOT" >> "$GITHUB_ENV"
 
       - name: Set APK build identity
