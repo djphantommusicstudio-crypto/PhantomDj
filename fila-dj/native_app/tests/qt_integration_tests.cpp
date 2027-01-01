@@ -1849,6 +1849,45 @@ private slots:
     QCOMPARE(studio.midiMappings().size(), 0);
     QCOMPARE(studio.importMidiProfile(exported), 2);
     QCOMPARE(studio.midiMappings().size(), 2);
+
+    // Actual local file Save/Load path, including Unicode path on Windows.
+    QTemporaryDir profileDir;
+    QVERIFY(profileDir.isValid());
+    const QUrl profile=QUrl::fromLocalFile(profileDir.filePath(QStringLiteral("MIDI-\u00e9.json")));
+    QVERIFY(studio.saveMidiProfileFile(profile));
+    QFile saved(profile.toLocalFile());
+    QVERIFY(saved.open(QIODevice::ReadOnly));
+    const QByteArray serialized=saved.readAll();
+    saved.close();
+    QVERIFY(serialized.contains("mixer.crossfader"));
+    studio.clearMidiMappings();
+    QCOMPARE(studio.loadMidiProfileFile(profile),2);
+    QCOMPARE(studio.midiMappings().size(),2);
+
+    // Invalid input/unknown URI must not alter the active profile.
+    const auto before=studio.exportMidiProfile();
+    const QUrl invalid=QUrl::fromLocalFile(profileDir.filePath("invalid.json"));
+    QFile malformed(invalid.toLocalFile());
+    QVERIFY(malformed.open(QIODevice::WriteOnly));
+    malformed.write("{\"name\":\"Do not apply\",\"mappings\":[{}]}");
+    malformed.close();
+    QCOMPARE(studio.loadMidiProfileFile(invalid),0);
+    QCOMPARE(studio.exportMidiProfile(),before);
+    QVERIFY(malformed.open(QIODevice::WriteOnly|QIODevice::Truncate));
+    QCOMPARE(malformed.write(QByteArray(1024*1024+1,' ')),qint64(1024*1024+1));
+    malformed.close();
+    QCOMPARE(studio.loadMidiProfileFile(invalid),0);
+    QCOMPARE(studio.exportMidiProfile(),before);
+    const QUrl remote("https://example.invalid/profile.json");
+    const QUrl provider("content://example.invalid/document/42");
+    QVERIFY(!studio.saveMidiProfileFile(remote));
+    QCOMPARE(studio.loadMidiProfileFile(remote),0);
+#ifndef Q_OS_ANDROID
+    QVERIFY(!studio.saveMidiProfileFile(provider));
+    QCOMPARE(studio.loadMidiProfileFile(provider),0);
+#endif
+    QVERIFY(!studio.saveMidiProfileFile(QUrl::fromLocalFile(profileDir.path())));
+    QCOMPARE(studio.exportMidiProfile(),before);
   }
 
   void testStereoAntiphaseWaveformAndCacheV2() {
