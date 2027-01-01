@@ -141,9 +141,15 @@ void StudioBackend::initMidi() {
     }, Qt::AutoConnection);
   });
 
-  midi_.setMonitorCallback([this](const MidiMessage&) {
-    QMetaObject::invokeMethod(this, [this]() {
-      emit midiUpdated();
+  // Keep MIDI packet delivery immediate; coalesce monitor UI reloads so a
+  // fader stream does not force a full model rebuild on every hardware packet.
+  auto* monitorRefresh=new QTimer(this);
+  monitorRefresh->setSingleShot(true);
+  monitorRefresh->setInterval(50);
+  connect(monitorRefresh,&QTimer::timeout,this,&StudioBackend::midiUpdated);
+  midi_.setMonitorCallback([this,monitorRefresh](const MidiMessage&) {
+    QMetaObject::invokeMethod(this, [monitorRefresh]() {
+      if (!monitorRefresh->isActive()) monitorRefresh->start();
     }, Qt::AutoConnection);
   });
 #ifdef Q_OS_WIN
@@ -158,12 +164,16 @@ void StudioBackend::initMidi() {
     const auto before=midiStatus();
     midi_.refreshDevices();
     if (before!=midiStatus()) {
-      if (before.value("inputConnected").toBool() && !midi_.hasOpenInput())
-        disconnectMidi();
-      else emit midiUpdated();
+      if (before.value("inputConnected").toBool() && !midi_.hasOpenInput()) {
+        releaseMidiJogs();
+        midiAutoAttempted_=false;
+      }
+      emit midiUpdated();
     }
+    maybeAutoConnectKnownMidi();
   });
   devicePoll->start(1000);
+  maybeAutoConnectKnownMidi();
 #elif defined(Q_OS_ANDROID)
   QJniObject::callStaticMethod<jboolean>(kAndroidMidiBridge,"initialize","()Z");
   midiAndroidState_=androidMidiState();
@@ -212,6 +222,20 @@ void StudioBackend::initMidi() {
   connect(this,&QObject::destroyed,[] {
     QJniObject::callStaticMethod<void>(kAndroidMidiBridge,"shutdown","()V");
   });
+#endif
+}
+
+void StudioBackend::maybeAutoConnectKnownMidi() {
+#ifdef Q_OS_WIN
+  if (midiAutoSuppressed_ || midi_.hasOpenInput()) return;
+  const auto devices=midi_.inputDevices();
+  const int deviceId=MidiControllerManager::preferredVestaxVci300Input(devices);
+  if(deviceId<0) { midiAutoAttempted_=false; return; }
+  const auto profile=midi_.activeProfile();
+  if(!profile.mappings.empty() && profile.name!="Vestax VCI-300 - Basic") return;
+  if(midiAutoAttempted_) return;
+  midiAutoAttempted_=true;
+  connectMidiInput(deviceId);
 #endif
 }
 
@@ -345,6 +369,8 @@ QVariantMap StudioBackend::midiStatus() const {
     });
   }
   for (const auto& d : midi_.outputDevices()) {
+    // The Windows software synthesizer is not a controller LED port.
+    if (QString::fromStdString(d.name).contains("Microsoft GS Wavetable Synth",Qt::CaseInsensitive)) continue;
     outs.append(QVariantMap{
       {QStringLiteral("id"), d.id},
       {QStringLiteral("name"), QString::fromStdString(d.name)},
@@ -356,6 +382,11 @@ QVariantMap StudioBackend::midiStatus() const {
   status["outputs"]=outs;
   status["inputConnected"]=midi_.hasOpenInput();
   status["outputConnected"]=midi_.hasOpenOutput();
+  for(const auto& d:midi_.inputDevices()) if(d.connected) status["inputName"]=QString::fromStdString(d.name);
+  for(const auto& d:midi_.outputDevices()) if(d.connected) status["outputName"]=QString::fromStdString(d.name);
+  status["receivedPackets"]=qulonglong(midi_.receivedInputPackets());
+  status["droppedPackets"]=qulonglong(midi_.droppedInputPackets());
+  status["inputError"]=QString::fromStdString(midi_.inputError());
 #endif
   const auto prof=midi_.activeProfile();
   status["learning"]=midi_.isLearning();
@@ -373,6 +404,7 @@ void StudioBackend::refreshMidiDevices() {
   midiAndroidState_=next;
 #else
   midi_.refreshDevices();
+  maybeAutoConnectKnownMidi();
 #endif
   emit midiUpdated();
 }
@@ -384,7 +416,15 @@ bool StudioBackend::connectMidiInput(int deviceId) {
   refreshMidiDevices();
   if (!ok) emit problem(midiAndroidState_.value("inputError",QStringLiteral("MIDI input unavailable.")).toString());
 #else
+  midiAutoSuppressed_=false;
+  releaseMidiJogs();
   const bool ok = midi_.openInputDevice(deviceId);
+  if(ok) {
+    for(const auto& d:midi_.inputDevices()) if(d.connected) {
+      midi_.installVestaxVci300BasicIfEmpty(d.name);
+      break;
+    }
+  } else if(!midi_.inputError().empty()) emit problem(QString::fromStdString(midi_.inputError()));
   emit midiUpdated();
 #endif
   // Android true means the request was accepted; status changes to connected
@@ -398,6 +438,11 @@ bool StudioBackend::connectMidiOutput(int deviceId) {
   refreshMidiDevices();
   if (!ok) emit problem(midiAndroidState_.value("outputError",QStringLiteral("MIDI output unavailable.")).toString());
 #else
+  for(const auto& d:midi_.outputDevices()) if(d.id==deviceId &&
+      QString::fromStdString(d.name).contains("Microsoft GS Wavetable Synth",Qt::CaseInsensitive)) {
+    emit problem(QStringLiteral("Select a controller MIDI LED port, not the Windows synthesizer."));
+    return false;
+  }
   const bool ok = midi_.openOutputDevice(deviceId);
   emit midiUpdated();
 #endif
@@ -423,6 +468,7 @@ void StudioBackend::disconnectMidi() {
   QJniObject::callStaticMethod<void>(kAndroidMidiBridge,"closePorts","()V");
   midiAndroidState_=androidMidiState();
 #else
+  midiAutoSuppressed_=true;
   midi_.closeAllDevices();
 #endif
   releaseMidiJogs();
@@ -464,6 +510,7 @@ bool StudioBackend::removeMidiMapping(const QString& midiKey) {
 
 void StudioBackend::clearMidiMappings() {
   midi_.clearMappings();
+  midi_.setProfileMetadata("Default Controller","","");
   midi_.saveProfileToFile(midiProfilePath().toStdString());
   emit midiUpdated();
 }

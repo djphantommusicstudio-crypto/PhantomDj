@@ -139,6 +139,14 @@ Drawer {
             elide: Text.ElideRight
         }
 
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            color: midiDrawer.tok("textSecondary", "#B5BDD0")
+            text: "Profile: " + (midiDrawer.statusData.profileName || "Default Controller")
+                + " · " + (midiDrawer.statusData.mappingCount || 0) + " mapped controls"
+                + (midiDrawer.statusData.profileName === "Vestax VCI-300 - Basic" ? "\nBasic mixer, play, sync and hot cues ready. Pitch, jog and LEDs require full controller support." : "")
+        }
         // Device selection
         GridLayout {
             Layout.fillWidth: true
@@ -167,6 +175,7 @@ Drawer {
                 model: midiDrawer.statusData.outputs || []
                 textRole: "name"
                 enabled: count > 0
+                displayText: count > 0 ? currentText : "No LED port"
             }
             Button {
                 text: midiDrawer.statusData.outputOpening ? "Opening…" : "Connect"
@@ -183,6 +192,8 @@ Drawer {
                 color: midiDrawer.tok("textSecondary", "#B5BDD0")
                 text: "Input: " + (midiDrawer.statusData.inputOpening ? "opening" : midiDrawer.statusData.inputConnected ? (midiDrawer.statusData.inputName || "connected") : "disconnected")
                     + "\nLED out: " + (midiDrawer.statusData.outputOpening ? "opening" : midiDrawer.statusData.outputConnected ? (midiDrawer.statusData.outputName || "connected") : "disconnected")
+                    + (midiDrawer.statusData.receivedPackets !== undefined ? "\nHardware packets: " + midiDrawer.statusData.receivedPackets : "")
+                    + (midiDrawer.statusData.inputConnected && midiDrawer.statusData.receivedPackets === 0 ? " · Move a control to test input" : "")
             }
             Button {
                 text: "Disconnect"
@@ -244,6 +255,7 @@ Drawer {
                     Button {
                         text: midiDrawer.statusData.learning ? "Cancel" : "Learn"
                         highlighted: true
+                        enabled: midiDrawer.statusData.learning || midiDrawer.statusData.inputConnected
                         onClicked: {
                             if (midiDrawer.statusData.learning) {
                                 studio.cancelMidiLearn()
