@@ -311,9 +311,15 @@ Rectangle {
     readonly property int meterW: portrait ? (phone ? 16 : 12) : Math.max(14, Math.min(20, Math.round(width * 0.022)))
     readonly property int platterSize: portrait ? Math.round(Math.min(width * 0.42, midH * 0.55))
         : Math.round(Math.min(midH - 4, width * 0.232))
-    readonly property int waveX: portrait ? 6 : meterW + platterSize + 14
-    readonly property int waveW: portrait ? Math.max(1, width - 12) : Math.max(80, width - 2 * waveX)
-    readonly property int waveH: portrait ? Math.max(44, midH - platterSize - 8) : midH
+    // Desktop-only compact center lanes. The phone, tablet and remote
+    // controller use their original responsive layout verbatim.
+    readonly property int rawWaveX: portrait ? 6 : meterW + platterSize + 14
+    readonly property int rawWaveW: portrait ? Math.max(1, width - 12) : Math.max(80, width - 2 * rawWaveX)
+    readonly property bool compactDesktopWaves: Qt.platform.os === "windows" && !remote && !touchMixer && !portrait && width >= 1000 && midH >= 180 && rawWaveW >= 180
+    readonly property int waveW: compactDesktopWaves ? Math.min(rawWaveW, Math.min(360, Math.round(width * 0.24))) : rawWaveW
+    readonly property int waveX: compactDesktopWaves ? Math.round((width - waveW) / 2) : rawWaveX
+    readonly property int waveH: portrait ? Math.max(44, midH - platterSize - 8) : (compactDesktopWaves ? Math.min(midH, 320) : midH)
+    readonly property int waveY: compactDesktopWaves ? midY + Math.round((midH-waveH)/2) : midY
     // Vertical lanes are a desktop-only layout, not a separate playback mode.
     readonly property bool verticalWaveforms: !phone && !touchMixer && !portrait && width >= 1000 && waveH >= 180 && waveW >= 180
     readonly property int wheelY: portrait ? midY + waveH + 5 : midY
@@ -765,7 +771,7 @@ Rectangle {
         readonly property real laneTimeLength: vertical ? height : width
         visible: !(liveView.touchMixer && liveView.hubOpen)
         x: liveView.waveX
-        y: liveView.midY
+        y: liveView.waveY
         width: liveView.waveW
         height: liveView.waveH
         radius: 6

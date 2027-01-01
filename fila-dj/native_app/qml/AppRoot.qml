@@ -72,7 +72,8 @@ ApplicationWindow {
     readonly property real safeWidth: Math.max(1, width - mobileLeftInset - mobileRightInset)
     readonly property real safeHeight: Math.max(1, height - mobileTopInset - mobileBottomInset)
     readonly property bool remoteController: appWindow.linkInfo.role === "client"
-    property bool desktopLibraryOpen: false
+    readonly property bool compactWindowsDj: Qt.platform.os === "windows"
+    property bool desktopLibraryOpen: compactWindowsDj
     // Same predicate for the entry point and the actual dock. Reserve space
     // for the split handle and the live deck controls on short desktops.
     readonly property bool canDockLibrary: !phone && !remoteController && safeWidth >= 760 && safeHeight >= 500
@@ -965,6 +966,8 @@ ApplicationWindow {
             // 0: Original Native Responsive DJ Mode (Portrait + Landscape + Phantom Sense)
             Item {
                 id: djHost
+                // Preserve room for all existing deck controls, even on a short laptop.
+                readonly property int liveMinimumHeight: Math.min(height, appWindow.compactWindowsDj && appWindow.canDockLibrary && appWindow.desktopLibraryOpen && width >= 1000 && height >= 600 ? 438 : 340)
                 QtObject {
                     id: djPrefs
                     property real rpm: 33.33
@@ -987,7 +990,7 @@ ApplicationWindow {
                     Live {
                         id: liveDesk
                         SplitView.fillHeight: true
-                        SplitView.minimumHeight: Math.min(djHost.height, 340)
+                        SplitView.minimumHeight: djHost.liveMinimumHeight
                         prefs: djPrefs
                         theme: phantomTheme
                         externalModalOpen: settingsDialog.visible || aboutDialog.visible || recoveryDialog.visible || library.visible || midiPanel.visible || confirmReplaceDeckDialog.visible
@@ -998,9 +1001,9 @@ ApplicationWindow {
                         objectName: "phantomDesktopLibraryDock"
                         visible: appWindow.desktopLibraryOpen && appWindow.canDockLibrary
                         docked: true
-                        SplitView.preferredHeight: Math.max(145, djHost.height * 0.30)
+                        SplitView.preferredHeight: appWindow.compactWindowsDj ? Math.min(Math.max(145, djHost.height - djHost.liveMinimumHeight - 10), Math.max(145, djHost.height * 0.47)) : Math.max(145, djHost.height * 0.30)
                         SplitView.minimumHeight: Math.min(145, Math.max(0, djHost.height * 0.25))
-                        SplitView.maximumHeight: Math.max(145, djHost.height - 350)
+                        SplitView.maximumHeight: appWindow.compactWindowsDj ? Math.max(145, djHost.height - djHost.liveMinimumHeight - 10) : Math.max(145, djHost.height - 350)
                         onCloseRequested: appWindow.desktopLibraryOpen = false
                     }
                 }

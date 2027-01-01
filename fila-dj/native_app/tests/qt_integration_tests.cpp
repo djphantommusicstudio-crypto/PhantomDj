@@ -1435,6 +1435,11 @@ private slots:
     QVERIFY(window);
     auto* touch=QTest::createTouchDevice();
     QTest::qWait(1100); // let the nonblocking startup splash finish
+#ifdef Q_OS_WIN
+    QCOMPARE(window->property("desktopLibraryOpen").toBool(),true);
+#else
+    QCOMPARE(window->property("desktopLibraryOpen").toBool(),false);
+#endif
     // The restored Live page retains its original geometry; its Studio button
     // must actually open the navigation menu rather than reload Live.
     auto* studioButton = window->findChild<QQuickItem*>(QStringLiteral("phantomStudioButton"));
@@ -1611,8 +1616,38 @@ private slots:
     // The open, docked library must coexist with the vertical lanes.
     QVERIFY(dock->isVisible() && dock->height()>=100);
     QVERIFY(scope->height()>=180);
+#ifdef Q_OS_WIN
+    QVERIFY(live->property("compactDesktopWaves").toBool());
+    QVERIFY(live->property("waveW").toInt()<=qRound(live->width()*0.24));
+    QVERIFY(scope->height()<=320);
+    QVERIFY(dock->height()>=live->height()*0.50);
+    const auto laneBounds=scope->mapRectToScene(scope->boundingRect()).united(scopeB->mapRectToScene(scopeB->boundingRect()));
+    const auto liveBounds=live->mapRectToScene(live->boundingRect());
+    QVERIFY(std::abs(laneBounds.center().x()-liveBounds.center().x())<=1.0);
+    auto* wheelB=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomPlatter1"));
+    QVERIFY(wheelB);
+    QVERIFY(!laneBounds.intersects(wheel->mapRectToScene(wheel->boundingRect())));
+    QVERIFY(!laneBounds.intersects(wheelB->mapRectToScene(wheelB->boundingRect())));
+#endif
     QVERIFY(scope->mapToScene(QPointF(0,scope->height())).y()<=dock->mapToScene(QPointF()).y()+.5);
     QVERIFY(scopeB->mapToScene(QPointF(0,scopeB->height())).y()<=dock->mapToScene(QPointF()).y()+.5);
+#ifdef Q_OS_WIN
+    for (const QSize desktop : {QSize(1600,900), QSize(1366,768), QSize(1024,600)}) {
+      window->resize(desktop);
+      QTRY_VERIFY_WITH_TIMEOUT(dock->isVisible() && dock->height()>=140,1500);
+      QTest::qWait(80);
+      auto* cross=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomCrossfader"));
+      QVERIFY(cross && cross->isVisible());
+      QVERIFY(live->mapRectToScene(live->boundingRect()).adjusted(-1,-1,1,1).contains(cross->mapRectToScene(cross->boundingRect())));
+      QVERIFY(studio.state(0).value("playing").toBool());
+      if(desktop.height()>=768) {
+        QTRY_VERIFY_WITH_TIMEOUT(live->property("verticalWaveforms").toBool(),1500);
+        QVERIFY(live->property("waveW").toInt()<=360);
+        QVERIFY(scope->height()<=320);
+      }
+    }
+    window->resize(1200,780);
+#endif
     window->setProperty("desktopLibraryOpen",false);
     QTRY_VERIFY_WITH_TIMEOUT(!dock->isVisible(),1000);
     QTRY_VERIFY_WITH_TIMEOUT(live->property("verticalWaveforms").toBool(),1000);
@@ -1628,6 +1663,8 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(live->property("verticalWaveforms").toBool(),1000);
     live->setProperty("touchMixer",true);
     QTRY_VERIFY_WITH_TIMEOUT(!live->property("verticalWaveforms").toBool(),1000);
+    QVERIFY(!live->property("compactDesktopWaves").toBool());
+    QCOMPARE(live->property("waveW").toInt(),live->property("rawWaveW").toInt());
     live->setProperty("touchMixer",false);
     QTRY_VERIFY_WITH_TIMEOUT(live->property("verticalWaveforms").toBool(),1000);
     // Static spectral axis can exceed the actual transport length after EOF.
