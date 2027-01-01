@@ -332,7 +332,8 @@ Rectangle {
     readonly property bool splitCueOn: !!primaryTrack.splitCue
     readonly property real cueMixVal: primaryTrack.cueMix !== undefined ? primaryTrack.cueMix : 0.25
     readonly property bool autoMixOn: !!primaryTrack.automix
-    readonly property string automateStatusText: liveAutomateStatus
+    readonly property bool ghostMixOn: !remote && studio.ghostMixEnabled
+    readonly property string automateStatusText: ghostMixOn ? studio.ghostMixStatus : liveAutomateStatus
 
     function value(k){ return remote ? (ready && remoteState.mixer && remoteState.mixer[k] !== undefined ? Number(remoteState.mixer[k]) : (k === 0 ? 0.5 : 0)) : studio.value(k) }
     function send(i,op,k=0,v=0){
@@ -1992,13 +1993,16 @@ Rectangle {
                 objectName: "phantomQuickAutomateButton"
                 width: liveView.portrait ? 62 : (liveView.phone ? 76 : 80)
                 height: parent.height - 4; anchors.verticalCenter: parent.verticalCenter
-                text: liveView.autoMixOn ? "Take over" : "Automate"
+                text: liveView.ghostMixOn ? "Ghost off" : (liveView.autoMixOn ? "Take over" : "Automate")
                 tint: liveView.th.syncActive
-                highlighted: liveView.autoMixOn
+                highlighted: liveView.autoMixOn || liveView.ghostMixOn
                 enabled: liveView.mixerAllowed
                 ToolTip.visible: hovered && liveView.automateStatusText.length > 0
                 ToolTip.text: liveView.automateStatusText
-                onClicked: liveView.send(4, "automix", 0, liveView.autoMixOn ? 0 : 1)
+                onClicked: {
+                    if (liveView.ghostMixOn) studio.setGhostMix(false)
+                    else liveView.send(4, "automix", 0, liveView.autoMixOn ? 0 : 1)
+                }
             }
             Text { id: crossA; text: "A"; color: liveView.th.deckA; font.bold: true; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
             Slider {

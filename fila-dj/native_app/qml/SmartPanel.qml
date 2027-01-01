@@ -137,6 +137,43 @@ ScrollView {
 
         Label { text: "PHANTOM QUANTUM DSP — SMART ENGINE (SQLite3 CACHE)"; color: root.tok("accent", "#9B6DFF"); font.bold: true; font.pixelSize: 18; Layout.fillWidth: true; wrapMode: Text.Wrap }
 
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: ghostOptions.implicitHeight + 16
+            radius: 8
+            color: root.tok("surfaceRaised", "#191C2A")
+            border.color: studio.ghostMixEnabled ? root.tok("syncActive", "#34D399") : root.tok("border", "#272C40")
+            ColumnLayout {
+                id: ghostOptions
+                anchors.fill: parent
+                anchors.margins: 8
+                spacing: 6
+                Label { text: "PHANTOM Ghost Mix"; font.bold: true; color: root.tok("textPrimary", "#F1F3F7"); Layout.fillWidth: true }
+                Button {
+                    objectName: "phantomGhostMixToggle"
+                    Layout.fillWidth: true
+                    Layout.minimumHeight: 48
+                    text: studio.ghostMixEnabled ? "Turn Ghost Mix off" : "Arm Ghost Mix"
+                    highlighted: studio.ghostMixEnabled
+                    enabled: studio.ghostMixEnabled || (!studio.safeMode && !studio.controlsLocked && !studio.concertMode)
+                    onClicked: studio.setGhostMix(!studio.ghostMixEnabled)
+                }
+                Label {
+                    objectName: "phantomGhostMixStatus"
+                    Layout.fillWidth: true
+                    color: studio.ghostMixEnabled ? root.tok("syncActive", "#34D399") : root.tok("textSecondary", "#B5BDD0")
+                    text: studio.ghostMixStatus
+                    wrapMode: Text.Wrap
+                }
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    color: root.tok("textMuted", "#8793A8")
+                    text: "Optional, this session only. With one deck playing, prepares a compatible analyzed track around 12 bars remaining and starts a smooth fade around 8 bars. Manual takeover cancels preparation or mixing. No guessed BPM or beat phase."
+                }
+            }
+        }
+
         // Actionable Engine Alerts (real StudioBackend::actionableAlerts())
         ColumnLayout {
             objectName: "phantomSmartAlertsCol"

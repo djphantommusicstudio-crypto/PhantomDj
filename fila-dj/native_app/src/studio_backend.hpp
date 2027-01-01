@@ -144,6 +144,8 @@ private:
 // exposes Smart Engine, Concert Mode, Soundcheck, Stage View & Diagnostics.
 class StudioBackend final : public QObject {
   Q_OBJECT
+  Q_PROPERTY(bool ghostMixEnabled READ ghostMixEnabled NOTIFY ghostMixChanged)
+  Q_PROPERTY(QString ghostMixStatus READ ghostMixStatus NOTIFY ghostMixChanged)
   Q_PROPERTY(bool libraryScanning READ libraryScanning NOTIFY libraryScanChanged)
   Q_PROPERTY(QString libraryScanStatus READ libraryScanStatus NOTIFY libraryScanChanged)
   Q_PROPERTY(bool libraryHasRoots READ libraryHasRoots NOTIFY libraryScanChanged)
@@ -186,6 +188,9 @@ public:
   Q_INVOKABLE bool startDeckTransition();
   Q_INVOKABLE bool startPlaylistMix(const QVariantList& rows);
   Q_INVOKABLE QString automixStatus() const { return mixStatus_; }
+  bool ghostMixEnabled() const noexcept { return ghostEnabled_; }
+  QString ghostMixStatus() const { return ghostStatus_; }
+  Q_INVOKABLE bool setGhostMix(bool enabled);
   Q_INVOKABLE bool splitCue() const { return splitCue_; }
   Q_INVOKABLE void setSplitCue(bool on);
   Q_INVOKABLE double cueMix() const { return cueMix_; }
@@ -361,6 +366,7 @@ signals:
   void loaded(int deck);
   void catalogChanged();
   void libraryScanChanged();
+  void ghostMixChanged();
   void analysisReady(int deck);
   void exportResult(const QString& message);
   void recordingExportReady(const QString& privatePath);
@@ -482,6 +488,8 @@ private:
   int cooldownTicks_{};
   // Used by the control thread and background import/index jobs to discard superseded requests.
   std::array<std::atomic_uint,4> generation_{};
+  // A current in-flight load must not be replaced by Ghost Mix.
+  std::array<unsigned,4> openTrackPendingGeneration_{};
   friend class ::DjFilaQtIntegrationTests;
   std::array<std::shared_ptr<Media>,4> sources_;
 
@@ -511,6 +519,28 @@ private:
   std::uint64_t transitionSerialExpected_{};
   void tickAutomix();
   void endAutomix(const QString& reason);
+  bool ghostContextSafe() const;
+  bool ghostTransportSafe(const RealtimeEngineSnapshot&,int from) const;
+  bool ghostTrackPending(int id) const;
+  bool ghostFromUnchanged() const;
+  bool ghostCompatible(int from,int to,const RealtimeEngineSnapshot&) const;
+  bool ghostMayInstallTrack(int id,unsigned generation) const;
+  void ghostTrackLoaded(int id,unsigned generation,bool ok);
+  void ghostManualActivity();
+  void stopGhostMix(const QString& reason);
+  void setGhostStatus(const QString& status);
+  void tickGhostMix();
+  void chooseGhostTrack(int from,int to,const RealtimeEngineSnapshot&);
+  // Deliberately process-local, never saved or restored.
+  bool ghostEnabled_{},ghostChoosing_{},ghostInternalLoad_{},ghostTransition_{};
+  int ghostFrom_{-1},ghostLoadDeck_{-1};
+  unsigned ghostFromGeneration_{},ghostLoadGeneration_{};
+  quint64 ghostToken_{};
+  QString ghostStatus_{QStringLiteral("Ghost Mix off")},ghostFromPath_,ghostTargetPath_;
+  std::array<QString,2> ghostRetiredPath_{};
+  std::array<unsigned,2> ghostRetiredGeneration_{};
+  QSet<QString> ghostPlayed_;
+  QElapsedTimer ghostQuietClock_;
   bool concertMode_{false};
   bool stageView_{false};
   bool controlsLocked_{false};

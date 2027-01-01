@@ -413,6 +413,7 @@ StudioBackend::StudioBackend(QObject* parent)
   connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
     platformBackground_=state==Qt::ApplicationSuspended || state==Qt::ApplicationHidden;
     if (!platformBackground_) return;
+    if (ghostEnabled_) stopGhostMix(QStringLiteral("Ghost Mix off: application suspended"));
     // Media playback permission is not permission to capture in the background.
     pauseIndex_=true;
     if (audioSource_) { setEmergencyMicMute(true); enableMicrophone(false); }
@@ -601,6 +602,7 @@ void StudioBackend::stopOutput(const QString& reason) {
     enableMicrophone(false);
   }
   stopTransitionPreview();
+  if (ghostEnabled_) stopGhostMix(QStringLiteral("Ghost Mix off: audio stopped"));
   if (automix_) endAutomix(reason);
   stopAllSamples();
   for (int i=0;i<4;++i) {
@@ -681,6 +683,7 @@ void StudioBackend::refreshAudioDevices() {
 void StudioBackend::setConcertMode(bool on) {
   if (concertMode_ == on) return;
   // Switching DJ Mode <-> Concert Mode NEVER stops playback or recreates the audio device.
+  if (on && ghostEnabled_) stopGhostMix(QStringLiteral("Ghost Mix off: Concert Mode"));
   if (on && automix_) endAutomix("Concert Mode");
   if (on) {releaseTransportCues();for(int i=0;i<4;++i)submitControl({AudioControlOp::PadFxReset,i});}
   concertMode_ = on;
@@ -690,6 +693,7 @@ void StudioBackend::setConcertMode(bool on) {
 
 void StudioBackend::setStageView(bool on) {
   if (stageView_ == on) return;
+  if (on && ghostEnabled_) stopGhostMix(QStringLiteral("Ghost Mix off: Stage View"));
   if (on) {releaseTransportCues();for(int i=0;i<4;++i)submitControl({AudioControlOp::PadFxReset,i});}
   stageView_ = on;
   emit modeChanged();
@@ -697,12 +701,14 @@ void StudioBackend::setStageView(bool on) {
 
 void StudioBackend::setControlsLocked(bool on) {
   if (controlsLocked_ == on) return;
+  if (on && ghostEnabled_) stopGhostMix(QStringLiteral("Ghost Mix off: controls locked"));
   if (on) {releaseTransportCues();for(int i=0;i<4;++i)submitControl({AudioControlOp::PadFxReset,i});}
   controlsLocked_ = on;
   emit safetyChanged();
 }
 
 void StudioBackend::setSafeMode(bool on) {
+  if (on && ghostEnabled_) stopGhostMix(QStringLiteral("Ghost Mix off: Safe Mode"));
   engine_.setSafeMode(on);
   emit safetyChanged();
   emit concertUpdated();
@@ -724,7 +730,10 @@ void StudioBackend::setScreenValue(const QString& key, const QVariant& value) {
 
 void StudioBackend::setAutomix(bool on) {
   if (on) startDeckTransition();
-  else endAutomix("Manual control");
+  else {
+    if (ghostEnabled_) stopGhostMix(QStringLiteral("Ghost Mix off: manual control"));
+    endAutomix("Manual control");
+  }
 }
 
 void StudioBackend::setSplitCue(bool on) {
@@ -746,6 +755,7 @@ void StudioBackend::setCueMix(double v) {
 }
 
 void StudioBackend::setCurve(int idx) {
+  ghostManualActivity();
   if(automix_)endAutomix("Manual crossfader control");
   curveIdx_ = std::clamp(idx, 0, 2);
   const auto c = curveIdx_ == 0 ? CrossfaderCurve::Linear
@@ -892,6 +902,7 @@ bool StudioBackend::openTrack(int id, const QString& file) {
 bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitImport) {
   if (id<0 || id>=4 || linkClientRequested_ || link_.status().value("role") == QLatin1String("client")) return false;
   if (recoveryRestoring_ && !recoveryOpening_) cancelRecoveryRestore();
+  if (!ghostInternalLoad_ && !mixInternalLoad_) ghostManualActivity();
   QVariantMap previous;
   for (const auto& item:library_) {
     const auto row=item.toMap();
@@ -925,6 +936,7 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
   if (previewDeck_ == id) stopTransitionPreview();
   if (automix_ && !mixInternalLoad_ && id<2) endAutomix("Manual track load");
   auto gen=++generation_[id];
+  openTrackPendingGeneration_[id]=gen;
   pool_.start([this,id,file,requestedSource,resolved,displayName,safImport,discovered,usePrivateCopy,
                previous,librarySnapshot,gen]() mutable {
     // Superseded jobs must not allocate decoder windows or copy a document.
@@ -975,6 +987,8 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
     if (path.isEmpty()) {
       QMetaObject::invokeMethod(this,[this,id,gen,file,sourceUnavailable=discovered && sourceInfo.isEmpty(),importError] {
         if (gen!=generation_[id]) return;
+        openTrackPendingGeneration_[id]=0;
+        ghostTrackLoaded(id,gen,false);
         if (sourceUnavailable) {
           for (auto& item:library_) {
             auto row=item.toMap();
@@ -1007,9 +1021,32 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
     if (gen != generation_[id].load()) return;
     QMetaObject::invokeMethod(this,[this,id,src,gen,ok,analysis,path,catalogPath,displayName,safImport,
                                       requestedSource,sourceIdentity,sourceInfo,discovered] {
-      if (gen!=generation_[id] || linkClientRequested_ || link_.status().value("role") == QLatin1String("client")) return;
+      if (gen!=generation_[id]) return;
+      const bool ghostLoad=ghostLoadDeck_==id && ghostLoadGeneration_==gen;
+      openTrackPendingGeneration_[id]=0;
+      if (linkClientRequested_ || link_.status().value("role") == QLatin1String("client")) return;
+      if (!ghostMayInstallTrack(id,gen)) {ghostTrackLoaded(id,gen,false);return;}
+      if (!ok) ghostTrackLoaded(id,gen,false);
       if (!ok && mixLoading_==id) endAutomix("Queued track unavailable");
       if (!ok) { recoveryLoaded(id,gen,false); emit problem("Decode failed. Check file and local FFmpeg tools: "+path); return; }
+      transportCue(id,false,cuePressToken_[id]);
+      audioIo_.beginDeckChange();
+      // For an unattended load, validate the actual render-owned deck under
+      // the existing cold edit lease. A stale GUI snapshot is not permission
+      // to replace an audible deck, even just after a queued Play.
+      if (ghostLoad && (!ghostEnabled_ || ghostLoadDeck_!=id ||
+          ghostLoadGeneration_!=gen || generation_[id].load()!=gen ||
+          !ghostFromUnchanged() || audioIo_.hasPendingControls() ||
+          !ghostTransportSafe(RealtimeControlPlane::capture(engine_),ghostFrom_))) {
+        audioIo_.endDeckChange();
+        ghostTrackLoaded(id,gen,false);
+        return;
+      }
+      // The render fallback is never a detected BPM or a verified beat grid.
+      engine_.loadDeckBuffer(id,{}, {},hasKnownTempo(analysis)?analysis.bpm:120);
+      engine_.deck(id).stream=src.get();
+      auto old=std::exchange(sources_[id],src);
+      audioIo_.endDeckChange();
       auto& meta=deckMeta_[id];
       meta.path=catalogPath;
       meta.name=src->tags.value("title").toString().trimmed();
@@ -1022,13 +1059,6 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
       meta.tempoGeneration=gen;
       meta.key=QString::fromStdString(analysis.key);
       meta.cues.fill(-1);
-      transportCue(id,false,cuePressToken_[id]);
-      audioIo_.beginDeckChange();
-      // The render fallback is never a detected BPM or a verified beat grid.
-      engine_.loadDeckBuffer(id,{}, {},hasKnownTempo(analysis)?analysis.bpm:120);
-      engine_.deck(id).stream=src.get();
-      auto old=std::exchange(sources_[id],src);
-      audioIo_.endDeckChange();
       if (old) pool_.start([old]{});
       src->start();
       auto entry=src->tags;
@@ -1087,6 +1117,7 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
       maybeScheduleOverview(id);
       emit catalogChanged();
       if (mixLoading_==id) mixLoading_=-1;
+      ghostTrackLoaded(id,gen,true);
       recoveryLoaded(id,gen,true);
       emit loaded(id);
       emit changed();
@@ -1242,6 +1273,7 @@ bool StudioBackend::load(int deckIdx, const QUrl& url) {
 }
 
 bool StudioBackend::loadDemoTracks() {
+  ghostManualActivity();
   releaseTransportCues();
   const double sr = 48000.0;
   const double bpm = 124.0;
@@ -1632,10 +1664,12 @@ bool StudioBackend::submitControl(const AudioControlCommand& cmd) {
 }
 
 bool StudioBackend::submitManualControl(const AudioControlCommand& cmd) {
-  if(automix_ && cmd.deck>=0 && cmd.deck<4) {
+  if((automix_ || ghostEnabled_) && cmd.deck>=0 && cmd.deck<4) {
     const auto d=deckSnapshot(cmd.deck);
-    if(RealtimeControlPlane::takesOverTransition(cmd,d.playing,d.scratching,d.frames()))
-      endAutomix("Manual takeover");
+    if(RealtimeControlPlane::takesOverTransition(cmd,d.playing,d.scratching,d.frames())) {
+      ghostManualActivity();
+      if (automix_) endAutomix("Manual takeover");
+    }
   }
   return submitControl(cmd);
 }
@@ -1948,9 +1982,10 @@ void StudioBackend::perform(const QVariantMap& cmd) {
     const int id=cmd.value("id").toInt(&idOk),k=cmd.value("k").toInt(&slotOk);
     if(!idOk||!slotOk||id<0||id>=4||(k<0||k>7))return;
     const auto d=deckSnapshot(id);
-    if(k==7){submitControl({AudioControlOp::PadFx,id,7.,double(d.transportCueEpoch)});emit changed();return;}
+    if(k==7){ghostManualActivity();submitControl({AudioControlOp::PadFx,id,7.,double(d.transportCueEpoch)});emit changed();return;}
     const auto state=deckTransportState(id);
     if(!state.value("padFxStart").toBool())return;
+    ghostManualActivity();
     const double bpm=deckMeta_[id].smart.bpm;
     if(k==5) {
       if(!state.value("padFxHalfSpeed").toBool()){emit problem(QStringLiteral("Half Speed requires Key Lock off, known BPM and base speed at least 1×."));return;}
@@ -2124,8 +2159,9 @@ void StudioBackend::perform(const QVariantMap& cmd) {
   }
   else if(op=="pad" && k>=0 && k<8) {
     auto& cue=deckMeta_[id].cues[std::size_t(k)];
-    if(cue<0.){cue=d.playhead;saveCues(id);}else submitManualControl({AudioControlOp::SeekFrame,id,cue});
+    if(cue<0.){ghostManualActivity();cue=d.playhead;saveCues(id);}else submitManualControl({AudioControlOp::SeekFrame,id,cue});
   } else if(op=="clearCue" && k>=0 && k<8) {
+    ghostManualActivity();
     deckMeta_[id].cues[std::size_t(k)]=-1.;saveCues(id);
   } else if(op=="sampler") {
     if(!ensurePlatformAudioForPlayback())return;
@@ -2244,6 +2280,7 @@ void StudioBackend::linkStartDiscovery() { link_.startDiscovery(); }
 void StudioBackend::linkStopDiscovery() { link_.stopDiscovery(); }
 void StudioBackend::prepareForRemoteControl() {
   if (linkClientRequested_) return;
+  if (ghostEnabled_) stopGhostMix(QStringLiteral("Ghost Mix off: remote controller mode"));
   releaseTransportCues();
   // Entering controller mode explicitly ends any local performance. A phone
   // must never output a second master mix while it is controlling the PC.
@@ -2677,6 +2714,7 @@ bool StudioBackend::soundcheckSaveVenue(const QString& venueName) {
 }
 
 void StudioBackend::setSmartMode(int modeIdx) {
+  if (ghostEnabled_ && modeIdx!=2) stopGhostMix(QStringLiteral("Ghost Mix off: manual Smart mode"));
   if (automix_ && modeIdx!=2) endAutomix("Manual takeover");
   smart_.setMode(static_cast<SmartMode>(std::clamp(modeIdx, 0, 2)));
   emit changed();
@@ -2769,6 +2807,7 @@ bool StudioBackend::correctGrid(int id,double bpm,double offsetMs) {
       bpm<40 || bpm>260 || offsetMs<0 || offsetMs>60000/bpm || deckSnapshot(id).playing) return false;
   auto& meta=deckMeta_[id];
   if (meta.path.isEmpty() || !deckSnapshot(id).stream) return false;
+  ghostManualActivity();
   meta.smart=smart_.applyManualOverride(meta.path.toStdString(),bpm,"",offsetMs/1000);
   submitControl({AudioControlOp::Bpm,id,bpm});
   for (auto& row:library_) {
@@ -2791,6 +2830,7 @@ bool StudioBackend::halfBpm(int id) {
   const double cur = deckMeta_[id].smart.bpm;
   const double next = cur * 0.5;
   if (next < 40.0 || next > 260.0) return false;
+  ghostManualActivity();
   auto& meta = deckMeta_[id];
   submitControl({AudioControlOp::Bpm,id,next});
   meta.smart.bpm = static_cast<float>(next);
@@ -2819,6 +2859,7 @@ bool StudioBackend::doubleBpm(int id) {
   const double cur = deckMeta_[id].smart.bpm;
   const double next = cur * 2.0;
   if (next < 40.0 || next > 260.0) return false;
+  ghostManualActivity();
   auto& meta = deckMeta_[id];
   submitControl({AudioControlOp::Bpm,id,next});
   meta.smart.bpm = static_cast<float>(next);
@@ -2849,6 +2890,7 @@ bool StudioBackend::setDownbeatHere(int id) {
   const double beatSec = 60.0 / bpm;
   const double curSec = deckSnapshot(id).playhead / 48000.0;
   const double offsetSec = std::fmod(curSec, beatSec);
+  ghostManualActivity();
   meta.smart.beatOffsetSec = offsetSec;
   meta.smart.manualOverride = true;
   meta.smart.bpmConfidence = 1.0f;
@@ -2867,6 +2909,7 @@ bool StudioBackend::nudgeGrid(int id, double deltaMs) {
   const double bpm = meta.smart.bpm;
   const double beatSec = 60.0 / bpm;
   const double nextOff = std::fmod(std::fmod(meta.smart.beatOffsetSec + deltaMs / 1000.0, beatSec) + beatSec, beatSec);
+  ghostManualActivity();
   meta.smart.beatOffsetSec = nextOff;
   meta.smart.manualOverride = true;
   if (!meta.path.isEmpty()) {
@@ -2963,6 +3006,7 @@ bool StudioBackend::startTransitionPreview(int fromDeck, int toDeck) {
     return false;
   }
   // Only replace an existing preview after the new target passes every guard.
+  if (ghostEnabled_) stopGhostMix(QStringLiteral("Ghost Mix off: private preview"));
   if (previewDeck_ >= 0) stopTransitionPreview();
   previewDeck_ = toDeck;
   previewPrevPlaying_ = d.playing;

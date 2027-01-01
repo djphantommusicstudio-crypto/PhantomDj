@@ -202,6 +202,169 @@ private slots:
     QCOMPARE(studio.value(0),0.4);
   }
 
+  void testGhostMixOptInAndManualTakeover() {
+    auto storage=std::make_unique<djfila::StudioBackend>();auto& studio=*storage;
+    auto& e=studio.audioEngine();
+    QVERIFY(!studio.ghostMixEnabled());
+    std::vector<float> tone(48000*34,.12f); // deterministic synthetic signal
+    for (int d=0;d<2;++d) {
+      e.loadDeckBuffer(d,tone,tone,120.);
+      studio.deckMeta_[d].path=QStringLiteral("ghost-fixture-%1").arg(d);
+      auto& a=studio.deckMeta_[d].smart;
+      a.bpm=120.;a.bpmConfidence=1.;a.manualOverride=true;a.isVariableTempo=false;
+    }
+    studio.perform({{"id",4},{"op","level"},{"k",0},{"value",0.}});
+    studio.perform({{"id",0},{"op","play"},{"value",1.}});
+    e.deck(1).playhead=48000.;
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"),&studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine,&QQmlApplicationEngine::warnings,this,[&](const QList<QQmlError>& w){warnings.append(w);});
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath("AppRoot.qml")));
+    QVERIFY(!engine.rootObjects().isEmpty());
+    auto* window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());QVERIFY(window);
+    window->setProperty("splashVisible",false);window->resize(1280,800);window->show();
+    window->setProperty("activeWorkspace",4);
+    auto find=[](auto&& self,QQuickItem* root,const QString& name)->QQuickItem* {
+      if(!root)return nullptr;if(root->objectName()==name)return root;
+      for(auto* child:root->childItems())if(auto* found=self(self,child,name))return found;
+      return nullptr;
+    };
+    auto* arm=find(find,window->contentItem(),QStringLiteral("phantomGhostMixToggle"));QVERIFY(arm);
+    QTRY_VERIFY_WITH_TIMEOUT(arm->isVisible() && arm->isEnabled(),1500);
+    QTest::qWait(120);
+    const auto point=arm->mapToScene(arm->boundingRect().center()).toPoint();
+    QVERIFY(QRect(QPoint(),window->size()).contains(point));
+    QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,point);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.ghostMixEnabled(),1000);
+    // 11 bars left: no prep before the actual inactivity interval; a
+    // compatible preloaded standby is preserved at its exact cue.
+    e.deck(0).playhead=48000.*12.;
+    QTest::qWait(150);
+    QCOMPARE(studio.ghostFrom_,-1);QVERIFY(!studio.automix() && !e.deck(1).playing);
+    QTRY_COMPARE_WITH_TIMEOUT(studio.ghostFrom_,0,10000);
+    QVERIFY(!studio.ghostChoosing_ && studio.ghostLoadDeck_<0);
+    QCOMPARE(e.deck(1).playhead,48000.);
+    QVERIFY(!studio.automix() && !e.deck(1).playing);
+    window->setProperty("activeWorkspace",0);
+    auto* quick=find(find,window->contentItem(),QStringLiteral("phantomQuickAutomateButton"));QVERIFY(quick);
+    QTRY_COMPARE_WITH_TIMEOUT(quick->property("text").toString(),QStringLiteral("Ghost off"),1500);
+    // Enter the eight-bar transition window, keeping the manually set cue
+    // and unlike Key Lock states: never seek or claim mixed phase alignment.
+    e.deck(1).keyLock=true;e.deck(0).playhead=48000.*19.;
+    QTRY_VERIFY_WITH_TIMEOUT(studio.automix() && e.deck(1).playing,1500);
+    QCOMPARE(e.deck(1).playhead,48000.);
+    QCOMPARE(e.deck(1).rate,1.f);
+    QVERIFY(e.deck(1).keyLock && !e.deck(0).keyLock);
+    QCOMPARE(e.deck(0).playhead,48000.*19.);
+    studio.perform({{"id",4},{"op","level"},{"k",0},{"value",.35}});
+    QVERIFY(!studio.ghostMixEnabled() && !studio.automix());
+    QVERIFY(e.deckTransitionStatus()==djfila::AudioEngine::DeckTransitionStatus::Cancelled);
+    QVERIFY(e.deck(0).playing && e.deck(1).playing);
+    QCOMPARE(studio.value(0),.35);
+
+    // A new explicit arm is allowed; a completed automatic transition
+    // retires only its own outgoing deck and leaves the session armed.
+    studio.perform({{"id",1},{"op","play"},{"value",0.}});
+    studio.perform({{"id",4},{"op","level"},{"k",0},{"value",0.}});
+    e.deck(1).keyLock=false;e.deck(1).playhead=48000.;
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.transitionSettlePending_,1000);
+    QVERIFY(studio.setGhostMix(true));
+    QTRY_VERIFY_WITH_TIMEOUT(studio.automix(),10000);
+    float l[256]{},r[256]{};
+    djfila::EngineOutputs out{};out.masterL=l;out.masterR=r;
+    for(int k=0;k<3000 && e.deckTransitionStatus()==djfila::AudioEngine::DeckTransitionStatus::Running;++k)
+      e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.automix(),1500);
+    QVERIFY(!e.deck(0).playing && e.deck(1).playing && studio.ghostMixEnabled());
+    QCOMPARE(studio.ghostRetiredPath_[0],studio.deckMeta_[0].path);
+    QVERIFY(studio.ghostPlayed_.contains(studio.deckMeta_[0].path));
+    QVERIFY(studio.ghostPlayed_.contains(studio.deckMeta_[1].path));
+    QCOMPARE(studio.value(0),1.);
+    QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,
+        quick->mapToScene(quick->boundingRect().center()).toPoint());
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.ghostMixEnabled(),1000);
+    QVERIFY(e.deck(1).playing);
+    studio.setSafeMode(true);QVERIFY(!studio.setGhostMix(true));studio.setSafeMode(false);
+    studio.setControlsLocked(true);QVERIFY(!studio.setGhostMix(true));studio.setControlsLocked(false);
+    QVERIFY(studio.setGhostMix(true));studio.setConcertMode(true);
+    QVERIFY(!studio.ghostMixEnabled() && e.deck(1).playing);
+    studio.setConcertMode(false);
+    // No persisted opt-in, even if another backend is constructed while
+    // this session is armed (the second session must still start off).
+    QVERIFY(studio.setGhostMix(true));
+    auto fresh=std::make_unique<djfila::StudioBackend>();
+    QVERIFY(!fresh->ghostMixEnabled() && !fresh->automix());
+    QVERIFY2(warnings.isEmpty(),"Ghost Mix controls must not introduce QML warnings");
+  }
+
+  void testGhostMixAnalyzedLibraryAndSupersession() {
+    QTemporaryDir folder;QVERIFY(folder.isValid());
+    const auto missing=folder.filePath("a_missing.wav");
+    const auto candidate=folder.filePath("z_candidate.wav");
+    const auto outgoing=folder.filePath("q_outgoing.wav");
+    QCOMPARE(QProcess::execute("ffmpeg",{"-nostdin","-v","error","-f","lavfi","-i",
+      "sine=frequency=221:duration=40:sample_rate=48000",missing}),0);
+    QVERIFY(QFile::copy(missing,candidate));QVERIFY(QFile::copy(missing,outgoing));
+    auto storage=std::make_unique<djfila::StudioBackend>();auto& studio=*storage;
+    auto& e=studio.audioEngine();
+    QSignalSpy loaded(&studio,&djfila::StudioBackend::loaded);
+    for (const auto& path:{missing,candidate,outgoing}) {
+      const int before=loaded.count();
+      QVERIFY(studio.openTrack(0,path));
+      QTRY_VERIFY_WITH_TIMEOUT(loaded.count()>before,12000);
+      QVERIFY(studio.correctGrid(0,120.,0.));
+    }
+    // Freshness selection must reject a cached but now missing file.
+    QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(missing) || QFile::remove(missing),5000);
+    studio.perform({{"id",4},{"op","level"},{"k",0},{"value",0.}});
+    studio.perform({{"id",0},{"op","play"},{"value",1.}});
+    const auto activePath=studio.deckMeta_[0].path;
+    QVERIFY(studio.setGhostMix(true));
+    QTest::qWait(8150); // more than twelve bars: no preparation yet
+    QCOMPARE(studio.ghostFrom_,-1);
+    e.deck(0).playhead=48000.*19.;
+    studio.tickGhostMix();
+    QVERIFY(studio.ghostChoosing_);
+    // Race the queued analysis result with a real manual crossfader move.
+    studio.perform({{"id",4},{"op","level"},{"k",0},{"value",.1}});
+    QVERIFY(!studio.ghostMixEnabled());
+    QTest::qWait(350);
+    QCOMPARE(e.deck(1).frames(),std::size_t(0));QVERIFY(e.deck(0).playing);
+    QCOMPARE(studio.deckMeta_[0].path,activePath);
+    // Re-arm and let the verified candidate load without starting playback.
+    QVERIFY(studio.setGhostMix(true));
+    QTRY_VERIFY_WITH_TIMEOUT(e.deck(1).frames()>0,20000);
+    QCOMPARE(studio.deckMeta_[1].path,QFileInfo(candidate).canonicalFilePath());
+    QVERIFY(studio.ghostMixEnabled() && !studio.automix() && !e.deck(1).playing);
+    QCOMPARE(studio.deckMeta_[0].path,activePath);
+    studio.perform({{"id",1},{"op","tempo"},{"value",1.01}});
+    QVERIFY(!studio.ghostMixEnabled() && e.deck(0).playing && !e.deck(1).playing);
+
+    // Empty standby with only previously played/missing entries must not
+    // repeat a song or choose an arbitrary unknown track. Seed the played set
+    // as a completed earlier Ghost transition would (tested above).
+    const auto played=studio.deckMeta_[1].path;
+    ++studio.generation_[1];studio.deckMeta_[1].path.clear();e.loadDeckBuffer(1,{},{});
+    QVERIFY(studio.setGhostMix(true));
+    studio.ghostPlayed_.insert(played);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.ghostMixEnabled(),16000);
+    QVERIFY(studio.ghostMixStatus().contains(QStringLiteral("no compatible")));
+    QVERIFY(e.deck(0).playing && !e.deck(1).playing);
+    // Unknown outgoing BPM is never interpreted as the render fallback 120.
+    studio.deckMeta_[0].smart.bpm=0.;studio.deckMeta_[0].smart.bpmConfidence=0.;
+    studio.deckMeta_[0].smart.manualOverride=false;
+    QVERIFY(studio.setGhostMix(true));studio.tickGhostMix();
+    QVERIFY(studio.ghostMixStatus().contains(QStringLiteral("reliable BPM")));
+    QVERIFY(!studio.automix() && !e.deck(1).playing);
+    // End-of-track while still waiting cannot trigger a late unsolicited Play.
+    studio.perform({{"id",0},{"op","play"},{"value",0.}});
+    studio.tickGhostMix();
+    QVERIFY(!e.deck(0).playing && !e.deck(1).playing && !studio.automix());
+    studio.setGhostMix(false);
+  }
+
   void testAutomateManualControlPolicy() {
     auto storage=std::make_unique<djfila::StudioBackend>();auto& studio=*storage;
     auto& e=studio.audioEngine();
