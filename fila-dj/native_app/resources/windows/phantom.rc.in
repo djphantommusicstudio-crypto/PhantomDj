@@ -1,10 +1,10 @@
 #include <winver.h>
 
-IDI_ICON1 ICON DISCARDABLE "phantom.ico"
+IDI_ICON1 ICON DISCARDABLE "@PHANTOM_WINDOWS_ICON_PATH@"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,7,0,109
- PRODUCTVERSION 0,7,0,109
+ FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,@PHANTOM_WINDOWS_RC_BUILD@
+ PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,@PHANTOM_WINDOWS_RC_BUILD@
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -17,11 +17,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "PHANTOM Audio"
             VALUE "FileDescription",  "PHANTOM — Command the Sound (Native DJ Workstation)"
-            VALUE "FileVersion",      "0.7.0.109"
+            VALUE "FileVersion",      "@PROJECT_VERSION@.@PHANTOM_BUILD_NUMBER@"
             VALUE "InternalName",     "PHANTOM"
             VALUE "OriginalFilename", "PHANTOM.exe"
             VALUE "ProductName",      "PHANTOM"
-            VALUE "ProductVersion",   "0.7.0"
+            VALUE "ProductVersion",   "@PHANTOM_BUILD_ID@"
+            VALUE "Comments",         "Source commit @PHANTOM_SOURCE_COMMIT@"
         END
     END
     BLOCK "VarFileInfo"
