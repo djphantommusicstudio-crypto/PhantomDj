@@ -203,6 +203,45 @@ public:
     }
   }
 
+  enum class MatchFailure { None, Unloaded, UnknownTempo, UnsafeTransport, RateRange };
+  struct MatchPlan {
+    MatchFailure failure{MatchFailure::None};
+    float rate{};
+    double frame{};
+    bool phase{};
+  };
+  // Shared by the UI admission screen and render owner. The latter always
+  // recalculates from the actual transport after earlier queued commands.
+  template<class Target,class Source>
+  static MatchPlan planMatch(const Target& d,const Source& p,double sourceOffset,double targetOffset) noexcept {
+    MatchPlan out;
+    if (!d.frames() || !p.frames()) {out.failure=MatchFailure::Unloaded;return out;}
+    if (!std::isfinite(d.bpm)||!std::isfinite(p.bpm)||d.bpm<20||p.bpm<20||
+        !std::isfinite(sourceOffset)||!std::isfinite(targetOffset)||
+        !std::isfinite(d.playhead)||!std::isfinite(p.playhead)) {
+      out.failure=MatchFailure::UnknownTempo;return out;
+    }
+    if (d.reverse||p.reverse||d.scratching||p.scratching||d.loopEnabled||p.loopEnabled||
+        d.cuePreviewOnly||p.cuePreviewOnly) {out.failure=MatchFailure::UnsafeTransport;return out;}
+    const double rate=double(p.bpm)*p.rate/d.bpm;
+    if (!std::isfinite(rate)||rate<0.5||rate>2.) {out.failure=MatchFailure::RateRange;return out;}
+    out.rate=float(rate);
+    out.frame=d.playhead;
+    // Mixed Key Lock introduces different measured output delay. Do not
+    // claim phase alignment or seek on a guessed compensation.
+    if (d.keyLock!=p.keyLock) return out;
+    const double srcPeriod=48000.*60./p.bpm,dstPeriod=48000.*60./d.bpm;
+    const double phase=std::fmod(std::fmod(p.playhead-sourceOffset*48000.,srcPeriod)+srcPeriod,srcPeriod)/srcPeriod;
+    const double anchor=targetOffset*48000.+phase*dstPeriod;
+    const double first=std::ceil(-anchor/dstPeriod);
+    const double last=std::floor((double(d.frames())-2.-anchor)/dstPeriod);
+    if (!std::isfinite(anchor)||first>last) return out; // no in-track alignment
+    const double nearest=std::clamp(std::round((d.playhead-anchor)/dstPeriod),first,last);
+    const double frame=anchor+nearest*dstPeriod;
+    if (!std::isfinite(frame)||frame<0.||frame>double(d.frames())-2.) return out;
+    out.frame=frame;out.phase=true;return out;
+  }
+
   void apply(AudioEngine& e,const AudioControlCommand& c) noexcept {
     if (!valid(c)) return;
     switch(c.op) {
@@ -220,6 +259,7 @@ public:
     default: break;
     }
     auto& d=e.deck(c.deck);
+    if (c.op==AudioControlOp::Match && planMatch(d,e.deck(std::size_t(c.deck^1)),c.a,c.b).failure!=MatchFailure::None) return;
     if(takesOverTransition(c,d.playing,d.scratching,d.frames())) e.cancelDeckTransition();
     auto seek=[&](double frame) noexcept {
       d.playhead=std::clamp(frame,0.,double(d.frames()?d.frames()-1:0));
@@ -256,18 +296,12 @@ public:
     case AudioControlOp::Reverse:if(d.reverse!=c.flag&&d.keyLock)d.keyShifter.reset();d.reverse=c.flag;break;
     case AudioControlOp::Pfl:d.pfl=c.flag;break;
     case AudioControlOp::Match:{
-      auto partner=std::size_t(c.deck^1);
-      const auto& p=e.deck(partner);
-      e.syncDeckBpm(c.deck,partner);
-      if (p.frames() && d.frames() && p.bpm>20 && d.bpm>20) {
-        const double pBeat=60./p.bpm,dBeat=60./d.bpm;
-        const double pSec=p.playhead/48000.-c.a,dSec=d.playhead/48000.-c.b;
-        const auto phase=[](double t,double beat){return std::fmod(std::fmod(t,beat)+beat,beat)/beat;};
-        double diff=phase(pSec,pBeat)-phase(dSec,dBeat);
-        if(diff>0.5) diff-=1;
-        if(diff< -0.5) diff+=1;
-        seek(d.playhead+diff*dBeat*48000.);
-      }break;}
+      const auto plan=planMatch(d,e.deck(std::size_t(c.deck^1)),c.a,c.b);
+      if (plan.failure==MatchFailure::None) {
+        d.rate=plan.rate;
+        if(plan.phase)seek(plan.frame);
+      }
+      break;}
     case AudioControlOp::LoopSet:e.setDeckLoop(c.deck,c.a,std::min(c.b,double(d.frames())),c.flag);break;
     case AudioControlOp::Scratch:{
       const bool wasScratching=d.scratching;

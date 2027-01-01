@@ -331,7 +331,20 @@ Rectangle {
     }
     function deckMediaFor(i){ return deckMedia[i] || emptyMedia }
     function isSynced(i){ return Number(deckTrack(i).syncState || 0) >= 2 }
-    function syncLabel(i){ const st=Number(deckTrack(i).syncState||0); return st===3 ? "PHRASE" : st===2 ? "BEAT" : st===1 ? "BPM" : "SYNC" }
+    function syncLabel(i){ const st=Number(deckTrack(i).syncState||0); return st===3 ? "SYNC\nPHRASE" : st===2 ? "SYNC\nBEAT" : st===1 ? "SYNC\nBPM" : "SYNC" }
+    function syncDescription(i) {
+        if (studio.controlsLocked) return "Unlock controls to sync."
+        for (const k of [i, 1 - i]) {
+            const t = deckTrack(k), name = "Deck " + (k === 0 ? "A" : "B")
+            if (!t.count) return name + " needs a loaded track."
+            if (!(Number(t.bpm) > 0)) {
+                if (t.bpmPending || t.bpmState === "pending") return name + " BPM is analyzing."
+                if (t.bpmState === "queued") return name + " BPM analysis is queued."
+                return name + " BPM is unknown. Set BPM in Smart."
+            }
+        }
+        return "Match Deck " + (i === 0 ? "A to B" : "B to A") + "."
+    }
     function camelotCode(key){
         if(!key) return ""
         let minor = key.endsWith("m")
@@ -859,10 +872,13 @@ Rectangle {
                 // Inner Camelot + Key + Duration Badge
                 Column {
                     id: keyBox
+                    width: Math.min(Math.max(keyBadgeRow.implicitWidth, bpmBadge.implicitWidth), Math.max(0, parent.width - artTile.width - 36))
+                    clip: true
                     x: d.rightSide ? 0 : parent.width - width
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 1
                     Row {
+                        id: keyBadgeRow
                         spacing: 3
                         layoutDirection: d.rightSide ? Qt.LeftToRight : Qt.RightToLeft
                         Rectangle {
@@ -883,17 +899,21 @@ Rectangle {
                         }
                     }
                     Text {
+                        id: bpmBadge
                         anchors.right: d.rightSide ? undefined : parent.right
                         objectName: "phantomDeckBpm" + d.index
                         text: liveView.deckBpmText(d.track)
-                        color: d.ink; font.bold: true; font.pixelSize: 10; font.family: "monospace"
+                        width: Math.min(implicitWidth, keyBox.width)
+                        color: d.ink; font.bold: true; font.pixelSize: liveView.portrait ? 11 : 12; font.family: "monospace"
+                        elide: Text.ElideRight
                     }
                 }
 
                 // Track Name & Original BPM
                 Column {
+                    objectName: "phantomDeckTitleRegion" + d.index
                     x: d.rightSide ? keyBox.width + 6 : artTile.width + 6
-                    width: Math.max(40, parent.width - artTile.width - keyBox.width - 12)
+                    width: Math.max(0, parent.width - artTile.width - keyBox.width - 12)
                     anchors.verticalCenter: parent.verticalCenter
                     Text {
                         width: parent.width
@@ -1043,10 +1063,15 @@ Rectangle {
                     }
                     Key {
                         width: liveView.portrait ? (parent.width - 9) / 4 : Math.round((parent.width - 15) * 0.20); height: parent.height; rad: height/2
+                        objectName: "phantomDeckSync" + d.index
                         text: liveView.syncLabel(d.index)
-                        tint: liveView.isSynced(d.index) ? liveView.th.syncActive : d.ink
+                        tint: liveView.isSynced(d.index) ? liveView.th.syncActive : ((d.track.bpm > 0 && liveView.deckTrack(1 - d.index).bpm > 0) ? d.ink : liveView.th.textMuted)
                         highlighted: liveView.isSynced(d.index)
-                        enabled: d.track.count > 0 && d.track.bpm > 0 && !!liveView.deckTrack(1 - d.index).bpm
+                        enabled: liveView.deckAllowed(d.index) && !studio.controlsLocked
+                        Accessible.name: "Sync Deck " + (d.index === 0 ? "A" : "B")
+                        Accessible.description: liveView.syncDescription(d.index)
+                        ToolTip.visible: hovered
+                        ToolTip.text: liveView.syncDescription(d.index)
                         onClicked: d.cmd("match")
                     }
                     Key {

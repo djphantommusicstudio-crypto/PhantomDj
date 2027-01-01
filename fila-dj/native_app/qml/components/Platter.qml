@@ -244,6 +244,7 @@ Item {
                 // Primary compact BPM readout
                 Text {
                     anchors.horizontalCenter: parent.horizontalCenter
+                    objectName: "phantomPlatterBpm" + root.deckIndex
                     text: root.bpmText
                     color: root.labelText
                     font.pixelSize: Math.max(11, Math.round(centerLabel.width * 0.255))
@@ -253,7 +254,7 @@ Item {
                 Text {
                     visible: centerLabel.width >= 86
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: root.info && root.info.bpmState === "queued" ? "QUEUED" : root.info && (root.info.bpmState === "pending" || root.info.bpmPending) ? "ANALYZING" : "BPM"
+                    text: root.info && root.info.bpmState === "queued" ? "QUEUED" : root.info && (root.info.bpmState === "pending" || root.info.bpmPending) ? "ANALYZING" : root.info && root.info.count > 0 && !(root.info.bpm > 0) ? "UNKNOWN" : "BPM"
                     color: root.labelMuted
                     font.pixelSize: Math.max(6, Math.round(centerLabel.width * 0.095))
                     font.bold: true

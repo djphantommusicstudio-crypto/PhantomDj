@@ -980,6 +980,7 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
       meta.smart=analysis;
       meta.tempoRefinementPending=false;
       meta.tempoRefinementDone=false;
+      meta.tempoRefinementCursor=0;
       meta.tempoGeneration=gen;
       meta.key=QString::fromStdString(analysis.key);
       meta.cues.fill(-1);
@@ -1089,30 +1090,34 @@ void StudioBackend::maybeScheduleTempoRefinement(int id) {
   if (frames<=Media::chunk) { meta.tempoRefinementDone=true;return; }
   const auto path=meta.path; // stable catalog identity, not decoder snapshot path
   const auto opening=meta.smart;
+  const unsigned cursor=meta.tempoRefinementCursor;
   meta.tempoRefinementPending=true;
   // Bounded separate decoder windows on the existing single low-priority
   // index worker. The playing source's requested slot is never changed.
-  indexer_.start([this,id,gen,path,opening,frames,source] {
+  indexer_.start([this,id,gen,path,opening,frames,source,cursor] {
     if (generation_[id].load()!=gen) return;
     SmartAnalysisResult result;
     bool valid=smart_.loadCached(opening.trackId,opening.signature,result,true) && hasKnownTempo(result);
     bool interrupted=false;
+    unsigned next=cursor;
     if (!valid) {
       std::vector<TempoEstimate> estimates;
       const size_t window=std::min<size_t>(12*48000,frames);
       const size_t latest=frames-window;
       const std::array<size_t,3> starts{std::min(Media::chunk,latest),latest/2,latest-latest/4};
-      std::vector<size_t> visited;
-      for (const auto start:starts) {
+      for (unsigned idx=cursor;idx<starts.size();++idx) {
+        const auto start=starts[idx];
         if (generation_[id].load()!=gen) return;
         if (pauseIndex_) { interrupted=true;break; }
-        if (std::find(visited.begin(),visited.end(),start)!=visited.end()) continue;
-        visited.push_back(start);
+        if (std::find(starts.begin(),starts.begin()+idx,start)!=starts.begin()+idx) {
+          next=idx+1;continue;
+        }
         std::vector<float> l,r;
         if (!Media::readTempoWindow(source->path,start,window,l,r,pauseIndex_)) {
           if (pauseIndex_) { interrupted=true;break; }
-          continue;
+          next=idx+1;continue;
         }
+        next=idx+1;
         const auto estimate=SmartEngine::estimateTempo(l,r,48000.,double(start)/48000.);
         if (estimate.bpm>0. && estimate.confidence>=0.55) estimates.push_back(estimate);
       }
@@ -1134,15 +1139,17 @@ void StudioBackend::maybeScheduleTempoRefinement(int id) {
         if (!valid) valid=smart_.loadCached(opening.trackId,opening.signature,result,true) && hasKnownTempo(result);
       }
     }
-    QMetaObject::invokeMethod(this,[this,id,gen,path,result,valid,interrupted] {
+    QMetaObject::invokeMethod(this,[this,id,gen,path,result,valid,interrupted,next] {
       if (generation_[id].load()!=gen || deckMeta_[id].path!=path) return;
       auto& current=deckMeta_[id];
       current.tempoRefinementPending=false;
       current.tempoRefinementDone=!interrupted;
+      current.tempoRefinementCursor=next;
       if (current.smart.manualOverride || hasKnownTempo(current.smart)) return;
       if (valid && hasKnownTempo(result)) {
         if (!submitControl({AudioControlOp::Bpm,id,result.bpm})) {
           current.tempoRefinementDone=false;
+          current.tempoRefinementCursor=0; // allow rediscovery after a rejected control
           return;
         }
         current.smart=result;
@@ -1160,7 +1167,7 @@ void StudioBackend::maybeScheduleTempoRefinement(int id) {
       }
       emit changed();
     },Qt::QueuedConnection);
-  });
+  },1); // tempo metadata needed for Sync outranks optional overview/index
 }
 
 bool StudioBackend::load(int deckIdx, const QUrl& url) {
@@ -1747,7 +1754,11 @@ QVariantMap StudioBackend::deckMediaMeta(int deckIdx) const {
 }
 
 void StudioBackend::perform(const QVariantMap& cmd) {
-  if (controlsLocked_) return;
+  if (controlsLocked_) {
+    if (cmd.value(QStringLiteral("op")).toString()==QLatin1String("match"))
+      emit problem(QStringLiteral("Sync is unavailable while controls are locked."));
+    return;
+  }
   if (recoveryRestoring_) cancelRecoveryRestore();
   const int id = cmd.value(QStringLiteral("id")).toInt();
   const QString op = cmd.value(QStringLiteral("op")).toString();
@@ -1842,9 +1853,40 @@ void StudioBackend::perform(const QVariantMap& cmd) {
   else if(op=="reverse")submitManualControl({AudioControlOp::Reverse,id,0,0,0,0,v>=0.5});
   else if(op=="pfl")submitManualControl({AudioControlOp::Pfl,id,0,0,0,0,v>=0.5});
   else if(op=="match") {
-    if (hasKnownTempo(deckMeta_[id].smart) && hasKnownTempo(deckMeta_[id^1].smart))
-      submitManualControl({AudioControlOp::Match,id,deckMeta_[id^1].smart.beatOffsetSec,deckMeta_[id].smart.beatOffsetSec});
-    else emit problem(QStringLiteral("Both decks need a detected or confirmed BPM before Sync."));
+    const int partner=id^1;
+    const auto p=deckSnapshot(partner);
+    for (const int deck:{id,partner}) {
+      const auto current=deck==id?d:p;
+      if (!current.frames()) {
+        emit problem(QStringLiteral("Load a track on Deck %1 before Sync.").arg(QChar('A'+deck)));return;
+      }
+      if (!hasKnownTempo(deckMeta_[deck].smart)) {
+        const auto state=deckTempoState(deck,current.frames());
+        if (state==QLatin1String("pending"))
+          emit problem(QStringLiteral("Deck %1 BPM is analyzing. Try Sync when analysis finishes.").arg(QChar('A'+deck)));
+        else if (state==QLatin1String("queued"))
+          emit problem(QStringLiteral("Deck %1 BPM is queued. Try Sync when analysis finishes.").arg(QChar('A'+deck)));
+        else emit problem(QStringLiteral("Deck %1 BPM is unknown. Confirm its grid in Smart before Sync.").arg(QChar('A'+deck)));
+        return;
+      }
+    }
+    const double srcOffset=deckMeta_[partner].smart.beatOffsetSec;
+    const double dstOffset=deckMeta_[id].smart.beatOffsetSec;
+    const auto plan=RealtimeControlPlane::planMatch(d,p,srcOffset,dstOffset);
+    using Failure=RealtimeControlPlane::MatchFailure;
+    if (plan.failure==Failure::UnsafeTransport) {
+      emit problem(QStringLiteral("Exit reverse, scratch, loop or private preview before Sync."));return;
+    }
+    if (plan.failure==Failure::RateRange) {
+      emit problem(QStringLiteral("Sync tempo is outside the supported 0.5–2.0x range."));return;
+    }
+    if (plan.failure!=Failure::None) {
+      emit problem(QStringLiteral("Sync is unavailable until both decks have valid loaded grids."));return;
+    }
+    if (submitManualControl({AudioControlOp::Match,id,srcOffset,dstOffset}) && !plan.phase)
+      emit problem(d.keyLock!=p.keyLock
+        ? QStringLiteral("Tempo matched only: mixed Key Lock has different output latency. Beat phase was not changed.")
+        : QStringLiteral("Tempo matched only: no valid in-track beat alignment."));
   } else if(op=="loop") {
     auto loop=d;
     if(loop.loopEnabled)loop.loopEnabled=false;
@@ -2625,6 +2667,11 @@ QVariantMap StudioBackend::deckSyncState(int deckIdx) const {
   const double bpmDelta = std::abs(effD - effP);
   m["bpmDelta"] = bpmDelta;
   if (bpmDelta > 0.15) return m;
+  const auto plan=RealtimeControlPlane::planMatch(d,p,deckMeta_[partner].smart.beatOffsetSec,
+                                                   deckMeta_[deckIdx].smart.beatOffsetSec);
+  if (plan.failure!=RealtimeControlPlane::MatchFailure::None || !plan.phase) {
+    m["state"]=1;m["label"]=QStringLiteral("Tempo");return m;
+  }
 
   // Tempo is matched; now verify actual beat & 8-bar phrase phase from authoritative audio playheads.
   const double beatSec = 60.0 / effP;
@@ -2888,4 +2935,5 @@ QVariantMap StudioBackend::hardwareCapsMap() const {
 }
 
 } // namespace djfila
+
 

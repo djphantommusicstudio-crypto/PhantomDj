@@ -578,7 +578,9 @@ bool SmartEngine::refineCachedTempo(const SmartAnalysisResult& opening,
   const char* sql="UPDATE smart_analysis SET bpm=?,bpm_conf=?,beat_offset=?,tempo_var=? "
       "WHERE track_id=? AND signature=? AND cache_version=? AND manual_override=0 "
       "AND (bpm<=0 OR bpm_conf<0.38);";
-  if (sqlite3_prepare_v2(db_,sql,-1,&st,nullptr)!=SQLITE_OK) return false;
+  // Failure to persist is not a failure to measure. The GUI still verifies
+  // the source generation and manual state before using an in-memory result.
+  if (sqlite3_prepare_v2(db_,sql,-1,&st,nullptr)!=SQLITE_OK) return true;
   sqlite3_bind_double(st,1,refined.bpm);
   sqlite3_bind_double(st,2,refined.bpmConfidence);
   sqlite3_bind_double(st,3,refined.beatOffsetSec);
@@ -586,11 +588,27 @@ bool SmartEngine::refineCachedTempo(const SmartAnalysisResult& opening,
   sqlite3_bind_text(st,5,opening.trackId.c_str(),-1,SQLITE_TRANSIENT);
   sqlite3_bind_text(st,6,opening.signature.c_str(),-1,SQLITE_TRANSIENT);
   sqlite3_bind_int(st,7,kSmartCacheVersion);
-  const bool changed=sqlite3_step(st)==SQLITE_DONE && sqlite3_changes(db_)>0;
+  const int status=sqlite3_step(st);
+  const bool changed=status==SQLITE_DONE && sqlite3_changes(db_)>0;
   sqlite3_finalize(st);
-  // A parallel deck may have just refined the same record. The caller can
-  // read the updated cache, but must not overwrite a manual grid.
-  return changed;
+  if (changed) return true;
+  // Distinguish a known competing record from missing/failed cache storage.
+  // Never create or overwrite cache data on the fallback path.
+  const char* lookup="SELECT signature,manual_override,bpm,bpm_conf FROM smart_analysis WHERE track_id=?;";
+  if (sqlite3_prepare_v2(db_,lookup,-1,&st,nullptr)!=SQLITE_OK) return true;
+  sqlite3_bind_text(st,1,opening.trackId.c_str(),-1,SQLITE_TRANSIENT);
+  bool conflict=false;
+  if (sqlite3_step(st)==SQLITE_ROW) {
+    const auto* signature=reinterpret_cast<const char*>(sqlite3_column_text(st,0));
+    const double bpm=sqlite3_column_double(st,2), confidence=sqlite3_column_double(st,3);
+    conflict=opening.signature!=(signature?signature:"") || sqlite3_column_int(st,1)!=0 ||
+      (std::isfinite(bpm) && bpm>=40. && bpm<=260. && confidence>=0.38);
+  }
+  sqlite3_finalize(st);
+  // Existing known/manual result wins and can be loaded by the caller.
+  // An unavailable store, missing row, or failed auto-cache update cannot
+  // suppress a credible estimate for the still-current playback source.
+  return !conflict;
 }
 
 void SmartEngine::analyzeAsync(
@@ -743,3 +761,4 @@ TransitionPlan SmartEngine::planTransition(const SmartAnalysisResult& fromTrack,
 }
 
 } // namespace djfila
+

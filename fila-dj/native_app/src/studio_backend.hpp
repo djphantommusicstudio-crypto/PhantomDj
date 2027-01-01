@@ -393,6 +393,7 @@ private:
     std::array<double, 8> cues{-1, -1, -1, -1, -1, -1, -1, -1};
     SmartAnalysisResult smart;
     bool tempoRefinementPending{},tempoRefinementDone{};
+    unsigned tempoRefinementCursor{};
     unsigned tempoGeneration{};
     quint64 mediaRevision{};
   };
@@ -516,4 +517,5 @@ private:
 };
 
 } // namespace djfila
+
 

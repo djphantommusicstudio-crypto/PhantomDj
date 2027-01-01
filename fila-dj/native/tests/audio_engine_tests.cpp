@@ -169,6 +169,12 @@ void testTempoCoalescingAndOrdering() {
   while(plane.hasPending()) plane.drain(e);
   assert(plane.rejected()==0 && e.deck(0).playing && e.deck(1).playing);
   assert(std::abs(e.deck(0).rate-float(.5+(2047%150)*.01))<1e-5f);
+  // Active loop Sync is explicitly refused; keep the long-running stress loops
+  // but temporarily disable them for the independent FIFO Match barrier.
+  const float loopRate=e.deck(1).rate;
+  plane.apply(e,{AudioControlOp::Match,1,0.,0.});
+  assert(e.deck(1).rate==loopRate);
+  for(int i=0;i<2;++i)e.setDeckLoop(i,0,47998,false);
   // Match must see the earlier tempo; the subsequent rate must not replace a
   // command across the Match barrier.
   assert(plane.submit({AudioControlOp::Rate,0,1.2}));
@@ -176,6 +182,7 @@ void testTempoCoalescingAndOrdering() {
   assert(plane.submit({AudioControlOp::Rate,0,.8}));
   plane.drain(e);
   assert(std::abs(e.deck(0).rate-.8f)<1e-5f && std::abs(e.deck(1).rate-1.2f)<1e-5f);
+  for(int i=0;i<2;++i)e.setDeckLoop(i,0,47998,true);
   std::vector<float> l(256),r(256);
   std::atomic_bool finished{};
   std::atomic_int faults{};
@@ -586,6 +593,26 @@ void testOpeningTempoRefinement() {
   assert(!smart.refineCachedTempo(opening,estimate,refined)); // manual override wins
   reload=smart.analyzeSync(silence,silence,sr,"later","Long intro","preview8-a",false,40.);
   assert(reload.manualOverride && reload.bpm==125.);
+  // A valid decoded estimate is useful even if the opening cache row failed
+  // to persist. Do not revive obsolete/signature-conflicting or manual rows.
+  const auto missingPath=(std::filesystem::temp_directory_path()/("phantom-tempo-cache-missing-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".sqlite")).string();
+  {
+    SmartEngine persistent(missingPath);
+    const auto missing=persistent.analyzeSync(silence,silence,sr,"missing","Missing","preview8-m",false,40.);
+    sqlite3* db=nullptr;
+    assert(sqlite3_open(missingPath.c_str(),&db)==SQLITE_OK);
+    assert(sqlite3_exec(db,"DELETE FROM smart_analysis WHERE track_id='missing';",nullptr,nullptr,nullptr)==SQLITE_OK);
+    assert(sqlite3_close(db)==SQLITE_OK);
+    assert(persistent.refineCachedTempo(missing,estimate,refined) && hasKnownTempo(refined));
+    SmartAnalysisResult notPersisted;
+    assert(!persistent.loadCached(missing.trackId,missing.signature,notPersisted,true));
+    const auto replacement=persistent.analyzeSync(silence,silence,sr,"missing","Replacement","preview8-new",false,40.);
+    assert(!persistent.refineCachedTempo(missing,estimate,refined));
+    persistent.applyManualOverride("missing",111.,"",.02);
+    assert(!persistent.refineCachedTempo(replacement,estimate,refined));
+    assert(persistent.loadCached("missing","preview8-new",notPersisted,true) && notPersisted.bpm==111.);
+  }
+  std::filesystem::remove(missingPath);
   const auto true120=makePulse(120.,8.);
   auto known=smart.analyzeSync(true120,true120,sr,"true120","Known","preview8-c",false,20.);
   assert(hasKnownTempo(known) && std::abs(known.bpm-120.)<1.);
@@ -1308,7 +1335,89 @@ void testAutomateControlPolicy() {
   std::cout<<"[AUTOMATE] monitoring, manual takeover and C/D safety policy OK\n";
 }
 
+void testSyncValidGridAndAudibleTiming() {
+  auto pulse=[](double bpm,double offset) {
+    std::vector<float> x(48000*20);
+    const double period=48000.*60./bpm;
+    for(double start=offset;start+512<x.size();start+=period) {
+      const size_t j=std::llround(start);
+      for(size_t k=0;k<256;++k)x[j+k]=.7f*std::sin(3.141592653589793*k/256.);
+    }
+    return x;
+  };
+  using Failure=RealtimeControlPlane::MatchFailure;
+  for(int target=0;target<2;++target) {
+    for(int mode=0;mode<4;++mode) for(bool beginning:{false,true}) {
+      auto storage=std::make_unique<AudioEngine>();auto& e=*storage;
+      e.prepare(48000,256);e.setSafeMode(true);e.setMasterGain(1);e.setCrossfader(.5f,CrossfaderCurve::Linear);
+      const double bpm[2]={100.,124.},off[2]={2400.,4800.};
+      auto a=pulse(bpm[0],off[0]),b=pulse(bpm[1],off[1]);std::vector<float> zero(a.size());
+      e.loadDeckBuffer(0,a,zero,bpm[0]);e.loadDeckBuffer(1,zero,b,bpm[1]);
+      for(int i=0;i<2;++i){e.deck(i).volume.reset(1);e.deck(i).trim.reset(1);e.deck(i).playing=true;e.deck(i).keyLock=(mode>>i)&1;}
+      const int src=target^1;
+      auto& p=e.deck(src);auto& d=e.deck(target);
+      p.rate=1.05f;p.playhead=off[src]+(4.+(beginning?.75:.25))*48000*60./bpm[src];
+      d.playhead=beginning?0.:off[target]+5.61*48000*60./bpm[target];
+      const double prior=d.playhead;
+      const auto plan=RealtimeControlPlane::planMatch(d,p,off[src]/48000.,off[target]/48000.);
+      assert(plan.failure==Failure::None);
+      RealtimeControlPlane controls;
+      controls.apply(e,{AudioControlOp::Match,target,off[src]/48000.,off[target]/48000.});
+      assert(std::abs(d.bpm*d.rate-p.bpm*p.rate)<.001f);
+      if(d.keyLock!=p.keyLock) {
+        assert(!plan.phase && d.playhead==prior); // explicitly tempo only
+        continue;
+      }
+      assert(plan.phase && d.playhead>=0. && d.playhead<=double(d.frames())-2.);
+      std::vector<float> l(256),r(256);EngineOutputs output{};output.masterL=l.data();output.masterR=r.data();
+      std::vector<int> peaks[2];int previous[2]={-10000,-10000};
+      for(int block=0;block<650;++block) {
+        e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,output,256);
+        for(int ch=0;ch<2;++ch)for(int k=0;k<256;++k) {
+          const int frame=block*256+k;const float v=ch?r[k]:l[k];
+          if(std::abs(v)>.04f && frame-previous[ch]>2000) {
+            previous[ch]=frame;if(frame>10000)peaks[ch].push_back(frame);
+          }
+        }
+      }
+      assert(peaks[0].size()>=4 && peaks[1].size()>=4);
+      int paired=0;
+      for(int i:peaks[0]) {
+        // Ignore an incomplete final period at the end of the recording.
+        if(i>650*256-20000)continue;
+        int nearest=1000000;for(int j:peaks[1])nearest=std::min(nearest,std::abs(i-j));
+        assert(nearest< (mode==3?480:48)); ++paired;
+      }
+      assert(paired>=3);
+    }
+  }
+  auto storage=std::make_unique<AudioEngine>();auto& e=*storage;e.prepare(48000,256);
+  std::vector<float> x(96000,.2f);e.loadDeckBuffer(0,x,x,100);e.loadDeckBuffer(1,x,x,124);
+  auto& d=e.deck(0);auto& p=e.deck(1);d.playhead=95990.;p.playhead=6000.;p.rate=1.f;
+  auto plan=RealtimeControlPlane::planMatch(d,p,0.,0.);
+  assert(plan.phase && plan.frame<=double(d.frames())-2. && plan.frame>=0.);
+  RealtimeControlPlane controls;
+  controls.apply(e,{AudioControlOp::Match,0,0.,0.});
+  assert(!d.playing && !p.playing && std::abs(d.bpm*d.rate-p.bpm*p.rate)<.001f);
+  assert(d.playhead==plan.frame); // Paused decks are valid sync targets/sources.
+  d.playhead=95990.;d.rate=1.f;
+  const double initial=d.playhead;const float initialRate=d.rate;
+  auto refuse=[&](Failure reason) {
+    assert(RealtimeControlPlane::planMatch(d,p,0.,0.).failure==reason);
+    controls.apply(e,{AudioControlOp::Match,0,0.,0.});
+    assert(d.playhead==initial && d.rate==initialRate);
+  };
+  p.reverse=true;refuse(Failure::UnsafeTransport);p.reverse=false;
+  p.scratching=true;refuse(Failure::UnsafeTransport);p.scratching=false;
+  p.loopEnabled=true;refuse(Failure::UnsafeTransport);p.loopEnabled=false;
+  p.cuePreviewOnly=true;refuse(Failure::UnsafeTransport);p.cuePreviewOnly=false;
+  p.bpm=0;refuse(Failure::UnknownTempo);p.bpm=250;
+  refuse(Failure::RateRange);
+  std::cout<<"[SYNC] Valid in-track alignment, audible bidirectional phase and safe refusal/tempo-only policy passed\\n";
+}
+
 int main(int argc,char** argv) {
+  testSyncValidGridAndAudibleTiming();
   testSingleDeckTransition();
   testAutomateControlPolicy();
   if(argc==2 && std::string_view(argv[1])=="--stability-only") {
@@ -1339,4 +1448,5 @@ int main(int argc,char** argv) {
   std::cout << "ALL PHASE 7 NATIVE C++20 AUDIO, SMART, SOUNDCHECK & STRESS TESTS PASSED.\n";
   return 0;
 }
+
 

@@ -850,8 +850,29 @@ private slots:
     auto* bpmA=findVisual(findVisual,win->contentItem(),QStringLiteral("phantomDeckBpm0"));
     auto* bpmB=findVisual(findVisual,win->contentItem(),QStringLiteral("phantomDeckBpm1"));
     QVERIFY(bpmA&&bpmB);
+    auto* syncA=findVisual(findVisual,win->contentItem(),QStringLiteral("phantomDeckSync0"));
+    auto* syncB=findVisual(findVisual,win->contentItem(),QStringLiteral("phantomDeckSync1"));
+    QVERIFY(syncA&&syncB);
+    auto* touch=QTest::createTouchDevice();
+    auto tap=[&](QQuickItem* item) {
+      const QPoint p=item->mapToScene(QPointF(item->width()/2.,item->height()/2.)).toPoint();
+      QTest::touchEvent(win,touch).press(0,p,win);
+      QTest::touchEvent(win,touch).release(0,p,win);
+    };
     QTRY_COMPARE_WITH_TIMEOUT(bpmA->property("text").toString(),QStringLiteral("Analyzing…"),1500);
     QTRY_COMPARE_WITH_TIMEOUT(bpmB->property("text").toString(),QStringLiteral("BPM unknown"),1500);
+    QSignalSpy syncProblem(&studio,&djfila::StudioBackend::problem);
+    for (int i=0;i<2;++i) {
+      auto* button=i==0?syncA:syncB;
+      QVERIFY(button->isVisible() && button->isEnabled());
+      const auto oldRate=studio.deckTransportState(i).value("speed").toDouble();
+      const int previous=syncProblem.count();
+      tap(button);
+      QTRY_VERIFY_WITH_TIMEOUT(syncProblem.count()>previous,1500);
+      QVERIFY(syncProblem.last().at(0).toString().contains(i==0?"Deck A BPM is analyzing":"Deck B BPM is unknown"));
+      QCOMPARE(studio.deckTransportState(i).value("speed").toDouble(),oldRate);
+      QCOMPARE(studio.deckSyncState(i).value("state").toInt(),0);
+    }
     QVERIFY(!studio.halfBpm(0));
     studio.perform({{"id",0},{"op","loop"},{"k",4}});
     QVERIFY(!studio.state(0).value("loop").toBool());
@@ -900,9 +921,100 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(bpmB->property("text").toString().endsWith(" BPM") &&
       std::abs(bpmB->property("text").toString().section(' ',0,0).toDouble()-128.)<1.,2000);
     auto* live=findVisual(findVisual,win->contentItem(),QStringLiteral("phantomOriginalLive"));QVERIFY(live);
+    const auto effective=[&](int d) {
+      const auto st=studio.deckTransportState(d);
+      return st.value("bpm").toDouble()*st.value("speed").toDouble();
+    };
+    struct SyncIoGuard {
+      djfila::EngineAudioIoDevice& io;
+      ~SyncIoGuard() { io.setRealtimeActive(false); io.stopStream(); }
+    } syncIoGuard{io};
+    for (bool playing : {false,true}) {
+      if (playing) {
+        io.startStream(256,2,48000,djfila::DevicePcm::Int16,2048);
+        io.setRealtimeActive(true);
+        studio.perform({{"id",0},{"op","play"},{"value",1}});
+        studio.perform({{"id",1},{"op","play"},{"value",1}});
+        QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
+      }
+      QVERIFY(studio.deckTransportState(0).value("playing").toBool()==playing);
+      QVERIFY(studio.deckTransportState(1).value("playing").toBool()==playing);
+      for (const QSize size : {QSize(390,844),QSize(844,390),QSize(1200,780)}) {
+        win->resize(size);QTest::qWait(100);
+        for (int i=0;i<2;++i) {
+          const auto suffix=QString::number(i);
+          auto* title=findVisual(findVisual,live,QStringLiteral("phantomDeckTitleRegion")+suffix);
+          auto* platterBpm=findVisual(findVisual,live,QStringLiteral("phantomPlatterBpm")+suffix);
+          auto* header=i==0?bpmA:bpmB;
+          auto* button=i==0?syncA:syncB;
+          QVERIFY(title&&platterBpm&&header->isVisible()&&platterBpm->isVisible()&&button->isVisible()&&button->isEnabled());
+          QVERIFY(header->width()+0.5>=header->implicitWidth());
+          const double titleLeft=title->mapToScene(QPointF()).x();
+          const double bpmLeft=header->mapToScene(QPointF()).x();
+          QVERIFY(titleLeft+title->width()<=bpmLeft+0.5 || bpmLeft+header->width()<=titleLeft+0.5);
+          studio.perform({{"id",i},{"op","tempo"},{"value",0.94}});
+          if (playing) QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
+          QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.deckTransportState(i).value("speed").toDouble()-.94)<.001,1500);
+          tap(button);
+          if (playing) QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
+          QTRY_VERIFY_WITH_TIMEOUT(std::abs(effective(i)-effective(1-i))<.15,1500);
+          QTRY_VERIFY_WITH_TIMEOUT(studio.deckSyncState(i).value("state").toInt()>=1,1500);
+          QTRY_VERIFY_WITH_TIMEOUT(std::abs(header->property("text").toString().section(' ',0,0).toDouble()-effective(i))<.11,1500);
+          QTRY_VERIFY_WITH_TIMEOUT(std::abs(platterBpm->property("text").toString().toDouble()-effective(i))<.11,1500);
+          if (playing) {
+            const auto partnerBefore=studio.deckTransportState(1-i).value("frame").toLongLong();
+            QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
+            QVERIFY(studio.deckTransportState(1-i).value("frame").toLongLong()>partnerBefore);
+            QVERIFY(studio.deckTransportState(i).value("playing").toBool());
+          }
+        }
+      }
+    }
+    io.setRealtimeActive(false);io.stopStream();
+    studio.perform({{"id",0},{"op","play"},{"value",0}});
+    studio.perform({{"id",1},{"op","play"},{"value",0}});
     QVariant label;QVariant unscanned=QVariantMap{{"name","Metadata only"}};
     QVERIFY(QMetaObject::invokeMethod(live,"libraryBpmText",Q_RETURN_ARG(QVariant,label),Q_ARG(QVariant,unscanned)));
     QCOMPARE(label.toString(),QStringLiteral("BPM not analyzed"));
+
+    // Exercise the actual load/refinement/display path with no cache row.
+    // The fresh fixture carries rhythm only in a later window.
+    auto cacheMissing=writeFile("cache-missing128.wav",30,128.,11.);
+    QVERIFY(!cacheMissing.isEmpty());
+    auto gate=std::make_shared<QSemaphore>();
+    studio.indexer_.start([gate]{gate->acquire();},2);
+    Unblock releaseCache{gate};
+    QVERIFY(studio.openTrack(0,cacheMissing));
+    QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),6,15000);
+    QVERIFY(studio.state(0).value("bpmPending").toBool());
+    sqlite3_stmt* deleteRow=nullptr;
+    QCOMPARE(sqlite3_prepare_v2(studio.catalog_,"DELETE FROM smart_analysis WHERE track_id=?;",-1,&deleteRow,nullptr),SQLITE_OK);
+    sqlite3_bind_text(deleteRow,1,studio.deckMeta_[0].smart.trackId.c_str(),-1,SQLITE_TRANSIENT);
+    QCOMPARE(sqlite3_step(deleteRow),SQLITE_DONE);
+    QCOMPARE(sqlite3_changes(studio.catalog_),1);
+    sqlite3_finalize(deleteRow);
+    // Repeated safety pauses reject work but leave the track queued, never
+    // mark it unknown or enqueue duplicate refinements. A later foreground
+    // idle interval runs the same load/refinement entry point to completion.
+    studio.setConcertMode(true);
+    releaseCache.release();
+    QTRY_COMPARE_WITH_TIMEOUT(studio.deckTransportState(0).value("bpmState").toString(),QString("queued"),10000);
+    QCOMPARE(studio.deckMeta_[0].tempoRefinementCursor,0U);
+    auto retryGate=std::make_shared<QSemaphore>();
+    studio.indexer_.start([retryGate]{retryGate->acquire();},2);
+    Unblock releaseRetry{retryGate};
+    studio.setConcertMode(false);
+    QTRY_COMPARE_WITH_TIMEOUT(studio.deckTransportState(0).value("bpmState").toString(),QString("pending"),10000);
+    studio.setConcertMode(true);
+    releaseRetry.release();
+    QTRY_COMPARE_WITH_TIMEOUT(studio.deckTransportState(0).value("bpmState").toString(),QString("queued"),10000);
+    QCOMPARE(studio.deckMeta_[0].tempoRefinementCursor,0U);
+    studio.setConcertMode(false);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("bpmKnown").toBool(),15000);
+    QVERIFY(std::abs(studio.state(0).value("bpm").toDouble()-128.)<1.);
+    QTRY_VERIFY_WITH_TIMEOUT(bpmA->property("text").toString().endsWith(" BPM"),2000);
+    // Both BPMs are now available to the separate Sync command tests.
+    QVERIFY(studio.state(1).value("bpmKnown").toBool());
   }
 
   void testMusicDiscoveryRescanCancelAndDirectLoad() {
@@ -3619,4 +3731,5 @@ private slots:
 
 QTEST_MAIN(DjFilaQtIntegrationTests)
 #include "qt_integration_tests.moc"
+
 
