@@ -448,6 +448,7 @@ ScrollView {
                     spacing: 6
 
                     Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "HOST MUSIC LIBRARY (AUTHORIZED REMOTE BROWSE)"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
+                    Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "Track transfers temporarily unavailable. Browse and load to host decks remain available."; color: root.tok("textSecondary", "#A0B4CA") }
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 8
