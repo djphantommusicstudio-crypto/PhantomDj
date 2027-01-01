@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   PHANTOM — Reproducible Local Windows 10/11 x64 Native Release Build, Test & Packaging Script.
 .DESCRIPTION
@@ -21,7 +21,10 @@ param(
   [string]$QtDir = $env:QT6_WIN_DIR,
   [string]$VcpkgRoot = $env:VCPKG_ROOT,
   [string]$InnoSetup = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-  [switch]$SkipTests
+  [int]$BuildNumber = 0,
+  [string]$SourceCommit = $env:PHANTOM_SOURCE_COMMIT,
+  [switch]$SkipTests,
+  [switch]$RequireInstaller
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,7 +33,33 @@ $BuildDir = Join-Path $Root "build\native_app_windows_x64"
 $StageDir = Join-Path $Root "build\windows-stage\PHANTOM"
 $DistDir = Join-Path $Root "dist"
 
-Write-Host "=== 1. Preflight Toolchain Verification (Windows x64) ===" -ForegroundColor Cyan
+$VersionMatch = [regex]::Match((Get-Content (Join-Path $Root 'native_app\CMakeLists.txt') -Raw), 'project\(djfila_studio VERSION ([0-9.]+)')
+if (-not $VersionMatch.Success) { throw "Unable to identify PHANTOM source version from native_app/CMakeLists.txt" }
+$Version = $VersionMatch.Groups[1].Value
+
+if ($BuildNumber -le 0) {
+  if ($env:PHANTOM_BUILD_NUMBER -and ($env:PHANTOM_BUILD_NUMBER -match '^[1-9][0-9]*$')) {
+    $BuildNumber = [int]$env:PHANTOM_BUILD_NUMBER
+  } elseif ($env:GITHUB_RUN_NUMBER -and ($env:GITHUB_RUN_NUMBER -match '^[0-9]+$')) {
+    $BuildNumber = 109 + [int]$env:GITHUB_RUN_NUMBER
+  } else {
+    $BuildNumber = 109
+  }
+}
+
+if (-not $SourceCommit) { $SourceCommit = $env:GITHUB_SHA }
+if (-not $SourceCommit -and (Get-Command git -ErrorAction SilentlyContinue)) {
+  $SourceCommit = (& git -C $Root rev-parse HEAD 2>$null)
+  if ($LASTEXITCODE -ne 0) { $SourceCommit = $null }
+}
+if (-not $SourceCommit) { $SourceCommit = "unknown" }
+$SourceCommit = $SourceCommit.Trim().ToLowerInvariant()
+$ShortCommit = if ($SourceCommit.Length -ge 12) { $SourceCommit.Substring(0, 12) } else { $SourceCommit }
+$BuildId = "$Version+$BuildNumber.g$ShortCommit"
+$RefName = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } elseif (Get-Command git -ErrorAction SilentlyContinue) { (& git -C $Root rev-parse --abbrev-ref HEAD 2>$null) } else { "local" }
+$RunId = if ($env:GITHUB_RUN_ID) { $env:GITHUB_RUN_ID } else { "local" }
+
+Write-Host "=== 1. Preflight Toolchain Verification (Windows x64 · $BuildId) ===" -ForegroundColor Cyan
 if (-not [Environment]::Is64BitOperatingSystem) { throw "Windows x64 host required." }
 if (-not $QtDir -or -not (Test-Path (Join-Path $QtDir "bin\windeployqt.exe"))) {
   throw "Set -QtDir or QT6_WIN_DIR to Qt 6.8.x msvc2022_64 (missing bin\windeployqt.exe)."
@@ -39,6 +68,9 @@ foreach ($tool in @("cl", "cmake", "ninja")) {
   if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
     throw "Required tool '$tool' not found in PATH. Run from VS 2022 x64 Native Tools Prompt."
   }
+}
+if ($RequireInstaller -and -not (Test-Path $InnoSetup)) {
+  throw "Inno Setup 6 (ISCC.exe) is required (-RequireInstaller) but was not found at '$InnoSetup'."
 }
 
 $LocalVcpkgInstalled = Join-Path $Root "build\vcpkg_installed\x64-windows"
@@ -63,6 +95,8 @@ $PrefixPath = if ($VcpkgInstalled -and (Test-Path $VcpkgInstalled)) { "$QtDir;$V
   -DCMAKE_BUILD_TYPE=Release `
   "-DCMAKE_PREFIX_PATH=$PrefixPath" `
   -DDJFILA_LIBAV=ON `
+  "-DPHANTOM_BUILD_NUMBER=$BuildNumber" `
+  "-DPHANTOM_SOURCE_COMMIT=$SourceCommit" `
   @ToolchainArgs
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
 
@@ -113,7 +147,6 @@ if (-not (Test-Path (Join-Path $StagePlatforms "qoffscreen.dll"))) {
   throw "Failed to stage qoffscreen.dll for clean startup verification."
 }
 
-
 # Bundle OpenSSL 3, SQLite3 & FFmpeg x64 DLLs from vcpkg/build dir so clean Windows PCs need zero dev tools
 if ($VcpkgInstalled -and (Test-Path (Join-Path $VcpkgInstalled "bin"))) {
   Get-ChildItem (Join-Path $VcpkgInstalled "bin\*.dll") | Copy-Item -Destination $StageDir -Force
@@ -128,8 +161,16 @@ Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $PortableZip -
 $SetupExe = Join-Path $DistDir "PHANTOM-Setup-x64.exe"
 if (Test-Path $SetupExe) { Remove-Item -Force $SetupExe }
 if (Test-Path $InnoSetup) {
-  & $InnoSetup (Join-Path $Root "scripts\windows\phantom-setup.iss")
+  & $InnoSetup `
+    "/DMyAppVersion=$Version" `
+    "/DMyAppBuild=$BuildNumber" `
+    "/DMyAppCommit=$ShortCommit" `
+    "/DMyAppBuildId=$BuildId" `
+    (Join-Path $Root "scripts\windows\phantom-setup.iss")
   if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
+  if (-not (Test-Path $SetupExe)) { throw "Inno Setup succeeded but did not produce $SetupExe." }
+} elseif ($RequireInstaller) {
+  throw "Inno Setup 6 (ISCC.exe) missing at '$InnoSetup'."
 } else {
   Write-Warning "Inno Setup 6 (ISCC.exe) not found at '$InnoSetup' — Portable ZIP built, Setup EXE skipped."
 }
@@ -141,7 +182,8 @@ foreach ($file in @($SetupExe, $PortableZip)) {
   if (Test-Path $file) {
     $h = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()
     $fi = Get-Item $file
-    $HashLines += "$h  dist/$($fi.Name)"
+    # Use bare filenames matching sha256sum -c inside the artifact directory (consistent with Android).
+    $HashLines += "$h  $($fi.Name)"
     $Artifacts += [ordered]@{
       file = $fi.Name
       bytes = $fi.Length
@@ -150,23 +192,24 @@ foreach ($file in @($SetupExe, $PortableZip)) {
   }
 }
 $HashLines | Set-Content -Encoding ascii (Join-Path $DistDir "PHANTOM-Windows-x64.sha256")
-$SourceCommit = $env:GITHUB_SHA
-if (-not $SourceCommit -and (Get-Command git -ErrorAction SilentlyContinue)) {
-  $SourceCommit = & git -C $Root rev-parse HEAD 2>$null
-  if ($LASTEXITCODE -ne 0) { $SourceCommit = $null }
-}
-$VersionMatch = [regex]::Match((Get-Content (Join-Path $Root 'native_app\CMakeLists.txt') -Raw), 'project\(djfila_studio VERSION ([0-9.]+)')
-if (-not $VersionMatch.Success) { throw "Unable to identify PHANTOM source version" }
 ([ordered]@{
   name = "PHANTOM"
   tagline = "Command the Sound."
-  version = $VersionMatch.Groups[1].Value
-  sourceCommit = $SourceCommit
-  build = 109
-  automatedTests = $(if ($SkipTests) { "not-run-in-package-script" } else { "passed" })
-  startupVerification = "pending"
-  hardwareVerified = $false
   platform = "windows-x64"
+  version = $Version
+  build = $BuildNumber
+  buildNumber = $BuildNumber
+  buildId = $BuildId
+  sourceCommit = $SourceCommit
+  shortCommit = $ShortCommit
+  refName = $RefName
+  runId = $RunId
+  installerAppId = "{8D6B2A14-4C9E-4B18-9F52-7B01A5C4D109}"
+  automatedTests = $(if ($SkipTests) { "pending" } else { "passed" })
+  startupVerification = "pending"
+  packageAcceptanceChecks = "pending"
+  releaseCandidateVerified = $false
+  hardwareVerified = $false
   builtAtUtc = (Get-Date).ToUniversalTime().ToString("o")
   artifacts = $Artifacts
 } | ConvertTo-Json -Depth 4) | Set-Content -Encoding utf8 (Join-Path $DistDir "PHANTOM-Windows-x64.json")
@@ -234,5 +277,5 @@ try {
   if (Test-Path $Stderr) { Get-Content $Stderr -Tail 40 }
 }
 
-Write-Host "DONE. Verified Windows x64 artifacts in ${DistDir}:" -ForegroundColor Green
+Write-Host "DONE. Staged Windows x64 artifacts in ${DistDir} ($BuildId):" -ForegroundColor Green
 $HashLines | ForEach-Object { Write-Host "  $_" }

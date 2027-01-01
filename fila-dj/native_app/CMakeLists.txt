@@ -192,23 +192,73 @@ target_compile_definitions(djfila_backend PUBLIC
 qt_add_executable(djfila_studio MANUAL_FINALIZATION
   src/main.cpp
 )
+# Unified build identity across Windows and Android (single version source: PROJECT_VERSION).
+set(PHANTOM_BUILD_NUMBER "" CACHE STRING "Monotonic numeric PHANTOM build identifier")
+set(PHANTOM_SOURCE_COMMIT "" CACHE STRING "Exact Git source commit SHA for build metadata")
+if(ANDROID AND DEFINED PHANTOM_ANDROID_VERSION_CODE AND NOT "${PHANTOM_ANDROID_VERSION_CODE}" STREQUAL "" AND "${PHANTOM_BUILD_NUMBER}" STREQUAL "")
+  set(PHANTOM_BUILD_NUMBER "${PHANTOM_ANDROID_VERSION_CODE}")
+endif()
+if("${PHANTOM_BUILD_NUMBER}" STREQUAL "")
+  set(PHANTOM_BUILD_NUMBER "109")
+endif()
+if(NOT PHANTOM_BUILD_NUMBER MATCHES "^[0-9]+$")
+  message(FATAL_ERROR "PHANTOM_BUILD_NUMBER must be a non-negative integer, got: ${PHANTOM_BUILD_NUMBER}")
+endif()
+if("${PHANTOM_SOURCE_COMMIT}" STREQUAL "")
+  find_package(Git QUIET)
+  if(GIT_FOUND)
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse HEAD
+      OUTPUT_VARIABLE _phantom_git_sha
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+      RESULT_VARIABLE _phantom_git_rc
+    )
+    if(_phantom_git_rc EQUAL 0 AND _phantom_git_sha MATCHES "^[0-9a-fA-F]{40}$")
+      string(TOLOWER "${_phantom_git_sha}" PHANTOM_SOURCE_COMMIT)
+    endif()
+  endif()
+endif()
+if("${PHANTOM_SOURCE_COMMIT}" STREQUAL "")
+  set(PHANTOM_SOURCE_COMMIT "unknown")
+  set(PHANTOM_SHORT_COMMIT "unknown")
+else()
+  string(TOLOWER "${PHANTOM_SOURCE_COMMIT}" PHANTOM_SOURCE_COMMIT)
+  string(LENGTH "${PHANTOM_SOURCE_COMMIT}" _phantom_commit_len)
+  if(_phantom_commit_len GREATER 12)
+    string(SUBSTRING "${PHANTOM_SOURCE_COMMIT}" 0 12 PHANTOM_SHORT_COMMIT)
+  else()
+    set(PHANTOM_SHORT_COMMIT "${PHANTOM_SOURCE_COMMIT}")
+  endif()
+endif()
+set(PHANTOM_BUILD_ID "${PROJECT_VERSION}+${PHANTOM_BUILD_NUMBER}.g${PHANTOM_SHORT_COMMIT}")
+target_compile_definitions(djfila_backend PRIVATE PHANTOM_RECOVERY_BUILD_CODE=${PHANTOM_BUILD_NUMBER})
+
 if(WIN32)
-  target_sources(djfila_studio PRIVATE resources/windows/phantom.rc)
+  # Windows VS_VERSION_INFO 16-bit integer components must fit in 0..65535.
+  math(EXPR PHANTOM_WINDOWS_RC_BUILD "${PHANTOM_BUILD_NUMBER} % 65536")
+  set(PHANTOM_WINDOWS_ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/resources/windows/phantom.ico")
+  configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/windows/phantom.rc.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/phantom.rc"
+    @ONLY
+  )
+  target_sources(djfila_studio PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/phantom.rc")
   set_target_properties(djfila_studio PROPERTIES
     OUTPUT_NAME "PHANTOM"
     WIN32_EXECUTABLE TRUE
   )
 endif()
 if(ANDROID)
-  set(PHANTOM_ANDROID_VERSION_CODE 109 CACHE STRING "Android package version code")
-  target_compile_definitions(djfila_backend PRIVATE PHANTOM_RECOVERY_BUILD_CODE=${PHANTOM_ANDROID_VERSION_CODE})
+  set(PHANTOM_ANDROID_VERSION_CODE "${PHANTOM_BUILD_NUMBER}" CACHE STRING "Android package version code")
+  set(PHANTOM_ANDROID_VERSION_NAME "${PHANTOM_BUILD_ID}" CACHE STRING "Android package version name")
   set_target_properties(djfila_studio PROPERTIES
     QT_ANDROID_PACKAGE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/android"
     QT_ANDROID_MIN_SDK_VERSION 28
     QT_ANDROID_TARGET_SDK_VERSION 35
     QT_ANDROID_ABIS "arm64-v8a"
     QT_ANDROID_VERSION_CODE "${PHANTOM_ANDROID_VERSION_CODE}"
-    QT_ANDROID_VERSION_NAME "${PROJECT_VERSION}"
+    QT_ANDROID_VERSION_NAME "${PHANTOM_ANDROID_VERSION_NAME}"
   )
   # Bundle cross-compiled Android arm64-v8a shared libraries (never host Linux libs)
   set(PHANTOM_ANDROID_EXTRA_LIBS "")

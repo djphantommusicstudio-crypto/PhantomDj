@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   PHANTOM DJ — Configure & Build Native Windows x64 Application (MSVC 2022 + Ninja + Qt 6.8).
 .EXAMPLE
@@ -11,6 +11,8 @@ param(
   [string]$Config = "Release",
   [string]$QtDir = $env:QT6_WIN_DIR,
   [string]$VcpkgRoot = $env:VCPKG_ROOT,
+  [int]$BuildNumber = 0,
+  [string]$SourceCommit = $env:PHANTOM_SOURCE_COMMIT,
   [switch]$Clean
 )
 
@@ -26,6 +28,23 @@ if ($Clean -and (Test-Path $BuildDir)) {
   Remove-Item -Recurse -Force $BuildDir
 }
 
+if ($BuildNumber -le 0) {
+  if ($env:PHANTOM_BUILD_NUMBER -and ($env:PHANTOM_BUILD_NUMBER -match '^[1-9][0-9]*$')) {
+    $BuildNumber = [int]$env:PHANTOM_BUILD_NUMBER
+  } elseif ($env:GITHUB_RUN_NUMBER -and ($env:GITHUB_RUN_NUMBER -match '^[0-9]+$')) {
+    $BuildNumber = 109 + [int]$env:GITHUB_RUN_NUMBER
+  } else {
+    $BuildNumber = 109
+  }
+}
+if (-not $SourceCommit) { $SourceCommit = $env:GITHUB_SHA }
+if (-not $SourceCommit -and (Get-Command git -ErrorAction SilentlyContinue)) {
+  $SourceCommit = (& git -C $Root rev-parse HEAD 2>$null)
+  if ($LASTEXITCODE -ne 0) { $SourceCommit = $null }
+}
+if (-not $SourceCommit) { $SourceCommit = "unknown" }
+$SourceCommit = $SourceCommit.Trim().ToLowerInvariant()
+
 $VcpkgInstalledLocal = Join-Path $Root "build\vcpkg_installed\x64-windows"
 $VcpkgInstalledGlobal = if ($VcpkgRoot) { Join-Path $VcpkgRoot "installed\x64-windows" } else { "" }
 $VcpkgInstalled = if (Test-Path $VcpkgInstalledLocal) { $VcpkgInstalledLocal } elseif ($VcpkgInstalledGlobal -and (Test-Path $VcpkgInstalledGlobal)) { $VcpkgInstalledGlobal } else { "" }
@@ -40,11 +59,13 @@ if ($VcpkgRoot -and (Test-Path (Join-Path $VcpkgRoot "scripts\buildsystems\vcpkg
   }
 }
 
-Write-Host "=== Configuring PHANTOM ($Config, Windows x64, MSVC + Ninja) ===" -ForegroundColor Cyan
+Write-Host "=== Configuring PHANTOM ($Config, Windows x64, Build $BuildNumber, MSVC + Ninja) ===" -ForegroundColor Cyan
 & cmake -S (Join-Path $Root "native_app") -B $BuildDir -G Ninja `
   "-DCMAKE_BUILD_TYPE=$Config" `
   "-DCMAKE_PREFIX_PATH=$PrefixPath" `
   -DDJFILA_LIBAV=ON `
+  "-DPHANTOM_BUILD_NUMBER=$BuildNumber" `
+  "-DPHANTOM_SOURCE_COMMIT=$SourceCommit" `
   @ToolchainArgs
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
 

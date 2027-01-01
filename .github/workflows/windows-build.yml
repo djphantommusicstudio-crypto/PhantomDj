@@ -3,7 +3,7 @@ name: PHANTOM Windows Build
 on:
   workflow_dispatch:
   push:
-    branches: [main, compatibility-stabilization, audio-engine-stability, stability-integration, crash-recovery, android-tempo-anr, android-touch-mixer-redesign, bpm-analysis-stability, automate-deck-transition, local-music-discovery, android-anr-diagnostics, android-anr-async-recovery, android-background-playback, phantom-link-host-continuity, automate-control-safety, library-performance-stability, ui-performance-audit, bpm-display-audit, recording-lifecycle-stability, recording-drain-correctness, midi-profile-android-compatibility, phantom-link-transfer-safety, release-readiness-ui, bpm-sync-reliability]
+    branches: [main, compatibility-stabilization, audio-engine-stability, stability-integration, crash-recovery, android-tempo-anr, android-touch-mixer-redesign, bpm-analysis-stability, automate-deck-transition, local-music-discovery, android-anr-diagnostics, android-anr-async-recovery, android-background-playback, phantom-link-host-continuity, automate-control-safety, library-performance-stability, ui-performance-audit, bpm-display-audit, recording-lifecycle-stability, recording-drain-correctness, midi-profile-android-compatibility, phantom-link-transfer-safety, release-readiness-ui, bpm-sync-reliability, release-packaging-reliability]
     paths:
       - "fila-dj/**"
       - ".github/workflows/windows-build.yml"
@@ -26,12 +26,39 @@ jobs:
         with:
           arch: amd64
 
+      - name: Verify release packaging invariants
+        shell: pwsh
+        run: |
+          python fila-dj/scripts/verify-release-packaging.py --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python fila-dj/scripts/verify-release-packaging.py --repo-root . --check-static
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Set Windows build identity
+        shell: pwsh
+        run: |
+          $versionMatch = [regex]::Match((Get-Content "fila-dj\native_app\CMakeLists.txt" -Raw), 'project\(djfila_studio VERSION ([0-9.]+)')
+          if (-not $versionMatch.Success) { throw "Unable to read PHANTOM version from native_app/CMakeLists.txt" }
+          $version = $versionMatch.Groups[1].Value
+          $buildNumber = 109 + [int]$env:GITHUB_RUN_NUMBER
+          $commit = $env:GITHUB_SHA.Trim().ToLowerInvariant()
+          $shortCommit = $commit.Substring(0, 12)
+          $buildId = "$version+$buildNumber.g$shortCommit"
+          @(
+            "PHANTOM_VERSION=$version"
+            "PHANTOM_BUILD_NUMBER=$buildNumber"
+            "PHANTOM_SOURCE_COMMIT=$commit"
+            "PHANTOM_SHORT_COMMIT=$shortCommit"
+            "PHANTOM_BUILD_ID=$buildId"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Windows build identity: $buildId (commit $commit)"
+
       - name: Install Qt 6.8.3 for MSVC
         shell: pwsh
         run: |
           python -m pip install --upgrade aqtinstall
           python -m aqt install-qt windows desktop 6.8.3 win64_msvc2022_64 --outputdir "$env:RUNNER_TEMP\Qt" -m qtmultimedia
-          "QT6_WIN_DIR=$env:RUNNER_TEMP\Qt\6.8.3\msvc2022_64" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8
+          "QT6_WIN_DIR=$env:RUNNER_TEMP\Qt\6.8.3\msvc2022_64" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           if (-not (Test-Path "$env:RUNNER_TEMP\Qt\6.8.3\msvc2022_64\bin\windeployqt.exe")) {
             throw "Qt installation did not provide windeployqt.exe"
           }
@@ -42,16 +69,20 @@ jobs:
           $vcpkg = Join-Path $env:RUNNER_TEMP "vcpkg"
           git clone --depth 1 https://github.com/microsoft/vcpkg.git $vcpkg
           & "$vcpkg\bootstrap-vcpkg.bat" -disableMetrics
-          "VCPKG_ROOT=$vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8
+          "VCPKG_ROOT=$vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           & "$vcpkg\vcpkg.exe" install --triplet x64-windows --x-manifest-root "$env:GITHUB_WORKSPACE\fila-dj"
 
-      - name: Configure and build PHANTOM
+      - name: Configure, build, and stage PHANTOM
         shell: pwsh
         working-directory: fila-dj
         run: |
           cmake --version
           ninja --version
-          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows-x64.ps1 -SkipTests
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows-x64.ps1 `
+            -BuildNumber ([int]$env:PHANTOM_BUILD_NUMBER) `
+            -SourceCommit $env:PHANTOM_SOURCE_COMMIT `
+            -SkipTests `
+            -RequireInstaller
 
       - name: Verify final portable runtime bundle
         shell: pwsh
@@ -63,8 +94,66 @@ jobs:
             throw "PHANTOM.exe was not produced"
           }
 
-      - name: Upload Windows artifact
-        if: always() && hashFiles('fila-dj/dist/PHANTOM-Windows-x64.json') != ''
+      # Full native C++20 and Qt 6.8 regression suite MUST pass unconditionally on all
+      # branches (including ordinary main builds) BEFORE publishing verified packages.
+      - name: Run full native and Qt regression suite
+        shell: pwsh
+        working-directory: fila-dj
+        run: |
+          $metaPath = Join-Path $env:GITHUB_WORKSPACE "fila-dj\dist\PHANTOM-Windows-x64.json"
+          $testsPassed = $false
+          try {
+            # Test-only executable; native runtime still uses the packaged libav libraries.
+            if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+              choco install ffmpeg --yes --no-progress
+              if ($LASTEXITCODE -ne 0) { throw "FFmpeg test fixture tool installation failed." }
+              $env:PATH = "$env:ChocolateyInstall\bin;$env:PATH"
+            }
+            ffmpeg -version
+            if ($LASTEXITCODE -ne 0) { throw "FFmpeg test fixture tool failed preflight." }
+            pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\test-windows.ps1
+            if ($LASTEXITCODE -ne 0) { throw "scripts\test-windows.ps1 exited with $LASTEXITCODE" }
+            $testsPassed = $true
+          } finally {
+            if (Test-Path $metaPath) {
+              $record = Get-Content $metaPath -Raw | ConvertFrom-Json
+              $record.automatedTests = if ($testsPassed) { "passed" } else { "failed" }
+              if (-not $testsPassed) { $record.releaseCandidateVerified = $false }
+              $record | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 $metaPath
+            }
+          }
+
+      - name: Run Windows installer, upgrade, data-preservation, and hash acceptance checks
+        shell: pwsh
+        run: |
+          $metaPath = Join-Path $env:GITHUB_WORKSPACE "fila-dj\dist\PHANTOM-Windows-x64.json"
+          $pkgPassed = $false
+          try {
+            pwsh -NoProfile -ExecutionPolicy Bypass -File fila-dj\scripts\test-windows-packaging.ps1 `
+              -ExpectedVersion $env:PHANTOM_VERSION `
+              -ExpectedBuildNumber ([int]$env:PHANTOM_BUILD_NUMBER) `
+              -ExpectedCommit $env:PHANTOM_SOURCE_COMMIT
+            if ($LASTEXITCODE -ne 0) { throw "test-windows-packaging.ps1 exited with $LASTEXITCODE" }
+            python fila-dj/scripts/verify-release-packaging.py `
+              --repo-root . `
+              --verify-windows-dist fila-dj/dist `
+              --expect-commit $env:PHANTOM_SOURCE_COMMIT `
+              --expect-build-number $env:PHANTOM_BUILD_NUMBER `
+              --require-installer `
+              --mark-verified
+            if ($LASTEXITCODE -ne 0) { throw "verify-release-packaging.py exited with $LASTEXITCODE" }
+            $pkgPassed = $true
+          } finally {
+            if ((-not $pkgPassed) -and (Test-Path $metaPath)) {
+              $record = Get-Content $metaPath -Raw | ConvertFrom-Json
+              $record.packageAcceptanceChecks = "failed"
+              $record.releaseCandidateVerified = $false
+              $record | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 $metaPath
+            }
+          }
+
+      - name: Upload verified Windows release candidate
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: PHANTOM-Windows-x64
@@ -75,24 +164,21 @@ jobs:
             fila-dj/dist/PHANTOM-Windows-x64.sha256
             fila-dj/dist/PHANTOM-Windows-x64.json
             fila-dj/dist/PHANTOM-startup-*.txt
+            fila-dj/build/native_app_windows_x64/qt-integration-results.txt
           if-no-files-found: error
           retention-days: 14
 
-      # The original packaging route remains unchanged. Run automated regression checks
-      # after uploading the artifact so a failing test never erases packaging evidence.
-      - name: Verify compatibility branch native tests
-        if: github.ref_name == 'compatibility-stabilization' || github.ref_name == 'audio-engine-stability' || github.ref_name == 'stability-integration' || github.ref_name == 'crash-recovery' || github.ref_name == 'android-tempo-anr' || github.ref_name == 'android-touch-mixer-redesign' || github.ref_name == 'bpm-analysis-stability' || github.ref_name == 'automate-deck-transition' || github.ref_name == 'local-music-discovery' || github.ref_name == 'android-anr-diagnostics' || github.ref_name == 'android-anr-async-recovery' || github.ref_name == 'android-background-playback' || github.ref_name == 'phantom-link-host-continuity' || github.ref_name == 'automate-control-safety' || github.ref_name == 'library-performance-stability' || github.ref_name == 'ui-performance-audit' || github.ref_name == 'bpm-display-audit' || github.ref_name == 'recording-lifecycle-stability' || github.ref_name == 'recording-drain-correctness' || github.ref_name == 'midi-profile-android-compatibility' || github.ref_name == 'phantom-link-transfer-safety' || github.ref_name == 'release-readiness-ui' || github.ref_name == 'bpm-sync-reliability' || github.event_name == 'workflow_dispatch'
-        shell: pwsh
-        working-directory: fila-dj
-        run: |
-          # Test-only executable; native runtime still uses the packaged libav libraries.
-          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
-            choco install ffmpeg --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { throw "FFmpeg test fixture tool installation failed." }
-            $env:PATH = "$env:ChocolateyInstall\bin;$env:PATH"
-          }
-          ffmpeg -version
-          if ($LASTEXITCODE -ne 0) { throw "FFmpeg test fixture tool failed preflight." }
-          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\test-windows.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload diagnostic-only artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PHANTOM-Windows-x64-FAILED-DIAGNOSTICS
+          path: |
+            fila-dj/dist/PHANTOM-Windows-x64.json
+            fila-dj/dist/PHANTOM-Windows-x64.sha256
+            fila-dj/dist/PHANTOM-startup-*.txt
+            fila-dj/build/native_app_windows_x64/qt-integration-results.txt
+            fila-dj/build/native_app_windows_x64/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+          retention-days: 7
 
