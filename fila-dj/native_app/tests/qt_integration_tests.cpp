@@ -2223,11 +2223,20 @@ private slots:
     live->setProperty("touchMixer",false);live->setProperty("hubOpen",true);
     auto* dial=lookup("phantomDeck0EchoDial");QVERIFY(dial);
     QTRY_VERIFY_WITH_TIMEOUT(dial->isVisible()&&dial->isEnabled(),1500);
-    // Desktop keyboard manipulation of the real Qt Quick Dial, not a direct
-    // property write or direct backend command masquerading as interaction.
-    dial->forceActiveFocus();
-    for(int i=0;i<60;++i)QTest::keyClick(window,Qt::Key_Right);
+    // Exercise the actual desktop pointer path; offscreen keyboard focus
+    // is not reliable on the CI platform. Assert the user-driven signal
+    // and authoritative backend value, not a direct property write.
+    QSignalSpy moved(dial,SIGNAL(moved()));
+    QVERIFY(moved.isValid());
+    const QPoint start=dial->mapToScene(QPointF(dial->width()*.5,dial->height()*.18)).toPoint();
+    const QPoint finish=dial->mapToScene(QPointF(dial->width()*.82,dial->height()*.25)).toPoint();
+    QVERIFY(QRect(QPoint(),window->size()).contains(start));
+    QVERIFY(QRect(QPoint(),window->size()).contains(finish));
+    QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,start);
+    QTest::mouseMove(window,finish,50);
+    QTRY_VERIFY_WITH_TIMEOUT(moved.count()>0,1500);
     QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("echo").toDouble()>.25,1500);
+    QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,finish);
     QTRY_VERIFY_WITH_TIMEOUT(std::abs(dial->property("value").toDouble()-studio.state(0).value("echo").toDouble())<.02,1500);
     QCOMPARE(studio.state(1).value("echo").toDouble(),0.);
     studio.setControlsLocked(true);QTRY_VERIFY_WITH_TIMEOUT(!dial->isEnabled(),1000);
