@@ -26,6 +26,15 @@
 #include <thread>
 #include <vector>
 
+namespace djfila {
+struct RecorderLifecycleTestAccess {
+  static void afterEmptyScan(MultitrackWavRecorder& r,std::function<void()> callback) {
+    r.afterEmptyScan_=std::move(callback);
+  }
+  static bool running(const MultitrackWavRecorder& r) {return r.running_.load(std::memory_order_acquire);}
+};
+}
+
 using namespace djfila;
 
 namespace {
@@ -855,6 +864,46 @@ void testRecordingLifecycleAdmission() {
     assert(rec.status().droppedFrames%3==0);
   }
   quit=true;producer.join();rec.stop();
+  // Force a producer block to arrive after the writer's empty scan but before
+  // stop publishes running=false. The writer must rescan and retain all 512.
+  std::atomic<bool> scanned{},released{};
+  RecorderLifecycleTestAccess::afterEmptyScan(rec,[&] {
+    if(scanned.exchange(true))return;
+    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while(!released.load() && std::chrono::steady_clock::now()<until)std::this_thread::yield();
+  });
+  auto tail=specs(33);
+  assert(rec.start(48000,WavFormat::Pcm16,tail,0));
+  const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+  while(!scanned.load() && std::chrono::steady_clock::now()<until)std::this_thread::yield();
+  assert(scanned.load());
+  rec.pushStereoBatch(rec.captureToken(),blocks,3,512);
+  std::thread stopper([&]{rec.stop();});
+  while(RecorderLifecycleTestAccess::running(rec) && std::chrono::steady_clock::now()<until)std::this_thread::yield();
+  const bool stoppedBeforeRelease=!RecorderLifecycleTestAccess::running(rec);
+  released=true;stopper.join();
+  RecorderLifecycleTestAccess::afterEmptyScan(rec,{});
+  assert(stoppedBeforeRelease);
+  for(auto& stem:tail)assert(std::filesystem::file_size(stem.filePath)==44+512*4);
+  assert(rec.status().queuedFrames==0);
+  // A real writer error (pre-existing next segment) must close admission and
+  // reject all later callback blocks until a distinct new session is opened.
+  auto failed=specs(34);
+  {std::ofstream existing(failed[0].filePath+".part1.wav");existing<<"do not overwrite";}
+  assert(rec.start(48000,WavFormat::Pcm16,failed,0,16384));
+  const auto failedToken=rec.captureToken();
+  for(int i=0;i<16;++i)rec.pushStereoBatch(failedToken,blocks,3,512);
+  const auto failUntil=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+  while(rec.active() && std::chrono::steady_clock::now()<failUntil)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  assert(!rec.active() && (rec.captureToken()&RecorderAdmission::kClosed));
+  assert(!rec.status().lastError.empty());
+  rec.stop();
+  auto restarted=specs(35);
+  assert(rec.start(48000,WavFormat::Pcm16,restarted,0));
+  rec.pushStereoBatch(failedToken,blocks,3,512);
+  rec.pushStereoBatch(rec.captureToken(),blocks,3,512);
+  rec.stop();
+  for(auto& stem:restarted)assert(std::filesystem::file_size(stem.filePath)==44+512*4);
   std::filesystem::remove_all(base);
   std::cout<<"[RECORDER] admission generation, stale block rejection, aligned stems, restart and error recovery OK\n";
 }
@@ -1290,3 +1339,4 @@ int main(int argc,char** argv) {
   std::cout << "ALL PHASE 7 NATIVE C++20 AUDIO, SMART, SOUNDCHECK & STRESS TESTS PASSED.\n";
   return 0;
 }
+

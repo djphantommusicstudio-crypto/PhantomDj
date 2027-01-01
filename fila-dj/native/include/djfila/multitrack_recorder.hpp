@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -90,6 +91,9 @@ public:
   RecorderStatus status() const;
 
 private:
+  friend struct RecorderLifecycleTestAccess;
+  // Test-only synchronization point; unset in all production instances.
+  std::function<void()> afterEmptyScan_;
   struct Stem {
     std::string name;
     std::string path;
@@ -119,3 +123,4 @@ private:
 };
 
 } // namespace djfila
+

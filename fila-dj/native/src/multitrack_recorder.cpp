@@ -95,15 +95,18 @@ bool MultitrackWavRecorder::start(
   }
 
   running_.store(true, std::memory_order_release);
+  // Publish the initialized storage before launching the writer. An early
+  // writer failure can then close admission without a later reopen undoing it.
+  admission_.reopen();
   try {
     writer_ = std::thread(&MultitrackWavRecorder::writerLoop, this);
   } catch (const std::system_error&) {
+    admission_.close();
     running_=false;
     lastError_="Recording writer could not start";
     stop();
     return false;
   }
-  admission_.reopen();
   return true;
 }
 
@@ -229,7 +232,16 @@ void MultitrackWavRecorder::writerLoop() {
     }
 
     if (!anyData) {
-      if (!running_.load(std::memory_order_acquire)) break;
+      if (afterEmptyScan_) afterEmptyScan_();
+      if (!running_.load(std::memory_order_acquire)) {
+        // The preceding scan may predate the last admitted producer block.
+        // stop() closes admission and waits for that block before clearing
+        // running_; only this fresh scan can prove the queues are drained.
+        if (std::none_of(stems_.begin(),stems_.end(),[](const auto& s) {
+          return s && s->ring.available()!=0;
+        })) break;
+        continue;
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
   }
@@ -253,3 +265,4 @@ RecorderStatus MultitrackWavRecorder::status() const {
 }
 
 } // namespace djfila
+
