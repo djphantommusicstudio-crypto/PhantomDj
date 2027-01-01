@@ -1,22 +1,29 @@
 <#
 .SYNOPSIS
-  PHANTOM DJ — Automated Windows Packaging, Installer/Uninstaller, Upgrade & Data-Preservation Acceptance Suite.
+  PHANTOM DJ — Automated Windows Packaging, Installer/Uninstaller, Old-to-New Upgrade & Data-Preservation Acceptance Suite.
 .DESCRIPTION
   Verifies:
-    1. PE FileVersion / ProductVersion metadata on PHANTOM.exe and PHANTOM-Setup-x64.exe
+    1. PE FileVersion / ProductVersion / Comments metadata on PHANTOM.exe and PHANTOM-Setup-x64.exe
     2. Portable ZIP extraction, binary SHA-256 identity, and clean-PATH --check-startup
-    3. Silent per-user install via Inno Setup (/VERYSILENT /CURRENTUSER)
-    4. Silent in-place upgrade reusing the existing install directory without duplicating uninstall entries
-    5. Silent uninstall removing installed binaries & uninstall registry entry cleanly
-    6. Preservation of %LOCALAPPDATA%\DjFila, %USERPROFILE%\Music\DjFila\Recordings, and HKCU\Software\DjFila\Studio
-       across install, in-place upgrade, and uninstall
+    3. Disposable-CI & existing-installation safety guard: refuses to execute live install/upgrade/uninstall
+       outside a disposable CI environment (unless -AllowLocalInstallTest is explicitly passed) AND always
+       refuses if any existing PHANTOM installation is detected under HKCU/HKLM Uninstall keys
+    4. Real old-to-new version upgrade test: builds a temporary prior-version (0.6.9 Build 108) installer
+       into a scratch directory, silently installs it, then upgrades it in place with the real new
+       PHANTOM-Setup-x64.exe (0.7.0 Build N) without /DIR=, proving UsePreviousAppDir, stable AppId,
+       single uninstall entry, DisplayVersion/DisplayName transition, and binary replacement
+    5. Silent uninstall removing installed binaries and uninstall registry entry cleanly
+    6. Byte-exact preservation of %LOCALAPPDATA%\DjFila, %USERPROFILE%\Music\DjFila\Recordings, and
+       HKCU\Software\DjFila\Studio across old install, old-to-new upgrade, and uninstall
 #>
 
 [CmdletBinding()]
 param(
   [string]$ExpectedVersion = $env:PHANTOM_VERSION,
   [int]$ExpectedBuildNumber = 0,
-  [string]$ExpectedCommit = $env:PHANTOM_SOURCE_COMMIT
+  [string]$ExpectedCommit = $env:PHANTOM_SOURCE_COMMIT,
+  [string]$InnoSetup = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+  [switch]$AllowLocalInstallTest
 )
 
 $ErrorActionPreference = "Stop"
@@ -27,6 +34,7 @@ $StageExe = Join-Path $StageDir "PHANTOM.exe"
 $PortableZip = Join-Path $DistDir "PHANTOM-Portable-x64.zip"
 $SetupExe = Join-Path $DistDir "PHANTOM-Setup-x64.exe"
 $MetadataPath = Join-Path $DistDir "PHANTOM-Windows-x64.json"
+$IssScript = Join-Path $Root "scripts\windows\phantom-setup.iss"
 
 if (-not (Test-Path $StageExe)) { throw "Staged PHANTOM.exe missing at $StageExe" }
 if (-not (Test-Path $PortableZip)) { throw "Portable ZIP missing at $PortableZip" }
@@ -88,18 +96,43 @@ if ($ExeInfo.Comments -notlike "*$ExpectedCommit*") {
 
 $SetupInfo = (Get-Item $SetupExe).VersionInfo
 Write-Host "PHANTOM-Setup-x64.exe FileVersion='$($SetupInfo.FileVersion)' ProductVersion='$($SetupInfo.ProductVersion)'"
-if ($SetupInfo.FileVersion -notlike "$ExpectedVersion.*") {
-  throw "PHANTOM-Setup-x64.exe FileVersion mismatch: got '$($SetupInfo.FileVersion)', expected prefix '$ExpectedVersion.'."
+if ($SetupInfo.FileVersion -ne $ExpectedFileVersion) {
+  throw "PHANTOM-Setup-x64.exe FileVersion mismatch: got '$($SetupInfo.FileVersion)', expected '$ExpectedFileVersion'."
 }
 if ($SetupInfo.ProductVersion -ne $ExpectedBuildId) {
   throw "PHANTOM-Setup-x64.exe ProductVersion mismatch: got '$($SetupInfo.ProductVersion)', expected '$ExpectedBuildId'."
 }
 
 $StageExeHash = (Get-FileHash -Algorithm SHA256 $StageExe).Hash.ToLowerInvariant()
+$SetupExeHashBefore = (Get-FileHash -Algorithm SHA256 $SetupExe).Hash.ToLowerInvariant()
 $TempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
 $RunScratch = Join-Path $TempRoot ("phantom-pkg-accept-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 $PortableExtractDir = Join-Path $RunScratch "portable"
 $InstallDir = Join-Path $RunScratch "installed"
+
+# Safety guard: live installer/uninstaller tests use PHANTOM's production AppId and uninstall key.
+# Refuse to run outside a disposable CI environment (unless explicitly opted in) AND always refuse
+# if any existing PHANTOM installation is present on the machine.
+$UninstallKeyId = "{8D6B2A14-4C9E-4B18-9F52-7B01A5C4D109}_is1"
+$UninstallRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$UninstallKeyId"
+$ExistingInstallKeys = @(
+  $UninstallRegPath,
+  "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$UninstallKeyId",
+  "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$UninstallKeyId"
+)
+$IsDisposableCi = ($env:GITHUB_ACTIONS -eq "true") -or ($env:CI -eq "true")
+foreach ($existingKey in $ExistingInstallKeys) {
+  if (Test-Path $existingKey) {
+    $existingLoc = (Get-ItemProperty -Path $existingKey -ErrorAction SilentlyContinue).InstallLocation
+    throw "Refusing to run installer acceptance test: an existing PHANTOM installation was detected at '$existingKey' (InstallLocation='$existingLoc'). Never run automated install/uninstall tests against an existing installation."
+  }
+}
+if (-not $IsDisposableCi -and -not $AllowLocalInstallTest) {
+  throw "Refusing to run live Windows installer/uninstaller acceptance test outside a disposable CI environment (GITHUB_ACTIONS/CI unset). Pass -AllowLocalInstallTest only on a disposable machine with no existing PHANTOM installation."
+}
+if (-not (Test-Path $InnoSetup)) {
+  throw "Inno Setup 6 (ISCC.exe) is required at '$InnoSetup' to compile the temporary prior-version installer for old-to-new upgrade verification."
+}
 
 $AppDataDir = Join-Path $env:LOCALAPPDATA "DjFila"
 $RecordingsDir = Join-Path $env:USERPROFILE "Music\DjFila\Recordings"
@@ -108,11 +141,11 @@ $AppDataSentinel = Join-Path $AppDataDir ".phantom-packaging-audit-sentinel.txt"
 $RecordingsSentinel = Join-Path $RecordingsDir ".phantom-packaging-audit-sentinel.txt"
 $SentinelPayload = "PHANTOM-DATA-PRESERVATION-SENTINEL-$ExpectedBuildNumber-$ExpectedShort"
 $RegSentinelName = "PhantomPackagingAuditSentinel"
-$UninstallRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8D6B2A14-4C9E-4B18-9F52-7B01A5C4D109}_is1"
 
 $CreatedAppDataDir = -not (Test-Path $AppDataDir)
 $CreatedRecordingsDir = -not (Test-Path $RecordingsDir)
 $CreatedRegKey = -not (Test-Path $RegPath)
+$InstalledByThisTest = $false
 
 function Assert-UserDataPreserved([string]$Phase) {
   if (-not (Test-Path $AppDataSentinel)) {
@@ -159,50 +192,90 @@ try {
   Set-ItemProperty -Path $RegPath -Name $RegSentinelName -Value $SentinelPayload
   Assert-UserDataPreserved -Phase "pre-install"
 
-  Write-Host "=== 4. Silent Per-User Install Acceptance Test ===" -ForegroundColor Cyan
+  Write-Host "=== 4. Compile & Silently Install Synthetic Prior Version (0.6.9 Build 108) ===" -ForegroundColor Cyan
+  $PrevStageDir = Join-Path $RunScratch "prev-stage"
+  $PrevDistDir = Join-Path $RunScratch "prev-dist"
+  New-Item -ItemType Directory -Path (Join-Path $PrevStageDir "platforms") -Force | Out-Null
+  New-Item -ItemType Directory -Path $PrevDistDir -Force | Out-Null
+  Set-Content -Path (Join-Path $PrevStageDir "PHANTOM.exe") -Value "PHANTOM-SYNTHETIC-PRIOR-VERSION-0.6.9-BUILD-108" -Encoding ascii
+  Set-Content -Path (Join-Path $PrevStageDir "THIRD_PARTY_LICENSES.txt") -Value "PHANTOM prior license stub" -Encoding ascii
+  Set-Content -Path (Join-Path $PrevStageDir "platforms\qwindows.dll") -Value "PHANTOM prior plugin stub" -Encoding ascii
+  $PrevStubHash = (Get-FileHash -Algorithm SHA256 (Join-Path $PrevStageDir "PHANTOM.exe")).Hash.ToLowerInvariant()
+  if ($PrevStubHash -eq $StageExeHash) { throw "Synthetic prior stub unexpectedly matched new PHANTOM.exe hash." }
+
+  & $InnoSetup `
+    "/O$PrevDistDir" `
+    "/DStageDir=$PrevStageDir" `
+    "/DMyAppVersion=0.6.9" `
+    "/DMyAppBuild=108" `
+    "/DMyAppCommit=000000000000" `
+    "/DMyAppBuildId=0.6.9+108.g000000000000" `
+    $IssScript
+  if ($LASTEXITCODE -ne 0) { throw "Failed to compile temporary prior-version installer (0.6.9 Build 108)." }
+  $PrevSetupExe = Join-Path $PrevDistDir "PHANTOM-Setup-x64.exe"
+  if (-not (Test-Path $PrevSetupExe)) { throw "Temporary prior-version installer missing at $PrevSetupExe" }
+
+  # Verify the real release Setup EXE was not modified by compiling the temporary prior installer.
+  $SetupExeHashAfterPrev = (Get-FileHash -Algorithm SHA256 $SetupExe).Hash.ToLowerInvariant()
+  if ($SetupExeHashAfterPrev -ne $SetupExeHashBefore) {
+    throw "Real dist\PHANTOM-Setup-x64.exe hash changed during temporary prior installer compilation!"
+  }
+
+  $InstalledByThisTest = $true
   $installArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/NOICONS", "`"/DIR=$InstallDir`"")
-  $inst = Start-Process -FilePath $SetupExe -ArgumentList $installArgs -PassThru -Wait
+  $inst = Start-Process -FilePath $PrevSetupExe -ArgumentList $installArgs -PassThru -Wait
   if ($inst.ExitCode -ne 0) {
-    throw "Silent install failed with exit code $($inst.ExitCode)."
+    throw "Silent install of prior version (0.6.9 Build 108) failed with exit code $($inst.ExitCode)."
   }
   $InstalledExe = Join-Path $InstallDir "PHANTOM.exe"
   $Uninstaller = Join-Path $InstallDir "unins000.exe"
-  if (-not (Test-Path $InstalledExe)) { throw "Installed PHANTOM.exe missing at $InstalledExe" }
+  if (-not (Test-Path $InstalledExe)) { throw "Prior installed PHANTOM.exe missing at $InstalledExe" }
   if (-not (Test-Path $Uninstaller)) { throw "Inno Setup uninstaller missing at $Uninstaller" }
-  if (-not (Test-Path (Join-Path $InstallDir "THIRD_PARTY_LICENSES.txt"))) { throw "Installed bundle missing THIRD_PARTY_LICENSES.txt" }
-  if (-not (Test-Path (Join-Path $InstallDir "platforms\qwindows.dll"))) { throw "Installed bundle missing platforms\qwindows.dll" }
-  $InstalledHash = (Get-FileHash -Algorithm SHA256 $InstalledExe).Hash.ToLowerInvariant()
-  if ($InstalledHash -ne $StageExeHash) {
-    throw "Installed PHANTOM.exe SHA-256 mismatch against staged binary."
-  }
   if (-not (Test-Path $UninstallRegPath)) {
-    throw "Expected Inno Setup uninstall registry entry missing: $UninstallRegPath"
+    throw "Expected Inno Setup uninstall registry entry missing after prior install: $UninstallRegPath"
   }
-  $UninstallProps = Get-ItemProperty -Path $UninstallRegPath
-  if ($UninstallProps.DisplayVersion -ne $ExpectedVersion) {
-    throw "Uninstall registry DisplayVersion mismatch: got '$($UninstallProps.DisplayVersion)', expected '$ExpectedVersion'."
+  $PrevUninstallProps = Get-ItemProperty -Path $UninstallRegPath
+  if ($PrevUninstallProps.DisplayVersion -ne "0.6.9") {
+    throw "Prior install DisplayVersion mismatch: got '$($PrevUninstallProps.DisplayVersion)', expected '0.6.9'."
   }
-  Invoke-CleanStartupCheck -ExeFile $InstalledExe -WorkDir $InstallDir
-  Assert-UserDataPreserved -Phase "post-install"
+  $InstalledPrevHash = (Get-FileHash -Algorithm SHA256 $InstalledExe).Hash.ToLowerInvariant()
+  if ($InstalledPrevHash -ne $PrevStubHash) {
+    throw "Prior installed PHANTOM.exe hash mismatch."
+  }
+  Assert-UserDataPreserved -Phase "post-prior-install-0.6.9"
 
-  Write-Host "=== 5. Silent In-Place Upgrade Acceptance Test (UsePreviousAppDir + Stable AppId) ===" -ForegroundColor Cyan
-  # Omit /DIR intentionally so Inno Setup must resolve the previous installation directory via AppId.
+  Write-Host "=== 5. Real Old-to-New In-Place Upgrade Acceptance Test (0.6.9 Build 108 -> $ExpectedVersion Build $ExpectedBuildNumber) ===" -ForegroundColor Cyan
+  # Omit /DIR intentionally so Inno Setup must resolve the previous installation directory via AppId + UsePreviousAppDir=yes.
   $upgradeArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/NOICONS")
   $upg = Start-Process -FilePath $SetupExe -ArgumentList $upgradeArgs -PassThru -Wait
   if ($upg.ExitCode -ne 0) {
-    throw "Silent in-place upgrade failed with exit code $($upg.ExitCode)."
+    throw "Silent in-place upgrade to $ExpectedBuildId failed with exit code $($upg.ExitCode)."
   }
   $PhantomUninstallKeys = @(Get-ChildItem "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue |
     Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DisplayName -like "PHANTOM*" })
   if ($PhantomUninstallKeys.Count -ne 1) {
-    throw "Expected exactly 1 PHANTOM uninstall registry entry after in-place upgrade, found $($PhantomUninstallKeys.Count)."
+    throw "Expected exactly 1 PHANTOM uninstall registry entry after old-to-new upgrade, found $($PhantomUninstallKeys.Count)."
   }
-  $UpgradedLoc = (Get-ItemProperty -Path $UninstallRegPath).InstallLocation.TrimEnd('\')
+  $UpgradedProps = Get-ItemProperty -Path $UninstallRegPath
+  $UpgradedLoc = ([string]$UpgradedProps.InstallLocation).TrimEnd('\')
   if ($UpgradedLoc -ne $InstallDir.TrimEnd('\')) {
     throw "In-place upgrade did not reuse previous InstallLocation: got '$UpgradedLoc', expected '$InstallDir'."
   }
+  if ($UpgradedProps.DisplayVersion -ne $ExpectedVersion) {
+    throw "Upgraded DisplayVersion mismatch: got '$($UpgradedProps.DisplayVersion)', expected '$ExpectedVersion'."
+  }
+  $ExpectedDisplayName = "PHANTOM $ExpectedVersion (Build $ExpectedBuildNumber)"
+  if ($UpgradedProps.DisplayName -ne $ExpectedDisplayName) {
+    throw "Upgraded DisplayName mismatch: got '$($UpgradedProps.DisplayName)', expected '$ExpectedDisplayName'."
+  }
+  if (-not (Test-Path (Join-Path $InstallDir "THIRD_PARTY_LICENSES.txt"))) { throw "Upgraded bundle missing THIRD_PARTY_LICENSES.txt" }
+  if (-not (Test-Path (Join-Path $InstallDir "platforms\qwindows.dll"))) { throw "Upgraded bundle missing platforms\qwindows.dll" }
+  $UpgradedHash = (Get-FileHash -Algorithm SHA256 $InstalledExe).Hash.ToLowerInvariant()
+  if ($UpgradedHash -ne $StageExeHash) {
+    throw "Upgraded PHANTOM.exe SHA-256 did not transition to new staged binary ($UpgradedHash != $StageExeHash)."
+  }
   Invoke-CleanStartupCheck -ExeFile $InstalledExe -WorkDir $InstallDir
-  Assert-UserDataPreserved -Phase "post-upgrade"
+  Assert-UserDataPreserved -Phase "post-upgrade-$ExpectedVersion"
 
   Write-Host "=== 6. Silent Uninstall & Data-Preservation Acceptance Test ===" -ForegroundColor Cyan
   $uninst = Start-Process -FilePath $Uninstaller -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -PassThru -Wait
@@ -220,11 +293,12 @@ try {
   if (Test-Path $UninstallRegPath) {
     throw "Silent uninstall left behind uninstall registry key $UninstallRegPath."
   }
+  $InstalledByThisTest = $false
   Assert-UserDataPreserved -Phase "post-uninstall"
-  Write-Host "ALL WINDOWS PACKAGING, INSTALLER, IN-PLACE UPGRADE & UNINSTALL ACCEPTANCE CHECKS PASSED." -ForegroundColor Green
+  Write-Host "ALL WINDOWS PACKAGING, OLD-TO-NEW UPGRADE, UNINSTALL & DATA-PRESERVATION ACCEPTANCE CHECKS PASSED." -ForegroundColor Green
 } finally {
-  # Clean up only synthetic test artifacts and sentinels; never touch real user data.
-  if (Test-Path $UninstallRegPath) {
+  # Only attempt cleanup uninstall if this test actually performed the install (never touch a pre-existing install).
+  if ($InstalledByThisTest -and (Test-Path $UninstallRegPath)) {
     $fallbackUninst = Join-Path $InstallDir "unins000.exe"
     if (Test-Path $fallbackUninst) {
       Start-Process -FilePath $fallbackUninst -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -ErrorAction SilentlyContinue

@@ -173,6 +173,9 @@ def check_static(repo_root: pathlib.Path) -> None:
         raise PackagingError("android-build.yml must preserve secure PHANTOM_ANDROID_KEYSTORE_B64 secret configuration")
     if "apksigner\" verify --verbose --print-certs" not in and_wf:
         raise PackagingError("android-build.yml must run apksigner verify --verbose --print-certs")
+    for required_and in ("Number of signers: 1", "sdkVersion:'28'", "targetSdkVersion:'35'"):
+        if required_and not in and_wf:
+            raise PackagingError(f"android-build.yml missing mandatory signing/SDK check: {required_and}")
     and_verified_idx = and_wf.find("- name: Upload Android APK artifact")
     and_diag_idx = and_wf.find("- name: Upload diagnostic-only artifacts on failure")
     if min(and_verified_idx, and_diag_idx) < 0 or not (and_verified_idx < and_diag_idx):
@@ -182,6 +185,12 @@ def check_static(repo_root: pathlib.Path) -> None:
     and_diag_block = and_wf[and_diag_idx:]
     if "if: failure()" not in and_diag_block or ".apk" in and_diag_block:
         raise PackagingError("android-build.yml failure diagnostics must use 'if: failure()' and exclude .apk binaries")
+
+    # 6. Windows installer acceptance test safety invariants: refuse existing install and non-CI execution.
+    win_pkg_test = (repo_root / "fila-dj/scripts/test-windows-packaging.ps1").read_text(encoding="utf-8")
+    for guard_needle in ("$env:GITHUB_ACTIONS", "AllowLocalInstallTest", "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", "InstalledByThisTest"):
+        if guard_needle not in win_pkg_test:
+            raise PackagingError(f"test-windows-packaging.ps1 missing disposable-CI / existing-install safety guard: {guard_needle}")
 
 
 def verify_windows_dist(
@@ -299,6 +308,10 @@ def verify_android_dist(
         raise PackagingError(f"Unexpected Android platform field: {meta.get('platform')!r}")
     if meta.get("packageId") != EXPECTED_ANDROID_PKG:
         raise PackagingError(f"Android packageId mismatch: {meta.get('packageId')!r}")
+    if meta.get("minSdkVersion") != 28 or meta.get("targetSdkVersion") != 35:
+        raise PackagingError(
+            f"Android SDK mismatch: min={meta.get('minSdkVersion')!r}, target={meta.get('targetSdkVersion')!r}"
+        )
     if meta.get("version") != expected_version:
         raise PackagingError(f"Version mismatch: got {meta.get('version')!r}, expected {expected_version!r}")
 
@@ -331,12 +344,17 @@ def verify_android_dist(
         raise PackagingError(
             f"inPlaceUpgradeEligible ({meta.get('inPlaceUpgradeEligible')!r}) inconsistent with signingMode ({signing_mode!r})"
         )
-    signer_sha = str(meta.get("signerCertSha256", ""))
+    if meta.get("signerCount") != 1:
+        raise PackagingError(f"Android APK must have exactly 1 signer, got signerCount={meta.get('signerCount')!r}")
+    signer_sha = str(meta.get("signerCertSha256", "")).lower()
     if not HEX64_RE.match(signer_sha):
         raise PackagingError(f"Invalid signerCertSha256 in Android metadata: {signer_sha!r}")
     schemes = meta.get("apkSignatureSchemes")
-    if not isinstance(schemes, dict) or schemes.get("v2") is not True:
-        raise PackagingError(f"APK Signature Scheme v2 must be verified true: {schemes!r}")
+    if not isinstance(schemes, dict) or not all(isinstance(schemes.get(k), bool) for k in ("v1", "v2", "v3")):
+        raise PackagingError(f"Invalid apkSignatureSchemes metadata: {schemes!r}")
+    # minSdkVersion is 28: apksigner verifies v3 (superseding v2) or v2; reject v1-only and all-false.
+    if not (schemes["v2"] or schemes["v3"]):
+        raise PackagingError(f"APK Signature Scheme v2 or v3 must be verified true: {schemes!r}")
 
     if meta.get("automatedChecks") != "passed":
         raise PackagingError(f"Android automatedChecks must be 'passed', got: {meta.get('automatedChecks')!r}")
@@ -361,9 +379,24 @@ def verify_android_dist(
     for aux in ("signer.txt", "badging.txt", "manifest.txt"):
         if not (dist_dir / aux).is_file():
             raise PackagingError(f"Missing Android verification evidence file: {aux}")
+    signer_txt = (dist_dir / "signer.txt").read_text(encoding="utf-8")
+    if not re.search(r"^Verifies$", signer_txt, re.MULTILINE):
+        raise PackagingError("Android signer.txt missing apksigner 'Verifies' confirmation")
+    if not re.search(r"^Number of signers:\s*1$", signer_txt, re.MULTILINE):
+        raise PackagingError("Android signer.txt must report exactly 'Number of signers: 1'")
+    cert_m = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})", signer_txt)
+    if not cert_m or cert_m.group(1).lower() != signer_sha:
+        raise PackagingError("Android signer.txt certificate SHA-256 digest does not match metadata")
+
     badging = (dist_dir / "badging.txt").read_text(encoding="utf-8")
-    if f"versionCode='{build_num}'" not in badging or f"versionName='{expected_build_id}'" not in badging:
-        raise PackagingError("Android badging.txt does not match metadata versionCode/versionName")
+    if (
+        f"package: name='{EXPECTED_ANDROID_PKG}'" not in badging
+        or f"versionCode='{build_num}'" not in badging
+        or f"versionName='{expected_build_id}'" not in badging
+    ):
+        raise PackagingError("Android badging.txt does not match metadata packageId/versionCode/versionName")
+    if "sdkVersion:'28'" not in badging or "targetSdkVersion:'35'" not in badging:
+        raise PackagingError("Android badging.txt missing expected sdkVersion:'28' / targetSdkVersion:'35'")
     return meta
 
 
@@ -468,16 +501,25 @@ def run_self_test() -> None:
         apk_path.write_bytes(b"PK-fake-apk")
         ah = sha256_file(apk_path)
         (adir / f"{apk_name}.sha256").write_text(f"{ah}  {apk_name}\n", encoding="ascii")
-        (adir / "signer.txt").write_text(f"Signer #1 certificate SHA-256 digest: {'a' * 64}\n", encoding="utf-8")
-        (adir / "badging.txt").write_text(
-            f"package: name='org.filadj.studio' versionCode='{build_num}' versionName='{build_id}'\n",
-            encoding="utf-8",
+        valid_signer = (
+            "Verifies\n"
+            "Number of signers: 1\n"
+            f"Signer #1 certificate SHA-256 digest: {'a' * 64}\n"
         )
+        valid_badging = (
+            f"package: name='org.filadj.studio' versionCode='{build_num}' versionName='{build_id}'\n"
+            "sdkVersion:'28'\n"
+            "targetSdkVersion:'35'\n"
+        )
+        (adir / "signer.txt").write_text(valid_signer, encoding="utf-8")
+        (adir / "badging.txt").write_text(valid_badging, encoding="utf-8")
         (adir / "manifest.txt").write_text("android:allowBackup\n", encoding="utf-8")
         base_and_meta = {
             "name": "PHANTOM",
             "platform": "android-arm64-v8a",
             "packageId": EXPECTED_ANDROID_PKG,
+            "minSdkVersion": 28,
+            "targetSdkVersion": 35,
             "version": ver,
             "buildNumber": build_num,
             "buildId": build_id,
@@ -489,26 +531,55 @@ def run_self_test() -> None:
             "runId": "67890",
             "signingMode": "persistent-test-key",
             "inPlaceUpgradeEligible": True,
+            "signerCount": 1,
             "signerCertSha256": "a" * 64,
-            "apkSignatureSchemes": {"v1": True, "v2": True, "v3": True},
+            "apkSignatureSchemes": {"v1": False, "v2": False, "v3": True},
             "automatedChecks": "passed",
             "file": apk_name,
             "bytes": apk_path.stat().st_size,
             "sha256": ah,
             "hardwareVerified": False,
         }
+
+        # 1. v3-only PASS (Android minSdk 28 default verified scheme)
         (adir / "PHANTOM-Android-build.json").write_text(json.dumps(base_and_meta, indent=2), encoding="utf-8")
         verify_android_dist(adir, expected_version=ver, expected_commit=commit, expected_build_number=build_num)
+
+        # 2. v2-only PASS
+        v2_only = dict(base_and_meta, apkSignatureSchemes={"v1": False, "v2": True, "v3": False})
+        (adir / "PHANTOM-Android-build.json").write_text(json.dumps(v2_only, indent=2), encoding="utf-8")
+        verify_android_dist(adir, expected_version=ver, expected_commit=commit, expected_build_number=build_num)
+
+        # 3. v1-only FAIL
+        v1_only = dict(base_and_meta, apkSignatureSchemes={"v1": True, "v2": False, "v3": False})
+        (adir / "PHANTOM-Android-build.json").write_text(json.dumps(v1_only), encoding="utf-8")
+        _assert_raises(lambda: verify_android_dist(adir, ver, commit, build_num), "v2 or v3")
+
+        # 4. all-false FAIL
+        all_false = dict(base_and_meta, apkSignatureSchemes={"v1": False, "v2": False, "v3": False})
+        (adir / "PHANTOM-Android-build.json").write_text(json.dumps(all_false), encoding="utf-8")
+        _assert_raises(lambda: verify_android_dist(adir, ver, commit, build_num), "v2 or v3")
 
         # Reject inconsistent inPlaceUpgradeEligible vs fresh-install-only
         bad_sig_mode = dict(base_and_meta, signingMode="fresh-install-only", inPlaceUpgradeEligible=True)
         (adir / "PHANTOM-Android-build.json").write_text(json.dumps(bad_sig_mode), encoding="utf-8")
         _assert_raises(lambda: verify_android_dist(adir, ver, commit, build_num), "inPlaceUpgradeEligible")
 
-        # Reject missing v2 scheme
-        bad_v2 = dict(base_and_meta, apkSignatureSchemes={"v1": True, "v2": False, "v3": False})
-        (adir / "PHANTOM-Android-build.json").write_text(json.dumps(bad_v2), encoding="utf-8")
-        _assert_raises(lambda: verify_android_dist(adir, ver, commit, build_num), "Scheme v2")
+        # Reject multi-signer APK
+        (adir / "PHANTOM-Android-build.json").write_text(json.dumps(base_and_meta), encoding="utf-8")
+        (adir / "signer.txt").write_text(valid_signer.replace("Number of signers: 1", "Number of signers: 2"), encoding="utf-8")
+        _assert_raises(lambda: verify_android_dist(adir, ver, commit, build_num), "Number of signers: 1")
+        (adir / "signer.txt").write_text(valid_signer, encoding="utf-8")
+
+        # Reject certificate digest mismatch between signer.txt and JSON
+        (adir / "signer.txt").write_text(valid_signer.replace("a" * 64, "b" * 64), encoding="utf-8")
+        _assert_raises(lambda: verify_android_dist(adir, ver, commit, build_num), "certificate SHA-256 digest")
+        (adir / "signer.txt").write_text(valid_signer, encoding="utf-8")
+
+        # Reject wrong SDK in badging.txt
+        (adir / "badging.txt").write_text(valid_badging.replace("targetSdkVersion:'35'", "targetSdkVersion:'34'"), encoding="utf-8")
+        _assert_raises(lambda: verify_android_dist(adir, ver, commit, build_num), "targetSdkVersion:'35'")
+        (adir / "badging.txt").write_text(valid_badging, encoding="utf-8")
 
     print("PASS: verify-release-packaging self-test (all positive and negative cases verified).")
 

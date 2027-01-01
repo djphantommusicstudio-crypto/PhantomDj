@@ -223,9 +223,13 @@ jobs:
           "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED"
           "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$PHANTOM_KEY_ALIAS" --ks-pass env:PHANTOM_STORE_PASS --key-pass env:PHANTOM_KEY_PASS --out "$APK" "$ALIGNED"
           "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK" | tee "$OUT/signer.txt"
+          grep -Fx "Verifies" "$OUT/signer.txt"
+          grep -Fx "Number of signers: 1" "$OUT/signer.txt"
           "$BUILD_TOOLS/aapt2" dump badging "$APK" > "$OUT/badging.txt"
           grep -E "package: name='org\.filadj\.studio' versionCode='${PHANTOM_ANDROID_VERSION_CODE}'" "$OUT/badging.txt"
           grep -F "versionName='${PHANTOM_ANDROID_VERSION_NAME}'" "$OUT/badging.txt"
+          grep -Fx "sdkVersion:'28'" "$OUT/badging.txt"
+          grep -Fx "targetSdkVersion:'35'" "$OUT/badging.txt"
           grep -E "native-code:.*arm64-v8a" "$OUT/badging.txt"
           grep -F "application-label:'PHANTOM'" "$OUT/badging.txt"
           python3 "$GITHUB_WORKSPACE/fila-dj/scripts/verify-android-package.py" "$APK"
@@ -245,6 +249,8 @@ jobs:
           import hashlib, json, os, pathlib, re
           apk = pathlib.Path(os.environ['APK'])
           signer_text = (pathlib.Path(os.environ['OUT']) / 'signer.txt').read_text(encoding='utf-8')
+          if not re.search(r'^Number of signers:\s*1$', signer_text, re.MULTILINE):
+              raise SystemExit('Expected exactly 1 APK signer in apksigner output')
           cert_match = re.search(r'Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})', signer_text)
           if not cert_match:
               raise SystemExit('Could not parse Signer #1 certificate SHA-256 digest from apksigner output')
@@ -252,13 +258,16 @@ jobs:
               m = re.search(rf'Verified using {label} scheme .*?:\s*(true|false)', signer_text)
               return bool(m and m.group(1) == 'true')
           schemes = {'v1': scheme('v1'), 'v2': scheme('v2'), 'v3': scheme('v3')}
-          if not schemes['v2']:
-              raise SystemExit('APK Signature Scheme v2 verification is required for targetSdk 35')
+          # minSdkVersion is 28: apksigner verify validates v3 (superseding v2) or v2; reject v1-only or all-false.
+          if not (schemes['v2'] or schemes['v3']):
+              raise SystemExit('APK Signature Scheme v2 or v3 verification is required for minSdk 28 / targetSdk 35')
           signing_mode = os.environ['SIGNING_MODE']
           data = {
               'name': 'PHANTOM',
               'platform': 'android-arm64-v8a',
               'packageId': 'org.filadj.studio',
+              'minSdkVersion': 28,
+              'targetSdkVersion': 35,
               'version': os.environ['PHANTOM_VERSION'],
               'buildNumber': int(os.environ['PHANTOM_BUILD_NUMBER']),
               'buildId': os.environ['PHANTOM_BUILD_ID'],
@@ -270,6 +279,7 @@ jobs:
               'runId': os.environ['GITHUB_RUN_ID'],
               'signingMode': signing_mode,
               'inPlaceUpgradeEligible': signing_mode == 'persistent-test-key',
+              'signerCount': 1,
               'signerCertSha256': cert_match.group(1).lower(),
               'apkSignatureSchemes': schemes,
               'automatedChecks': 'passed',

@@ -23,7 +23,9 @@
 #endif
 #define MyAppPublisher "PHANTOM Audio"
 #define MyAppExeName "PHANTOM.exe"
-#define StageDir "..\..\build\windows-stage\PHANTOM"
+#ifndef StageDir
+  #define StageDir "..\..\build\windows-stage\PHANTOM"
+#endif
 
 [Setup]
 ; Stable GUID ensures in-place upgrades reuse the existing install and never duplicate uninstall entries.
