@@ -20,8 +20,10 @@
 #include <QTimer>
 #include "threaded_audio_sink.hpp"
 #include "overview.hpp"
+#include "wave_band_bin.hpp"
 #include "media.hpp"
 #include <QCryptographicHash>
+#include <QJsonDocument>
 #include <QDataStream>
 #include <QDateTime>
 #include <QFile>
@@ -1474,13 +1476,113 @@ private slots:
     QVERIFY(QMetaObject::invokeMethod(window,"toggleMusicLibrary"));
     QTRY_VERIFY_WITH_TIMEOUT(dock->isVisible(),1500);
     QVERIFY(studio.state(0).value("playing").toBool());
-    window->setProperty("desktopLibraryOpen", false);
 
     // Equal playhead movement must invalidate the phase seam, not XOR to zero.
     auto* seam=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomPhaseSeam"));
     auto* scope=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomWaveA"));
     auto* live=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomOriginalLive"));
     QVERIFY(seam && scope && live);
+    auto* scopeB=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomWaveB"));
+    auto* overviewA=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomOverview0"));
+    auto* overviewB=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomOverview1"));
+    auto* marker=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomWavePlayhead"));
+    QVERIFY(scopeB && overviewA && overviewB && marker);
+    // At desktop size both decks share the same time axis, one fixed playhead
+    // and an eight-pixel comparison seam. Per-deck overviews remain horizontal.
+    QTRY_VERIFY_WITH_TIMEOUT(live->property("verticalWaveforms").toBool(),1000);
+    QVERIFY(scope->property("vertical").toBool() && scopeB->property("vertical").toBool());
+    QVERIFY(!overviewA->property("vertical").toBool() && !overviewB->property("vertical").toBool());
+    QCOMPARE(scope->height(),scopeB->height());
+    QCOMPARE(scope->height(),seam->height());
+    QCOMPARE(seam->width(),qreal(8));
+    QCOMPARE(marker->height(),qreal(2));
+    QVERIFY(std::abs(marker->y()+1-scope->height()/2)<.01);
+    QVERIFY(std::abs(scope->x()+scope->width()+seam->width()-scopeB->x())<.01);
+    QVERIFY(!scope->property("waveSamples").toString().isEmpty());
+    QVERIFY(!scopeB->property("waveSamples").toString().isEmpty());
+    // The open, docked library must coexist with the vertical lanes.
+    QVERIFY(dock->isVisible() && dock->height()>=100);
+    QVERIFY(scope->height()>=180);
+    QVERIFY(scope->mapToScene(QPointF(0,scope->height())).y()<=dock->mapToScene(QPointF()).y()+.5);
+    QVERIFY(scopeB->mapToScene(QPointF(0,scopeB->height())).y()<=dock->mapToScene(QPointF()).y()+.5);
+    window->setProperty("desktopLibraryOpen",false);
+    QTRY_VERIFY_WITH_TIMEOUT(!dock->isVisible(),1000);
+    QTRY_VERIFY_WITH_TIMEOUT(live->property("verticalWaveforms").toBool(),1000);
+    for (const QSize compact : {QSize(844,390),QSize(390,844)}) {
+      window->resize(compact);
+      QTRY_VERIFY_WITH_TIMEOUT(!live->property("verticalWaveforms").toBool(),1000);
+      QVERIFY(!scope->property("vertical").toBool() && !scopeB->property("vertical").toBool());
+      QCOMPARE(scope->width(),scopeB->width());
+      QCOMPARE(seam->height(),qreal(8));
+      QCOMPARE(marker->width(),qreal(2));
+    }
+    window->resize(1200,780);
+    QTRY_VERIFY_WITH_TIMEOUT(live->property("verticalWaveforms").toBool(),1000);
+    live->setProperty("touchMixer",true);
+    QTRY_VERIFY_WITH_TIMEOUT(!live->property("verticalWaveforms").toBool(),1000);
+    live->setProperty("touchMixer",false);
+    QTRY_VERIFY_WITH_TIMEOUT(live->property("verticalWaveforms").toBool(),1000);
+    // Static spectral axis can exceed the actual transport length after EOF.
+    // Exercise both real QML mappers, including an old peer with no axis.
+    const auto actualMediaA=studio.deckMediaMeta(0);
+    const auto actualMediaB=studio.deckMediaMeta(1);
+    const double actualFrames=studio.deckTransportState(0).value("count").toDouble();
+    QVERIFY(actualFrames>0);
+    QVariantMap axisMedia=actualMediaA;
+    axisMedia["waveFrameCount"]=actualFrames*2.;
+    axisMedia["wave"]=QString(17,QLatin1Char('?'));
+    axisMedia["smallWave"]=QStringLiteral("??");
+    QVariant bin;
+    auto binAt=[&](QQuickItem* item,double frame) {
+      return QMetaObject::invokeMethod(item,"waveBinAtFrame",Q_RETURN_ARG(QVariant,bin),Q_ARG(QVariant,QVariant(frame)));
+    };
+    QVERIFY(live->setProperty("deckMedia",QVariantList{axisMedia,actualMediaB}));
+    QTRY_COMPARE_WITH_TIMEOUT(scope->property("waveFrameCount").toDouble(),actualFrames*2.,1000);
+    QVERIFY(binAt(scope,actualFrames/2.)); QCOMPARE(bin.toDouble(),4.25);
+    QVERIFY(binAt(overviewA,actualFrames/2.)); QCOMPARE(bin.toDouble(),17./64.);
+    const auto axisKey=scope->property("renderKey").toString();
+    axisMedia.remove("waveFrameCount");
+    QVERIFY(live->setProperty("deckMedia",QVariantList{axisMedia,actualMediaB}));
+    QTRY_COMPARE_WITH_TIMEOUT(scope->property("waveFrameCount").toDouble(),actualFrames,1000);
+    QVERIFY(binAt(scope,actualFrames/2.)); QCOMPARE(bin.toDouble(),8.5);
+    QVERIFY(scope->property("renderKey").toString()!=axisKey);
+    QVERIFY(live->setProperty("deckMedia",QVariantList{actualMediaA,actualMediaB}));
+    axisMedia["waveFrameCount"]=actualFrames*2.;
+    window->setProperty("activeWorkspace",6);
+    auto* lane0=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomFourLane0"));
+    auto* graph0=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomFourWave0"));
+    auto* fourView=findVisual(findVisual,window->contentItem(),QStringLiteral("phantomFourDeckView"));
+    QVERIFY(lane0 && graph0 && fourView);
+    QTRY_VERIFY_WITH_TIMEOUT(graph0->isVisible(),1000);
+    QVERIFY(fourView->setProperty("zoom",1));
+    QVERIFY(lane0->setProperty("media",axisMedia));
+    QTRY_COMPARE_WITH_TIMEOUT(graph0->property("waveFrameCount").toDouble(),actualFrames*2.,1000);
+    QVERIFY(binAt(graph0,actualFrames/2.)); QCOMPARE(bin.toDouble(),17./64.);
+    QVERIFY(fourView->setProperty("zoom",2));
+    QVERIFY(binAt(graph0,actualFrames/2.)); QCOMPARE(bin.toDouble(),4.25);
+    axisMedia.remove("waveFrameCount");
+    QVERIFY(lane0->setProperty("media",axisMedia));
+    QTRY_COMPARE_WITH_TIMEOUT(graph0->property("waveFrameCount").toDouble(),actualFrames,1000);
+    QVERIFY(binAt(graph0,actualFrames/2.)); QCOMPARE(bin.toDouble(),8.5);
+    QVERIFY(lane0->setProperty("media",actualMediaA));
+    QVERIFY(fourView->setProperty("zoom",1));
+    window->setProperty("activeWorkspace",0);
+    QTRY_VERIFY_WITH_TIMEOUT(scope->isVisible(),1000);
+    QCOMPARE(studio.deckTransportState(0).value("count").toDouble(),actualFrames);
+    // Actual vertical drag moves the authoritative playhead, not a cosmetic cursor.
+    studio.audioEngine().deck(0).playhead=48000.;
+    QTRY_COMPARE_WITH_TIMEOUT(scope->property("paintKey").toString().section('|',1,1),QStringLiteral("48000"),1500);
+    (void)window->grabWindow();QTest::qWait(40);
+    const QPoint dragStart=scope->mapToScene(scope->boundingRect().center()).toPoint();
+    const auto dragTrack=studio.deckTransportState(0);
+    const auto speed=dragTrack.value("speed").toDouble();
+    const auto rate=dragTrack.value("rate").toDouble();
+    const double expected=48000.+20.*10.*rate*speed/scope->height();
+    QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,dragStart);
+    QTest::mouseMove(window,dragStart-QPoint(0,20),50);
+    QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,dragStart-QPoint(0,20));
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.deckTransportState(0).value("frame").toDouble()-expected)<128.,1000);
+    QVERIFY(studio.state(0).value("playing").toBool());
     studio.audioEngine().deck(0).playhead=48000.;
     studio.audioEngine().deck(1).playhead=48000.;
     QCOMPARE(studio.state(0).value("frame").toLongLong(),48000LL);
@@ -2167,7 +2269,136 @@ private slots:
     QCOMPARE(studio.exportMidiProfile(),before);
   }
 
-  void testStereoAntiphaseWaveformAndCacheV2() {
+  void testWaveBandEnergyDominance() {
+    // Exact shared encoder: existing peak quantization, stereo energy at both
+    // sample rates, not the spectral band of the loudest instantaneous sample.
+    constexpr double pi=3.141592653589793;
+    auto generate=[&](int rate,int i,int kind) {
+      const double t=i/double(rate);
+      float l=0,r=0;
+      if(kind==0)l=r=float(.35*std::sin(2*pi*55*t));
+      if(kind==1)l=r=float(.35*std::sin(2*pi*800*t));
+      if(kind==2)l=r=float(.35*std::sin(2*pi*4200*t));
+      if(kind==3)l=r=float(.32*std::sin(2*pi*55*t)+(i%(rate/100)==0?.65:0.));
+      if(kind==4){l=float(.35*std::sin(2*pi*55*t));r=-l;}
+      if(kind==5){l=float(.55*std::sin(2*pi*55*t));r=float(.20*std::sin(2*pi*4200*t));}
+      if(kind==6){l=float(.20*std::sin(2*pi*55*t));r=float(.55*std::sin(2*pi*4200*t));}
+      return std::array<float,2>{l,r};
+    };
+    const std::array<unsigned,7> expected{0,1,2,0,0,0,2};
+    for(int rate:{12000,48000})for(int kind=0;kind<8;++kind) {
+      djfila::WaveBandBin bin(rate);int correct=0,seen=0;
+      for(int i=0;i<rate*2;++i) {
+        const auto pcm=generate(rate,i,kind);bin.add(pcm[0],pcm[1]);
+        if((i+1)%(rate/100)==0) {
+          const unsigned code=bin.encoded();bin.clearBin();
+          if(kind==7){QCOMPARE(code,0U);continue;}
+          QVERIFY((code&15)>=7U);++seen;if((code>>4)==expected[kind])++correct;
+        }
+      }
+      if(kind!=7)QVERIFY2(correct>=seen*9/10,"Per-bin stereo energy failed dominant frequency fixture");
+    }
+    QTemporaryDir dir;QVERIFY(dir.isValid());
+    constexpr int rate=48000,frames=rate*2;
+    const auto write=[&](int kind) {
+      const QString path=dir.filePath(QStringLiteral("band-%1.wav").arg(kind));QFile f(path);
+      if(!f.open(QIODevice::WriteOnly))return QString();
+      QDataStream s(&f);s.setByteOrder(QDataStream::LittleEndian);
+      s.writeRawData("RIFF",4);s<<quint32(36+frames*4);s.writeRawData("WAVEfmt ",8);
+      s<<quint32(16)<<quint16(1)<<quint16(2)<<quint32(rate)<<quint32(rate*4)<<quint16(4)<<quint16(16);
+      s.writeRawData("data",4);s<<quint32(frames*4);
+      QByteArray bytes(frames*4,0);
+      for(int i=0;i<frames;++i){const auto v=generate(rate,i,kind);
+        for(int c=0;c<2;++c)qToLittleEndian(qint16(std::lround(std::clamp(v[c],-1.f,1.f)*32767.f)),bytes.data()+4*i+2*c);}
+      return f.write(bytes)==bytes.size()?path:QString();
+    };
+    auto assertWave=[&](const QString& wave,int kind) {
+      QVERIFY(!wave.isEmpty());int correct=0,seen=0;
+      for(auto c:wave){const unsigned code=unsigned(c.unicode()-48);
+        if(kind==7){QCOMPARE(code,0U);continue;}
+        if(code&15){++seen;if((code>>4)==expected[kind])++correct;}
+      }
+      if(kind!=7){QVERIFY(seen>0);QVERIFY(correct>=seen*9/10);}
+    };
+    std::atomic_bool cancel{false};
+    for(int kind=0;kind<8;++kind) {
+      const QString path=write(kind);QVERIFY(!path.isEmpty());
+      djfila::Media media(path);QVERIFY(media.prepare());assertWave(media.waveform(),kind);
+      const auto full=djfila::Overview::compute(path,frames,cancel);
+      QCOMPARE(full.detail.size(),qsizetype(frames/480));assertWave(full.detail,kind);
+      QCOMPARE(full.coveredFrames,size_t(frames));
+      QVERIFY(!full.small.isEmpty());
+      QCOMPARE(djfila::Overview::compute(path,frames,cancel).detail,full.detail);
+      // Overspecified coverage simulates premature EOF; never publish/save
+      // a larger zero-filled overview under the same file key.
+      const auto shortRead=djfila::Overview::compute(path,frames+48000,cancel);
+      QVERIFY(shortRead.detail.isEmpty());QVERIFY(shortRead.small.isEmpty());
+      QCOMPARE(djfila::Overview::compute(path,frames,cancel).detail,full.detail);
+    }
+    // A bounded clean-EOF discrepancy is accepted, with absent tail markers,
+    // coverage stored atomically and exact original coordinate on cache hits.
+    const QString shortPadding=dir.filePath("band-0.wav");
+    const auto padded=djfila::Overview::compute(shortPadding,frames+960,cancel);
+    QCOMPARE(padded.coveredFrames,size_t(frames));
+    QCOMPARE(padded.detail.size(),qsizetype((frames+960)/480));
+    QCOMPARE(padded.detail.right(2),QStringLiteral("  "));
+    // QML masks (char-48)&15; absent tail is zero energy while the string
+    // retains its exact position through JSON/QString serialization.
+    QCOMPARE((padded.detail.back().unicode()-48)&15,0);
+    const auto serialized=QJsonDocument::fromVariant(QVariantMap{{"wave",padded.detail},{"smallWave",padded.small}}).toJson(QJsonDocument::Compact);
+    const auto roundTrip=QJsonDocument::fromJson(serialized).toVariant().toMap();
+    QCOMPARE(roundTrip.value("wave").toString(),padded.detail);
+    QCOMPARE(roundTrip.value("smallWave").toString(),padded.small);
+    const auto paddedReload=djfila::Overview::compute(shortPadding,frames+960,cancel);
+    QCOMPARE(paddedReload.coveredFrames,padded.coveredFrames);
+    QCOMPARE(paddedReload.detail,padded.detail);
+    const auto exact=djfila::Overview::compute(shortPadding,frames,cancel);
+    QCOMPARE(exact.coveredFrames,size_t(frames));QVERIFY(!exact.detail.contains(QChar(32)));
+#ifndef Q_OS_ANDROID
+    // Native media prepare reports compressed metadata duration, not always
+    // actual decoded coverage (MP3 VBR/CBR priming, AAC padding).
+    const auto ffmpeg=QStandardPaths::findExecutable("ffmpeg");
+    QVERIFY(!ffmpeg.isEmpty());
+    for(const auto& encoding: {QStringList{"cbr.mp3","-codec:a","libmp3lame","-b:a","128k"},
+                               QStringList{"vbr.mp3","-codec:a","libmp3lame","-q:a","3"},
+                               QStringList{"aac.m4a","-codec:a","aac","-b:a","128k"}}) {
+      const QString path=dir.filePath(encoding.first());
+      const auto args=QStringList{"-nostdin","-v","error","-y","-i",shortPadding}+encoding.mid(1)+QStringList{path};
+      QCOMPARE(QProcess::execute(ffmpeg,args),0);
+      djfila::Media source(path);QVERIFY(source.prepare());
+      const auto requested=source.waveFrameCount();
+      const auto corrected=source.frames();
+      QVERIFY(requested>0 && corrected>0);
+      if(encoding.first().endsWith(".mp3"))QVERIFY(corrected<requested);
+      const auto wave=djfila::Overview::compute(path,requested,cancel);
+      qInfo()<<"Compressed waveform coverage"<<encoding.first()<<requested<<corrected<<wave.coveredFrames;
+      // prepare() already sees the short two-second clip's clean EOF. The
+      // transport length changes, but the provisional wave axis stays fixed.
+      QCOMPARE(source.waveFrameCount(),requested);
+      QCOMPARE(source.waveform().size(),qsizetype(std::clamp<size_t>(requested/480,1,65536)));
+      QVERIFY(!wave.detail.isEmpty());QVERIFY(wave.coveredFrames>0&&wave.coveredFrames<=requested);
+      QVERIFY(requested-wave.coveredFrames<=4096);
+      const auto reload=djfila::Overview::compute(path,requested,cancel);
+      QCOMPARE(reload.coveredFrames,wave.coveredFrames);QCOMPARE(reload.detail,wave.detail);
+      auto studio=std::make_unique<djfila::StudioBackend>();
+      QSignalSpy loaded(studio.get(),&djfila::StudioBackend::loaded);
+      QVERIFY(studio->openTrack(0,path));
+      QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),1,15000);
+      auto meta=studio->deckMediaMeta(0);
+      QVERIFY(meta.value("waveFrameCount").toULongLong()>0);
+      QTRY_VERIFY_WITH_TIMEOUT(!studio->deckMediaMeta(0).value("smallWave").toString().isEmpty(),15000);
+      QCOMPARE(studio->deckMediaMeta(0).value("waveFrameCount").toULongLong(),studio->deckTransportState(0).value("count").toULongLong());
+    }
+#endif
+    const QString cancelled=dir.filePath("cancelled.wav");
+    QVERIFY(QFile::copy(dir.filePath("band-0.wav"),cancelled));
+    cancel=true;
+    QVERIFY(djfila::Overview::compute(cancelled,frames,cancel).detail.isEmpty());
+    cancel=false;
+    QVERIFY(djfila::Overview::compute(dir.filePath("missing.wav"),frames,cancel).detail.isEmpty());
+  }
+
+  void testStereoAntiphaseWaveformAndCacheV3() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     auto writeStereoWav = [](const QString& path, int seconds, double freqHz, bool antiphase) -> bool {
@@ -2225,7 +2456,14 @@ private slots:
       return best;
     };
 
-    // 2. Overview::compute must ignore wave-v1, decode stereo without anti-phase cancellation, and cache in wave-v2.
+    // 2. Both old cache versions can contain peak-sample band labels.
+    QDir v2Dir(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/wave-v2"));
+    QVERIFY(v2Dir.mkpath(QStringLiteral(".")));
+    {
+      QFile stale(v2Dir.filePath(QString::fromLatin1(hash) + QStringLiteral(".peaks")));
+      QVERIFY(stale.open(QIODevice::WriteOnly));
+      QCOMPARE(stale.write(QByteArray(static_cast<qsizetype>(bins), '0')), static_cast<qint64>(bins));
+    }
     std::atomic_bool cancel{false};
     const auto overview = djfila::Overview::compute(antiPath, frames, cancel);
     QCOMPARE(overview.detail.size(), static_cast<qsizetype>(bins));
@@ -2233,8 +2471,8 @@ private slots:
     QVERIFY2(maxAmpOf(overview.detail) >= 8, "Anti-phase stereo overview collapsed to silence or read stale wave-v1 cache");
     QVERIFY2(maxAmpOf(overview.small) >= 8, "Anti-phase stereo smallWave collapsed to silence");
 
-    QDir v2Dir(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/wave-v2"));
-    QVERIFY(QFileInfo(v2Dir.filePath(QString::fromLatin1(hash) + QStringLiteral(".peaks"))).isFile());
+    QDir v3Dir(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/wave-v3"));
+    QVERIFY(QFileInfo(v3Dir.filePath(QString::fromLatin1(hash) + QStringLiteral(".peaks"))).isFile());
     const auto cached = djfila::Overview::compute(antiPath, frames, cancel);
     QCOMPARE(cached.detail, overview.detail);
     QCOMPARE(cached.small, overview.small);
@@ -3826,5 +4064,6 @@ private slots:
 
 QTEST_MAIN(DjFilaQtIntegrationTests)
 #include "qt_integration_tests.moc"
+
 
 

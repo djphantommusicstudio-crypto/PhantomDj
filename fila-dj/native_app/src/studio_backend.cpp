@@ -777,6 +777,7 @@ void StudioBackend::rebuildWaveSummary(int deckIdx) {
   const std::size_t n = d.audioL.size();
   if (!n) {
     deckMeta_[deckIdx].waveSummary.clear();
+    deckMeta_[deckIdx].waveFrameCount=0;
     deckMeta_[deckIdx].smallWave.clear();
     ++deckMeta_[deckIdx].mediaRevision;
     return;
@@ -813,6 +814,7 @@ void StudioBackend::rebuildWaveSummary(int deckIdx) {
     small.append(best);
   }
   deckMeta_[deckIdx].waveSummary = std::move(out);
+  deckMeta_[deckIdx].waveFrameCount=n;
   deckMeta_[deckIdx].smallWave = std::move(small);
   ++deckMeta_[deckIdx].mediaRevision;
 }
@@ -1036,6 +1038,7 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
       library_.prepend(entry);
       saveEntry(entry);
       meta.waveSummary.clear();
+      meta.waveFrameCount=0;
       meta.smallWave.clear();
       meta.profile.clear();
       meta.cover.clear();
@@ -1045,11 +1048,18 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
         if (gen != generation_[id].load()) return;
         auto wave=Overview::compute(path,frames,pauseIndex_);
         if (gen != generation_[id].load()) return;
-        wave.profile=trackProfile(wave.detail,frames/48000.);
-        QMetaObject::invokeMethod(this,[this,catalogPath,id,gen,wave] {
+        // The waveform retains the declared time coordinate; exclude any
+        // clean-EOF padding tail from section/silence inference.
+        if(wave.coveredFrames && frames) {
+          const auto coveredBins=qsizetype((uint64_t(wave.coveredFrames)*size_t(wave.detail.size())+frames-1)/frames);
+          wave.profile=trackProfile(wave.detail.left(coveredBins),wave.coveredFrames/48000.);
+          wave.profile["coveredFrames"]=qulonglong(wave.coveredFrames);
+        }
+        QMetaObject::invokeMethod(this,[this,catalogPath,id,gen,wave,frames] {
           if (generation_[id]!=gen) return;
           auto& meta=deckMeta_[id];
           meta.waveSummary=wave.detail;
+          meta.waveFrameCount=wave.detail.isEmpty()?0:frames;
           meta.smallWave=wave.small;
           meta.cover=wave.cover;
           meta.profile=wave.profile;
@@ -1606,6 +1616,8 @@ QVariantMap StudioBackend::state(int deckIdx) const {
   m[QStringLiteral("key")] = meta.key;
   m[QStringLiteral("wave")] = meta.waveSummary.isEmpty() && d.stream && sources_[deckIdx] ? sources_[deckIdx]->waveform() : meta.waveSummary;
   m["smallWave"]=meta.smallWave;
+  m["waveFrameCount"]=qulonglong(meta.waveSummary.isEmpty() && sources_[deckIdx]
+      ? sources_[deckIdx]->waveFrameCount() : (meta.waveFrameCount?meta.waveFrameCount:d.frames()));
   m["cover"]=meta.cover;
   m[QStringLiteral("count")] = static_cast<qint64>(d.frames());
   m[QStringLiteral("frame")] = static_cast<qint64>(d.playhead);
@@ -1740,6 +1752,8 @@ QVariantMap StudioBackend::deckMediaMeta(int deckIdx) const {
       ? sources_[deckIdx]->waveform()
       : meta.waveSummary;
   m[QStringLiteral("smallWave")] = meta.smallWave;
+  m[QStringLiteral("waveFrameCount")]=qulonglong(meta.waveSummary.isEmpty() && sources_[deckIdx]
+      ? sources_[deckIdx]->waveFrameCount() : (meta.waveFrameCount?meta.waveFrameCount:d.frames()));
   QVariantList suggested;
   for (const auto& sc : meta.smart.suggestedCues) {
     if (suggested.size() >= 4) break;
@@ -2935,5 +2949,6 @@ QVariantMap StudioBackend::hardwareCapsMap() const {
 }
 
 } // namespace djfila
+
 
 

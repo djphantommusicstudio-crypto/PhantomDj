@@ -1,4 +1,5 @@
 #include "overview.hpp"
+#include "wave_band_bin.hpp"
 #ifdef DJFILA_HAS_LIBAV
 #include "local_decoder.hpp"
 #endif
@@ -23,12 +24,20 @@ QString reduce(const QString& peaks) {
   QString small;
   small.reserve((peaks.size()+15)/16);
   for (qsizetype i=0;i<peaks.size();i+=16) {
-    QChar best(48);
-    for (qsizetype j=i;j<std::min(i+16,peaks.size());++j)
-      if ((peaks[j].unicode()&15)>(best.unicode()&15)) best=peaks[j];
+    QChar best(32); // uncovered tail is absent, not scanned silence
+    for (qsizetype j=i;j<std::min(i+16,peaks.size());++j) {
+      const auto sample=peaks[j];
+      if(sample.unicode()>=48 && (best.unicode()<48 || (sample.unicode()&15)>(best.unicode()&15)))best=sample;
+    }
     small.append(best);
   }
   return small;
+}
+// 85ms is enough for common codec padding while remaining far below a
+// missing musical section. Only clean end-of-stream can use this tolerance.
+constexpr size_t maxCleanEofShortfall=4096;
+bool acceptableCoverage(size_t declared,size_t covered) {
+  return covered>0 && covered<=declared && declared-covered<=maxCleanEofShortfall;
 }
 void save(const QString& file,const QByteArray& content) {
   QSaveFile out(file);
@@ -42,18 +51,44 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
   QFileInfo fi(path);
   auto key=path.toUtf8()+'\0'+QByteArray::number(fi.size())+'-'+QByteArray::number(fi.lastModified().toMSecsSinceEpoch());
   auto hash=QCryptographicHash::hash(key,QCryptographicHash::Sha256).toHex();
-  QDir cache(QStandardPaths::writableLocation(QStandardPaths::CacheLocation)+"/wave-v2");
+  QDir cache(QStandardPaths::writableLocation(QStandardPaths::CacheLocation)+"/wave-v3");
   if (!cache.mkpath(".")) return result;
   QString stem=cache.filePath(QString::fromLatin1(hash));
   QFile prior(stem+".peaks");
   QString cover=stem+".jpg";
   if (QFileInfo(cover).isFile()) result.cover=QUrl::fromLocalFile(cover).toString();
   const auto bins=std::clamp<size_t>(frames/480,1,65536);
-  if (prior.size()==qint64(bins) && prior.open(QIODevice::ReadOnly)) {
-    result.detail=QString::fromLatin1(prior.read(bins));
-    result.small=reduce(result.detail);
-    return result;
+  // One atomic v3 file records both the requested time coordinate and exact
+  // decoded coverage. Unscanned tail marker ' ' has zero display amplitude,
+  // unlike '0' which is a measured silent bin. Reject malformed/stale payload.
+  if (prior.size()>qint64(bins) && prior.size()<=qint64(bins+64) && prior.open(QIODevice::ReadOnly)) {
+    const auto header=prior.readLine(64).trimmed().split(':');
+    bool declaredOk=false,coveredOk=false;
+    const auto declared=header.size()==2?header[0].toULongLong(&declaredOk):0;
+    const auto covered=header.size()==2?header[1].toULongLong(&coveredOk):0;
+    const auto bytes=prior.read(bins+1);
+    if(!cancel && declaredOk && coveredOk && declared==frames && covered<=frames &&
+        acceptableCoverage(frames,size_t(covered)) && bytes.size()==qint64(bins)) {
+      const size_t coveredBins=size_t((uint64_t(covered)*bins+frames-1)/frames);
+      bool valid=true;
+      for(size_t i=0;i<bins;++i) {
+        const char c=bytes.at(qsizetype(i));
+        if(i<coveredBins ? (c<48||c>95) : c!=32){valid=false;break;}
+      }
+      if(valid){result.coveredFrames=size_t(covered);result.detail=QString::fromLatin1(bytes);
+        result.small=reduce(result.detail);return result;}
+    }
   }
+  prior.close(); // allow atomic replacement of a stale v3 file on Windows
+  auto publish=[&](QString detail,size_t covered) {
+    if(cancel || !acceptableCoverage(frames,covered))return;
+    const size_t coveredBins=size_t((uint64_t(covered)*bins+frames-1)/frames);
+    for(size_t i=coveredBins;i<bins;++i)detail[qsizetype(i)]=QChar(32);
+    result.coveredFrames=covered;
+    result.detail=detail;result.small=reduce(detail);
+    const auto header=QByteArray::number(qulonglong(frames))+":"+QByteArray::number(qulonglong(covered))+"\n";
+    save(prior.fileName(),header+detail.toLatin1());
+  };
 #if defined(Q_OS_ANDROID)
 #if defined(DJFILA_HAS_LIBAV)
   // In-process bounded libav* overview generation on Android (zero external ffmpeg process).
@@ -61,31 +96,27 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
   if (!dec.open(path)) return result;
   QString detail(bins, QChar(48));
   std::vector<float> buf(4096 * 2);
-  float low = 0.0f, mid = 0.0f;
+  WaveBandBin bandBin(48000.);
+  qsizetype activeBin=-1;
+  auto finishBin=[&] {if(activeBin>=0)detail[activeBin]=QChar(48+bandBin.encoded());bandBin.clearBin();};
   size_t framePos = 0;
+  bool invalid=false, cleanEof=false;
   while (!cancel && framePos < frames) {
     const int got = dec.read(qint64(framePos), buf.data(), 4096);
-    if (got <= 0) break;
+    if (got <= 0) {cleanEof=got==0;break;}
     for (int i = 0; i < got && framePos < frames; ++i, ++framePos) {
       const float l = buf[2 * i], r = buf[2 * i + 1];
-      if (!std::isfinite(l) || !std::isfinite(r)) continue;
-      const float mono = 0.5f * (l + r);
-      const float peak = std::max(std::abs(l), std::abs(r));
-      const float x = (std::abs(mono) < 0.25f * peak) ? (std::abs(l) >= std::abs(r) ? l : r) : mono;
-      low += 0.028f * (x - low);
-      mid += 0.33f * (x - mid);
-      const float a = std::abs(low), b = std::abs(mid - low), c = std::abs(x - mid);
-      const int band = a > b && a > c ? 0 : (b > c ? 1 : 2);
+      if(!std::isfinite(l)||!std::isfinite(r)){invalid=true;continue;}
       const auto bin = std::min<qsizetype>(static_cast<qsizetype>(bins - 1),
           static_cast<qsizetype>((static_cast<std::uint64_t>(framePos) * static_cast<std::uint64_t>(bins)) / static_cast<std::uint64_t>(frames)));
-      const int amp = int(std::min(15.f, peak * 22.f));
-      if (amp > ((detail.at(bin).unicode() - 48) & 15)) detail[bin] = QChar(48 + 16 * band + amp);
+      if(bin!=activeBin){finishBin();activeBin=bin;}
+      bandBin.add(l,r);
     }
   }
-  if (!cancel && framePos > 0) {
-    result.detail = detail;
-    result.small = reduce(detail);
-    save(prior.fileName(), detail.toLatin1());
+  // A small clean EOF discrepancy can be normal compressed priming/padding.
+  // Errors, cancellation and a material missing interval stay provisional.
+  if (!cancel && !invalid && (framePos==frames || cleanEof)) {
+    finishBin();publish(detail,framePos);
   }
 #endif
   return result;
@@ -115,8 +146,11 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
   proc.start(program,input+QStringList{"-map","0:a:0","-vn","-ac","2","-ar","12000","-f","f32le","pipe:1"});
   if (!proc.waitForStarted()) return result;
   QString detail(bins,QChar(48));
-  float low=0,mid=0;
+  WaveBandBin bandBin(12000.);
+  qsizetype activeBin=-1;
+  auto finishBin=[&] {if(activeBin>=0)detail[activeBin]=QChar(48+bandBin.encoded());bandBin.clearBin();};
   size_t n=0;
+  bool invalid=false;
   QByteArray residual;
   while (proc.state()!=QProcess::NotRunning || proc.bytesAvailable()) {
     if (cancel) { proc.kill(); proc.waitForFinished(); return result; }
@@ -127,27 +161,23 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
       float l, r;
       std::memcpy(&l,residual.constData()+pos,4);
       std::memcpy(&r,residual.constData()+pos+4,4);
-      if (!std::isfinite(l) || !std::isfinite(r)) continue;
-      const float mono=0.5f*(l+r);
-      const float peak=std::max(std::abs(l),std::abs(r));
-      const float x=(std::abs(mono)<0.25f*peak) ? (std::abs(l)>=std::abs(r) ? l : r) : mono;
-      low+=0.1f*(x-low);
-      mid+=0.66f*(x-mid);
-      const float a=std::abs(low),b=std::abs(mid-low),c=std::abs(x-mid);
-      const int band=a>b && a>c ? 0 : (b>c ? 1 : 2);
+      if(n>=((frames+3)/4))continue;
+      if(!std::isfinite(l)||!std::isfinite(r)){invalid=true;continue;}
       const auto bin=std::min<qsizetype>(static_cast<qsizetype>(bins-1),
           static_cast<qsizetype>((static_cast<std::uint64_t>(n)*4ULL*static_cast<std::uint64_t>(bins))/static_cast<std::uint64_t>(frames)));
-      const int amp=int(std::min(15.f,peak*22.f));
-      if (amp>((detail.at(bin).unicode()-48)&15)) detail[bin]=QChar(48+16*band+amp);
+      if(bin!=activeBin){finishBin();activeBin=bin;}
+      bandBin.add(l,r);
     }
     residual.remove(0,pos);
   }
-  if (n && proc.exitCode()==0 && proc.exitStatus()==QProcess::NormalExit) {
-    result.detail=detail;
-    result.small=reduce(detail);
-    save(prior.fileName(),detail.toLatin1());
+  if (!cancel && !invalid && residual.isEmpty() && proc.exitCode()==0 && proc.exitStatus()==QProcess::NormalExit) {
+    finishBin();
+    // FFmpeg 12 kHz is on the same 48 kHz timeline (up to 3-frame rounding).
+    // Extra decoded padding is deliberately outside the requested geometry.
+    publish(detail,n>=((frames+3)/4)?frames:n*4);
   }
   return result;
 #endif
 }
 }
+

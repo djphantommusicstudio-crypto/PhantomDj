@@ -1,4 +1,5 @@
 #include "media.hpp"
+#include "wave_band_bin.hpp"
 #include "wav_reader.hpp"
 #include <QFile>
 #include <QFileInfo>
@@ -111,7 +112,8 @@ bool Media::prepare() {
   double seconds = format["duration"].toDouble();
   if (!std::isfinite(seconds) || seconds<=0 || seconds>86400*30) return false;
   length = size_t(std::ceil(seconds*48000));
-  wave=QString(int(std::clamp<size_t>(frames()/480,1,65536)),QChar(48));
+  waveFrameCount_=frames();
+  wave=QString(int(std::clamp<size_t>(waveFrameCount_/480,1,65536)),QChar(48));
   tags = format["tags"].toMap();
   if (fill(0)!=PlaybackAvailability::Ready || frames()<2) return false;
   for (size_t i=0;i<std::min(chunk,frames());++i) {
@@ -170,22 +172,27 @@ PlaybackAvailability Media::fill(size_t index) {
   QString peaks=waveform();
   const size_t total=frames();
   if (!peaks.isEmpty() && total>0) {
-    float low=0,mid=0;
+    WaveBandBin bandBin(48000.);
+    qsizetype activeBin=-1;
+    auto finishBin=[&] {
+      if(activeBin>=0) {
+        const unsigned code=bandBin.encoded();
+        // Provisional windows may overlap a wide bin. Keep the strongest
+        // peak observed until the full ordered overview replaces this map.
+        if((code&15)>=(unsigned(peaks.at(activeBin).unicode()-48)&15))
+          peaks[activeBin]=QChar(48+code);
+      }
+      bandBin.clearBin();
+    };
     const auto pSize=static_cast<std::uint64_t>(peaks.size());
-    for (size_t i=0;i<n && index*chunk+i<total;++i) {
+    // Exclude the one-frame interpolation guard (next chunk's first sample).
+    for (size_t i=0;i<std::min(n,chunk) && index*chunk+i<total && index*chunk+i<waveFrameCount_;++i) {
       const float l=slot.pcm[2*i], r=slot.pcm[2*i+1];
-      if (!std::isfinite(l) || !std::isfinite(r)) continue;
-      const float mono=0.5f*(l+r);
-      const float peak=std::max(std::abs(l),std::abs(r));
-      const float x=(std::abs(mono)<0.25f*peak) ? (std::abs(l)>=std::abs(r) ? l : r) : mono;
-      low+=0.028f*(x-low);
-      mid+=0.33f*(x-mid);
-      const float a=std::abs(low),b=std::abs(mid-low),c=std::abs(x-mid);
-      const int band=a>b && a>c ? 0 : (b>c ? 1 : 2);
-      const auto bin=std::min<qsizetype>(peaks.size()-1,static_cast<qsizetype>((static_cast<std::uint64_t>(index*chunk+i)*pSize)/static_cast<std::uint64_t>(total)));
-      const int amp=int(std::min(15.f,peak*22.f));
-      if (amp>((peaks.at(bin).unicode()-48)&15)) peaks[bin]=QChar(48+band*16+amp);
+      const auto bin=std::min<qsizetype>(peaks.size()-1,static_cast<qsizetype>((static_cast<std::uint64_t>(index*chunk+i)*pSize)/static_cast<std::uint64_t>(waveFrameCount_)));
+      if(bin!=activeBin){finishBin();activeBin=bin;}
+      bandBin.add(l,r);
     }
+    finishBin();
     { std::lock_guard lock(waveMutex); wave=std::move(peaks); }
   }
   return PlaybackAvailability::Ready;
@@ -275,3 +282,4 @@ void Media::retry() noexcept {
   retryGeneration.fetch_add(1);
 }
 }
+

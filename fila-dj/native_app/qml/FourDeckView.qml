@@ -61,13 +61,14 @@ ColumnLayout {
                 color: root.tok("surface", "#12141E")
                 border.color: track && track.playing ? root.deckColors[lane.index] : root.tok("border", "#272C40")
                 property var track: ({mediaRev:0, waveProvisional:false, count:0, frame:0, rate:48000, speed:1, bpm:0, bpmState:"empty", playing:false, cues:[]})
-                property var media: ({mediaRev:0, name:"", key:"", wave:"", smallWave:""})
+                objectName: "phantomFourLane" + index
+                property var media: ({mediaRev:0, name:"", key:"", wave:"", smallWave:"", waveFrameCount:0})
                 property double lastProvisionalMs: 0
                 property var profile: ({})
                 function refreshMedia() {
                     if (!root.visible || !root.appForeground) return
                     const m = (typeof studio.deckMediaMeta === "function") ? studio.deckMediaMeta(index) : studio.state(index)
-                    media = m || ({mediaRev:0, name:"", key:"", wave:"", smallWave:""})
+                    media = m || ({mediaRev:0, name:"", key:"", wave:"", smallWave:"", waveFrameCount:0})
                     lastProvisionalMs = Date.now()
                     root.mediaMetaFetchCount++
                 }
@@ -114,6 +115,7 @@ ColumnLayout {
                     }
                     Canvas {
                         id: graph
+                        objectName: "phantomFourWave" + lane.index
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         property real span: Math.max(1,(lane.track.count || 1)/Math.max(1, root.zoom))
@@ -122,6 +124,13 @@ ColumnLayout {
                             const m = lane.media || ({})
                             return String((root.zoom === 1 && m.smallWave) ? m.smallWave : (m.wave || ""))
                         }
+                        readonly property real waveFrameCount: {
+                            const axis = Number(lane.media && lane.media.waveFrameCount || 0)
+                            return axis > 0 && isFinite(axis) ? axis : Math.max(1, Number(lane.track && lane.track.count || 1))
+                        }
+                        readonly property real logicalWaveBins: root.zoom === 1 && lane.media && lane.media.smallWave && lane.media.wave
+                            ? String(lane.media.wave).length / 16 : waveSamples.length
+                        function waveBinAtFrame(frame) { return Number(frame) * logicalWaveBins / waveFrameCount }
                         // Pixel-quantized key avoids sub-pixel repaints across all 4 deck lanes.
                         readonly property string renderKey: {
                             const t = lane.track || ({})
@@ -131,7 +140,7 @@ ColumnLayout {
                             const p = lane.profile || ({})
                             return [t.count, framePx, t.rate, t.bpm, t.beatFrame, t.loop, t.start, t.end,
                                     String(t.cues || ""), p.drop, p.breakdown,
-                                    root.zoom, root.vertical, root.tok("activeId", "spectre")].join("|")
+                                    root.zoom, root.vertical, waveFrameCount, logicalWaveBins, Number(lane.media && lane.media.mediaRev || 0), root.tok("activeId", "spectre")].join("|")
                         }
                         function safeRequestPaint() {
                             if (root.visible && visible && available && width >= 1 && height >= 1 && root.appForeground) requestPaint()
@@ -185,19 +194,25 @@ ColumnLayout {
                             }
                             if (wave.length>0) {
                                 const playPos=(track.frame-start)*length/span
-                                const binsPerPx=(span/length)*(wave.length/track.count)
                                 const cols=Math.ceil(length)
                                 for (let pos=0;pos<cols;pos++) {
-                                    const f0=(start+span*pos/length)*wave.length/track.count
+                                    const sourceStart=start+span*pos/length
+                                    const sourceEnd=sourceStart+span/length
+                                    if (sourceStart>=track.count) break
+                                    if (sourceEnd<=0) continue
+                                    const f0=waveBinAtFrame(Math.max(0,sourceStart))
+                                    const f1=waveBinAtFrame(Math.min(track.count,sourceEnd))
                                     const i0=Math.floor(f0)
                                     if (i0>=wave.length) break
-                                    const i1=Math.min(wave.length,Math.max(i0+1,Math.ceil(f0+binsPerPx)))
+                                    const i1=Math.min(wave.length,Math.max(i0+1,Math.ceil(f1)))
                                     if (i1<=0) continue
                                     const s0=Math.max(0,i0)
                                     const step=Math.max(1,Math.floor((i1-s0)/12))
                                     let maxAmp=0,e0=0,e1=0,e2=0
                                     for (let k=s0;k<i1;k+=step) {
-                                        const value=wave.charCodeAt(k)-48
+                                        const code=wave.charCodeAt(k)
+                                        if (code<48 || code>95) continue
+                                        const value=code-48
                                         const a=(value&15)/15.0
                                         const b=Math.max(0,Math.min(2,value>>4))
                                         if (a>maxAmp) maxAmp=a
@@ -205,6 +220,7 @@ ColumnLayout {
                                         else if (b===1) { if (a>e1) e1=a }
                                         else { if (a>e2) e2=a }
                                     }
+                                    if (maxAmp<=0) continue
                                     const eSum=e0+e1+e2
                                     let r=palR[0],g=palG[0],bl=palB[0]
                                     if (eSum>0.001) {

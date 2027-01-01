@@ -389,6 +389,7 @@ private:
     QString path;
     QString key;
     QString waveSummary, smallWave, cover;
+    size_t waveFrameCount{}; // static coordinate of authoritative summary
     QVariantMap profile;
     std::array<double, 8> cues{-1, -1, -1, -1, -1, -1, -1, -1};
     SmartAnalysisResult smart;
@@ -517,5 +518,6 @@ private:
 };
 
 } // namespace djfila
+
 
 

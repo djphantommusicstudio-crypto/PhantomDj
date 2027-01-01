@@ -125,7 +125,7 @@ Rectangle {
         frame:0, rate:48000, speed:1, bpm:0, bpmState:"empty", beatFrame:0, playing:false, cues:[],
         cueMask:0, keyLock:false, pfl:false, loop:false, peak:0, syncState:0, syncLabel:"Off"})
     readonly property var emptyMedia: ({mediaRev:0, name:"", key:"", camelot:"", energy:0,
-        wave:"", smallWave:"", cover:"", suggestedCues:[]})
+        wave:"", smallWave:"", waveFrameCount:0, cover:"", suggestedCues:[]})
     // Publish both decks together. Repeater.itemAt() is not a QML notify
     // property, so a binding evaluated before delegate creation can stay
     // attached to an empty object indefinitely.
@@ -192,10 +192,16 @@ Rectangle {
                 const rName = rd ? String(rd.name || "") : ""
                 const rKey = rd ? String(rd.key || "") : ""
                 const rCover = rd ? String(rd.cover || "") : ""
+                // Older remote peers have no static axis; zero deliberately falls back to transport count.
+                const axis = rd ? Number(rd.waveFrameCount || 0) : 0
+                const rev = rd ? Number(rd.mediaRev || 0) : 0
+                const rAxis = isFinite(axis) && axis > 0 ? axis : 0
+                const rRev = isFinite(rev) && rev > 0 ? rev : 0
                 if (!next[i] || next[i].name !== rName || next[i].key !== rKey ||
-                    next[i].cover !== rCover || next[i].wave !== rWave || next[i].smallWave !== rSmall) {
-                    next[i] = {mediaRev: 0, name: rName, key: rKey, camelot: "", energy: 0,
-                               cover: rCover, wave: rWave, smallWave: rSmall, suggestedCues: []}
+                    next[i].cover !== rCover || next[i].wave !== rWave || next[i].smallWave !== rSmall ||
+                    next[i].waveFrameCount !== rAxis || next[i].mediaRev !== rRev) {
+                    next[i] = {mediaRev: rRev, name: rName, key: rKey, camelot: "", energy: 0,
+                               cover: rCover, wave: rWave, smallWave: rSmall, waveFrameCount: rAxis, suggestedCues: []}
                     changed = true
                 }
             } else {
@@ -295,6 +301,8 @@ Rectangle {
     readonly property int waveX: portrait ? 6 : meterW + platterSize + 14
     readonly property int waveW: portrait ? Math.max(1, width - 12) : Math.max(80, width - 2 * waveX)
     readonly property int waveH: portrait ? Math.max(44, midH - platterSize - 8) : midH
+    // Vertical lanes are a desktop-only layout, not a separate playback mode.
+    readonly property bool verticalWaveforms: !phone && !touchMixer && !portrait && width >= 1000 && waveH >= 180 && waveW >= 180
     readonly property int wheelY: portrait ? midY + waveH + 5 : midY
     readonly property int wheelH: portrait ? platterSize : midH
 
@@ -455,22 +463,34 @@ Rectangle {
         required property var mediaNow
         required property int deckId
         property bool overview: false
+        property bool vertical: false
+        readonly property real timeLength: vertical ? height : width
+        readonly property real amplitudeDepth: vertical ? width : height
         property int paintCount: 0
         property int paintRequestCount: 0
         // Static waveform samples come from deckMedia (updated only on load/analysis),
         // preventing 66 Hz JS string churn on 30 ms transport ticks.
         readonly property string waveSamples: mediaNow ? String((overview && mediaNow.smallWave) || mediaNow.wave || "") : ""
+        readonly property real waveFrameCount: {
+            const axis = Number(mediaNow && mediaNow.waveFrameCount || 0)
+            return axis > 0 && isFinite(axis) ? axis : Math.max(1, Number(dataNow && dataNow.count || 1))
+        }
+        // The overview reducer packs 16 detail bins per byte; its last group
+        // can be short. Use fractional logical length to preserve the detail axis.
+        readonly property real logicalWaveBins: overview && mediaNow && mediaNow.smallWave && mediaNow.wave
+            ? String(mediaNow.wave).length / 16 : waveSamples.length
+        function waveBinAtFrame(frame) { return Number(frame) * logicalWaveBins / waveFrameCount }
         readonly property string paintKey: {
             const t = dataNow || ({})
             return [t.count, t.frame, t.rate, t.speed, t.bpm, t.beatFrame,
                     t.loop, t.start, t.end, String(t.cues || ""), liveView.zoom, overview,
-                    liveView.th.activeId].join("|")
+                    vertical, waveFrameCount, logicalWaveBins, Number(mediaNow && mediaNow.mediaRev || 0), liveView.th.activeId].join("|")
         }
         // Pixel-quantized renderKey skips sub-pixel repaints (e.g. ~3 Hz instead of 33 Hz on overview,
         // and 0 Hz when paused or moving < 1 px on main waveforms).
         readonly property string renderKey: {
             const t = dataNow || ({})
-            const wPx = Math.max(1, Math.round(width))
+            const wPx = Math.max(1, Math.round(timeLength))
             const span = overview
                 ? Math.max(1, t.count || 1)
                 : (10 * Math.max(1, t.rate || 48000) * Math.max(0.1, t.speed || 1) / Math.max(1, liveView.zoom))
@@ -478,7 +498,7 @@ Rectangle {
             const framePx = Math.round((t.frame || 0) / framesPerPx)
             return [t.count, framePx, t.rate, t.speed, t.bpm, t.beatFrame,
                     t.loop, t.start, t.end, String(t.cues || ""), liveView.zoom, overview,
-                    liveView.th.activeId].join("|")
+                    vertical, waveFrameCount, logicalWaveBins, Number(mediaNow && mediaNow.mediaRev || 0), liveView.th.activeId].join("|")
         }
         function safeRequestPaint() {
             if (liveView.visible && !liveView.coveredByOverlay && visible && available && width >= 1 && height >= 1 && liveView.appForeground) {
@@ -501,28 +521,34 @@ Rectangle {
             const th = liveView.th
             c.fillStyle = String(overview ? th.waveOverviewBg : th.waveBg)
             c.fillRect(0, 0, width, height)
+            // All drawing below uses (time, depth); only the canvas mapping changes.
+            const len = timeLength, depth = amplitudeDepth
+            function rect(time, amp, duration, breadth) {
+                if (vertical) c.fillRect(amp, time, breadth, duration)
+                else c.fillRect(time, amp, duration, breadth)
+            }
             if(!t || !t.count || !waveSamples || !t.rate || !(t.speed > 0)) {
                 c.fillStyle = String(th.border)
-                c.fillRect(0, height/2, width, 1)
+                rect(0, depth/2, len, 1)
                 return
             }
             let span = overview ? t.count : (10 * t.rate * t.speed / Math.max(1, liveView.zoom))
             if(!(span > 0)) return
             let start = overview ? 0 : (t.frame - span / 2)
-            function px(v){ return (v - start) * width / span }
+            function px(v){ return (v - start) * len / span }
 
             // Subtle horizon hairline anchoring quiet passages
             c.fillStyle = "rgba(255, 255, 255, 0.06)"
-            c.fillRect(0, Math.floor(height / 2), width, 1)
+            rect(0, Math.floor(depth / 2), len, 1)
 
             if(t.loop){
                 const lc = th.loopActive
                 c.fillStyle = Qt.rgba(lc.r, lc.g, lc.b, 0.20)
                 let lx = px(t.start), lw = Math.max(2, px(t.end) - lx)
-                c.fillRect(lx, 0, lw, height)
+                rect(lx, 0, lw, depth)
                 c.fillStyle = String(lc)
-                c.fillRect(lx, 0, 1.5, height)
-                c.fillRect(lx + lw - 1.5, 0, 1.5, height)
+                rect(lx, 0, 1.5, depth)
+                rect(lx + lw - 1.5, 0, 1.5, depth)
             }
 
             if(!overview && t.bpm > 0){
@@ -537,10 +563,11 @@ Rectangle {
                         let x = px(pos)
                         let downbeat = ((n % 4) + 4) % 4 === 0
                         c.fillStyle = String(downbeat ? th.beatGridDownbeat : th.beatGrid)
-                        c.fillRect(x, 0, downbeat ? 1.5 : 1, height)
-                        if(downbeat && height >= 48){
+                        rect(x, 0, downbeat ? 1.5 : 1, depth)
+                        if(downbeat && depth >= 48){
                             c.fillStyle = String(th.textMuted)
-                            c.fillText(String(Math.floor(n/4) + 1), x + 3, 10)
+                            if (vertical) c.fillText(String(Math.floor(n/4) + 1), 3, x + 10)
+                            else c.fillText(String(Math.floor(n/4) + 1), x + 3, 10)
                         }
                     }
                 }
@@ -552,21 +579,28 @@ Rectangle {
             const palB = deckId === 0 ? th.waveAB : th.waveBB
             const coreCol = String(deckId === 0 ? th.waveCoreA : th.waveCoreB)
             const wLen = waveSamples.length
-            const binsPerPx = (span / width) * (wLen / t.count)
-            const playX = overview ? px(t.frame) : (width * 0.5)
-            const maxBarH = Math.max(2, height - 4)
-            const cols = Math.ceil(width)
+            const binsPerPx = waveBinAtFrame(span / len)
+            const playX = overview ? px(t.frame) : (len * 0.5)
+            const maxBarH = Math.max(2, depth - 4)
+            const cols = Math.ceil(len)
             for(let x = 0; x < cols; x++){
-                const f0 = (start + x * span / width) * wLen / t.count
+                const sourceStart = start + x * span / len
+                const sourceEnd = sourceStart + span / len
+                if(sourceStart >= t.count) break
+                if(sourceEnd <= 0) continue
+                const f0 = waveBinAtFrame(Math.max(0, sourceStart))
+                const f1 = waveBinAtFrame(Math.min(t.count, sourceEnd))
                 const i0 = Math.floor(f0)
                 if(i0 >= wLen) break
-                const i1 = Math.min(wLen, Math.max(i0 + 1, Math.ceil(f0 + binsPerPx)))
+                const i1 = Math.min(wLen, Math.max(i0 + 1, Math.ceil(f1)))
                 if(i1 <= 0) continue
                 const s0 = Math.max(0, i0)
                 const step = Math.max(1, Math.floor((i1 - s0) / 12))
                 let maxAmp = 0, e0 = 0, e1 = 0, e2 = 0
                 for(let k = s0; k < i1; k += step){
-                    const v = waveSamples.charCodeAt(k) - 48
+                    const code = waveSamples.charCodeAt(k)
+                    if (code < 48 || code > 95) continue // unavailable provisional bins
+                    const v = code - 48
                     const a = (v & 15) / 15.0
                     const b = Math.min(2, Math.max(0, v >> 4))
                     if(a > maxAmp) maxAmp = a
@@ -575,12 +609,17 @@ Rectangle {
                     else { if(a > e2) e2 = a }
                 }
                 // Light neighbor spectral blend when zoomed in past 1 bin/px
-                if(binsPerPx < 1.0 && s0 > 0 && s0 + 1 < wLen){
-                    const vn = waveSamples.charCodeAt(s0 + 1) - 48
-                    const an = ((vn & 15) / 15.0) * 0.35
-                    const bn = Math.min(2, Math.max(0, vn >> 4))
-                    if(bn === 0) e0 += an; else if(bn === 1) e1 += an; else e2 += an
+                if(binsPerPx < 1.0 && s0 > 0 && s0 + 1 < wLen && (s0 + 1) * waveFrameCount / Math.max(1, logicalWaveBins) < t.count){
+                    const code = waveSamples.charCodeAt(s0 + 1)
+                    if (code >= 48 && code <= 95) {
+                        const vn = code - 48
+                        const an = ((vn & 15) / 15.0) * 0.35
+                        const bn = Math.min(2, Math.max(0, vn >> 4))
+                        if(bn === 0) e0 += an; else if(bn === 1) e1 += an; else e2 += an
+                    }
                 }
+                // A silence/absent bin is the neutral hairline only, not a colored peak.
+                if (maxAmp <= 0) continue
                 const eSum = e0 + e1 + e2
                 let r = palR[0], g = palG[0], bl = palB[0]
                 if(eSum > 0.001){
@@ -592,12 +631,12 @@ Rectangle {
                 const past = x < playX
                 c.globalAlpha = overview ? (past ? 0.38 : 0.95) : (past ? 0.76 : 0.98)
                 c.fillStyle = "rgb(" + r + "," + g + "," + bl + ")"
-                c.fillRect(x, (height - h) * 0.5, 1, h)
+                rect(x, (depth - h) * 0.5, 1, h)
                 if(!overview && maxAmp > 0.18){
                     const coreH = Math.max(1, h * (0.32 + 0.18 * (e2 / Math.max(0.01, eSum))))
                     c.globalAlpha = past ? 0.22 : 0.36
                     c.fillStyle = coreCol
-                    c.fillRect(x, (height - coreH) * 0.5, 1, coreH)
+                    rect(x, (depth - coreH) * 0.5, 1, coreH)
                 }
             }
             c.globalAlpha = 1.0
@@ -607,10 +646,10 @@ Rectangle {
                     let cf = t.cues[q]
                     if(cf >= 0){
                         let cx = px(cf)
-                        if(cx >= -2 && cx <= width + 2){
+                        if(cx >= -2 && cx <= len + 2){
                             c.fillStyle = String(liveView.cuePalette[q])
-                            c.fillRect(cx, 0, 2, height * (overview ? 0.85 : 0.65))
-                            c.fillRect(cx - 2, 0, 6, 4)
+                            rect(cx, 0, 2, depth * (overview ? 0.85 : 0.65))
+                            rect(cx - 2, 0, 6, 4)
                         }
                     }
                 }
@@ -618,7 +657,7 @@ Rectangle {
 
             if(overview){
                 c.fillStyle = String(th.playheadLine)
-                c.fillRect(px(t.frame), 0, 2, height)
+                rect(px(t.frame), 0, 2, depth)
             }
         }
     }
@@ -644,6 +683,8 @@ Rectangle {
     // ==================== CENTRAL STACKED WAVEFORMS (MIDDLE SECTION) ====================
     Rectangle {
         id: waveArena
+        readonly property bool vertical: liveView.verticalWaveforms
+        readonly property real laneTimeLength: vertical ? height : width
         visible: !(liveView.touchMixer && liveView.hubOpen)
         x: liveView.waveX
         y: liveView.midY
@@ -657,21 +698,27 @@ Rectangle {
         Scope {
             id: waveA
             objectName: "phantomWaveA"
-            x: 0; y: 0; width: parent.width; height: Math.max(1, (parent.height - 8) / 2)
+            vertical: waveArena.vertical
+            x: 0; y: 0
+            width: vertical ? Math.max(1, (parent.width - 8) / 2) : parent.width
+            height: vertical ? parent.height : Math.max(1, (parent.height - 8) / 2)
             deckId: 0
             dataNow: liveView.deckSnapshots[0]
             mediaNow: liveView.deckMedia[0]
             MouseArea {
                 anchors.fill: parent
                 enabled: liveView.deckAllowed(0)
-                property real startX: 0
+                property real startPos: 0
                 property real startFrac: 0
-                onPressed: m => { startX = m.x; let t = waveA.dataNow; startFrac = (t && t.count > 0) ? t.frame / t.count : 0 }
+                property bool startVertical: false
+                onPressed: m => { startVertical = waveA.vertical; startPos = startVertical ? m.y : m.x; let t = waveA.dataNow; startFrac = (t && t.count > 0) ? t.frame / t.count : 0 }
                 onPositionChanged: m => {
                     let t = waveA.dataNow
-                    if(pressed && width > 0 && t && t.count > 0 && t.rate > 0 && t.speed > 0){
+                    const len = waveA.timeLength
+                    if(pressed && startVertical === waveA.vertical && len > 0 && t && t.count > 0 && t.rate > 0 && t.speed > 0){
                         let spanFrac = (10 * t.rate * t.speed / Math.max(1, liveView.zoom)) / t.count
-                        liveView.send(0, "seek", 0, Math.max(0, Math.min(1, startFrac - ((m.x - startX) / width) * spanFrac)))
+                        const pos = startVertical ? m.y : m.x
+                        liveView.send(0, "seek", 0, Math.max(0, Math.min(1, startFrac - ((pos - startPos) / len) * spanFrac)))
                     }
                 }
             }
@@ -679,7 +726,10 @@ Rectangle {
 
         // Beat-phase visual comparison seam between Deck A and Deck B
         Rectangle {
-            x: 0; y: Math.max(0, (parent.height - 8) / 2); width: parent.width; height: 8
+            x: waveArena.vertical ? Math.max(0, (parent.width - 8) / 2) : 0
+            y: waveArena.vertical ? 0 : Math.max(0, (parent.height - 8) / 2)
+            width: waveArena.vertical ? 8 : parent.width
+            height: waveArena.vertical ? parent.height : 8
             color: liveView.th.surface
             Canvas {
                 id: phaseSeam
@@ -692,20 +742,20 @@ Rectangle {
                     const b = liveView.deckSnapshots[1] || liveView.emptyTrack
                     return [Math.floor((a.frame || 0) / 256), a.count, a.rate, a.speed, a.bpm, a.beatFrame, a.syncState, a.gridConfirmed,
                             Math.floor((b.frame || 0) / 256), b.count, b.rate, b.speed, b.bpm, b.beatFrame, b.syncState, b.gridConfirmed,
-                            liveView.zoom, liveView.th.activeId].join("|")
+                            liveView.zoom, waveArena.vertical, liveView.th.activeId].join("|")
                 }
                 // Pixel-quantized renderKey skips sub-pixel repaints while keeping beat ticks crisp.
                 readonly property string renderKey: {
                     const a = liveView.deckSnapshots[0] || liveView.emptyTrack
                     const b = liveView.deckSnapshots[1] || liveView.emptyTrack
-                    const wPx = Math.max(1, Math.round(width))
+                    const wPx = Math.max(1, Math.round(waveArena.laneTimeLength))
                     const spanA = 10 * Math.max(1, a.rate || 48000) * Math.max(0.1, a.speed || 1) / Math.max(1, liveView.zoom)
                     const spanB = 10 * Math.max(1, b.rate || 48000) * Math.max(0.1, b.speed || 1) / Math.max(1, liveView.zoom)
                     const fpxA = Math.max(1, spanA / wPx)
                     const fpxB = Math.max(1, spanB / wPx)
                     return [Math.round((a.frame || 0) / fpxA), a.count, a.rate, a.speed, a.bpm, a.beatFrame, a.syncState, a.gridConfirmed,
                             Math.round((b.frame || 0) / fpxB), b.count, b.rate, b.speed, b.bpm, b.beatFrame, b.syncState, b.gridConfirmed,
-                            liveView.zoom, liveView.th.activeId].join("|")
+                            liveView.zoom, waveArena.vertical, liveView.th.activeId].join("|")
                 }
                 function safeRequestPaint() {
                     if (liveView.visible && !liveView.coveredByOverlay && visible && available && width >= 1 && height >= 1 && liveView.appForeground) {
@@ -724,6 +774,12 @@ Rectangle {
                     if(!c) return
                     paintCount++
                     c.clearRect(0, 0, width, height)
+                    const len = waveArena.laneTimeLength
+                    const depth = waveArena.vertical ? width : height
+                    function rect(time, amp, duration, breadth) {
+                        if (waveArena.vertical) c.fillRect(amp, time, breadth, duration)
+                        else c.fillRect(time, amp, duration, breadth)
+                    }
                     const deckCols = [liveView.th.deckA, liveView.th.deckB]
                     for(let dIdx = 0; dIdx < 2; dIdx++){
                         let t = liveView.deckSnapshots[dIdx]
@@ -737,10 +793,10 @@ Rectangle {
                         for(let n = Math.ceil((start - bf) / beat), drawn = 0; bf + n * beat < start + span && drawn < 512; n++, drawn++){
                             let pos = bf + n * beat
                             if(pos < 0) continue
-                            let x = (pos - start) * width / span
+                            let x = (pos - start) * len / span
                             let downbeat = ((n % 4) + 4) % 4 === 0
                             c.globalAlpha = downbeat ? 1.0 : 0.72
-                            c.fillRect(x - (downbeat ? 1.25 : 0.75), dIdx === 0 ? 0 : 4, downbeat ? 2.5 : 1.5, 4)
+                            rect(x - (downbeat ? 1.25 : 0.75), dIdx === 0 ? 0 : depth / 2, downbeat ? 2.5 : 1.5, depth / 2)
                         }
                     }
                     c.globalAlpha = 1.0
@@ -754,10 +810,10 @@ Rectangle {
                     if(verifiedBeatLock){
                         const sc = liveView.th.syncActive
                         c.fillStyle = Qt.rgba(sc.r, sc.g, sc.b, 0.35)
-                        c.fillRect(width / 2 - 10, 0, 20, height)
+                        rect(len / 2 - 10, 0, 20, depth)
                     } else if(syncA >= 1 && syncB >= 1){
                         c.fillStyle = "rgba(148, 163, 184, 0.22)"
-                        c.fillRect(width / 2 - 6, 0, 12, height)
+                        rect(len / 2 - 6, 0, 12, depth)
                     }
                 }
             }
@@ -766,21 +822,28 @@ Rectangle {
         Scope {
             id: waveB
             objectName: "phantomWaveB"
-            x: 0; y: (parent.height + 8) / 2; width: parent.width; height: Math.max(1, (parent.height - 8) / 2)
+            vertical: waveArena.vertical
+            x: vertical ? (parent.width + 8) / 2 : 0
+            y: vertical ? 0 : (parent.height + 8) / 2
+            width: vertical ? Math.max(1, (parent.width - 8) / 2) : parent.width
+            height: vertical ? parent.height : Math.max(1, (parent.height - 8) / 2)
             deckId: 1
             dataNow: liveView.deckSnapshots[1]
             mediaNow: liveView.deckMedia[1]
             MouseArea {
                 anchors.fill: parent
                 enabled: liveView.deckAllowed(1)
-                property real startX: 0
+                property real startPos: 0
                 property real startFrac: 0
-                onPressed: m => { startX = m.x; let t = waveB.dataNow; startFrac = (t && t.count > 0) ? t.frame / t.count : 0 }
+                property bool startVertical: false
+                onPressed: m => { startVertical = waveB.vertical; startPos = startVertical ? m.y : m.x; let t = waveB.dataNow; startFrac = (t && t.count > 0) ? t.frame / t.count : 0 }
                 onPositionChanged: m => {
                     let t = waveB.dataNow
-                    if(pressed && width > 0 && t && t.count > 0 && t.rate > 0 && t.speed > 0){
+                    const len = waveB.timeLength
+                    if(pressed && startVertical === waveB.vertical && len > 0 && t && t.count > 0 && t.rate > 0 && t.speed > 0){
                         let spanFrac = (10 * t.rate * t.speed / Math.max(1, liveView.zoom)) / t.count
-                        liveView.send(1, "seek", 0, Math.max(0, Math.min(1, startFrac - ((m.x - startX) / width) * spanFrac)))
+                        const pos = startVertical ? m.y : m.x
+                        liveView.send(1, "seek", 0, Math.max(0, Math.min(1, startFrac - ((pos - startPos) / len) * spanFrac)))
                     }
                 }
             }
@@ -788,7 +851,11 @@ Rectangle {
 
         // Common fixed central playback marker across both stacked waveforms
         Rectangle {
-            x: parent.width / 2 - 1; y: 0; width: 2; height: parent.height
+            objectName: "phantomWavePlayhead"
+            x: waveArena.vertical ? 0 : parent.width / 2 - 1
+            y: waveArena.vertical ? parent.height / 2 - 1 : 0
+            width: waveArena.vertical ? parent.width : 2
+            height: waveArena.vertical ? 2 : parent.height
             color: liveView.th.playheadLine
         }
 
@@ -801,6 +868,28 @@ Rectangle {
             Rectangle {
                 width: liveView.phone ? 34 : 28; height: parent.btnH; radius: 5; color: liveView.th.surface; border.color: liveView.th.border
                 Text { anchors.centerIn: parent; text: liveView.zoom + "×"; color: liveView.th.textSecondary; font.pixelSize: liveView.phone ? 10 : 9; font.bold: true }
+                // The zoom badge doubles as a desktop-only spectral key on hover.
+                // Low/mid/high describe frequency energy, never separated stems.
+                HoverHandler { id: bandHover; enabled: waveArena.vertical; acceptedDevices: PointerDevice.Mouse }
+                ToolTip {
+                    visible: waveArena.vertical && bandHover.hovered
+                    delay: 700
+                    timeout: 5000
+                    contentItem: Text {
+                        textFormat: Text.RichText
+                        color: liveView.th.textPrimary
+                        function spectrumKey(deck) {
+                            const r = deck === 0 ? liveView.th.waveAR : liveView.th.waveBR
+                            const g = deck === 0 ? liveView.th.waveAG : liveView.th.waveBG
+                            const b = deck === 0 ? liveView.th.waveAB : liveView.th.waveBB
+                            function hex(v) { return Math.round(v).toString(16).padStart(2, "0") }
+                            return ["Low", "Mid", "High"].map((name, i) =>
+                                "<span style='color:#" + hex(r[i]) + hex(g[i]) + hex(b[i]) + "'>■</span> " + name).join(" &nbsp; ")
+                        }
+                        text: "Deck A &nbsp; " + spectrumKey(0) + "<br>Deck B &nbsp; " + spectrumKey(1)
+                            + "<br>Audio frequency energy, not isolated instruments"
+                    }
+                }
             }
             Key { objectName: "phantomWaveZoomIn"; width: parent.btnW; height: parent.btnH; rad: 5; text: "+"; onClicked: liveView.zoom = Math.min(8, liveView.zoom * 2) }
         }

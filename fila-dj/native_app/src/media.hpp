@@ -29,10 +29,14 @@ class Media final : public PlaybackSource {
   std::vector<float> left, right;
   std::atomic_uint64_t stalls{}, failures{};
   void start();
+  // The provisional waveform's original decoder timeline never changes
+  // when compressed padding is corrected in the transport frame count.
+  size_t waveFrameCount() const noexcept {return waveFrameCount_;}
   QString waveform() const { std::lock_guard lock(waveMutex); return wave; }
  private:
   mutable std::mutex waveMutex;
   QString wave;
+  size_t waveFrameCount_{}; // assigned once by prepare before publication
  private:
   struct Slot {
     std::atomic_flag busy{};
@@ -61,3 +65,4 @@ class Media final : public PlaybackSource {
   ~Media();
 };
 }
+
