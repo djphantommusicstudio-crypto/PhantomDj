@@ -89,7 +89,12 @@ jobs:
           export VCPKG_CMAKE_SYSTEM_NAME=Android
           export VCPKG_CMAKE_SYSTEM_VERSION=28
           export VCPKG_TARGET_ARCHITECTURE=arm
-          "$VCPKG_ROOT/vcpkg" install             --triplet arm-android             --x-manifest-root "$GITHUB_WORKSPACE/fila-dj" || {
+          # NDK r26b rejects the community triplet's legacy NEON=OFF flag.
+          # Qt 6.8 armv7 and modern Android API 28+ require ARM NEON.
+          mkdir -p "$RUNNER_TEMP/phantom-triplets"
+          sed 's/-DANDROID_ARM_NEON=OFF/-DANDROID_ARM_NEON=ON/' "$VCPKG_ROOT/triplets/community/arm-android.cmake" > "$RUNNER_TEMP/phantom-triplets/arm-android.cmake"
+          grep -q -- '-DANDROID_ARM_NEON=ON' "$RUNNER_TEMP/phantom-triplets/arm-android.cmake"
+          "$VCPKG_ROOT/vcpkg" install             --triplet arm-android             --overlay-triplets="$RUNNER_TEMP/phantom-triplets"             --x-manifest-root "$GITHUB_WORKSPACE/fila-dj" || {
             for log in "$VCPKG_ROOT"/buildtrees/detect_compiler/config-arm-android-rel-{out,err}.log; do
               if [ -f "$log" ]; then tail -100 "$log"; fi
             done
