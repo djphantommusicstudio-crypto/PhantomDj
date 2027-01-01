@@ -95,12 +95,14 @@ if ($ExeInfo.Comments -notlike "*$ExpectedCommit*") {
 }
 
 $SetupInfo = (Get-Item $SetupExe).VersionInfo
-Write-Host "PHANTOM-Setup-x64.exe FileVersion='$($SetupInfo.FileVersion)' ProductVersion='$($SetupInfo.ProductVersion)'"
-if ($SetupInfo.FileVersion -ne $ExpectedFileVersion) {
-  throw "PHANTOM-Setup-x64.exe FileVersion mismatch: got '$($SetupInfo.FileVersion)', expected '$ExpectedFileVersion'."
+$SetupFileVer = ([string]$SetupInfo.FileVersion).Trim()
+$SetupProductVer = ([string]$SetupInfo.ProductVersion).Trim()
+Write-Host "PHANTOM-Setup-x64.exe FileVersion='$SetupFileVer' ProductVersion='$SetupProductVer'"
+if ($SetupFileVer -ne $ExpectedFileVersion) {
+  throw "PHANTOM-Setup-x64.exe FileVersion mismatch: got '$SetupFileVer', expected '$ExpectedFileVersion'."
 }
-if ($SetupInfo.ProductVersion -ne $ExpectedBuildId) {
-  throw "PHANTOM-Setup-x64.exe ProductVersion mismatch: got '$($SetupInfo.ProductVersion)', expected '$ExpectedBuildId'."
+if ($SetupProductVer -ne $ExpectedBuildId) {
+  throw "PHANTOM-Setup-x64.exe ProductVersion mismatch: got '$SetupProductVer', expected '$ExpectedBuildId'."
 }
 
 $StageExeHash = (Get-FileHash -Algorithm SHA256 $StageExe).Hash.ToLowerInvariant()
@@ -222,7 +224,7 @@ try {
   }
 
   $InstalledByThisTest = $true
-  $installArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/NOICONS", "`"/DIR=$InstallDir`"")
+  $installArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/NOICONS", "/DIR=`"$InstallDir`"")
   $inst = Start-Process -FilePath $PrevSetupExe -ArgumentList $installArgs -PassThru -Wait
   if ($inst.ExitCode -ne 0) {
     throw "Silent install of prior version (0.6.9 Build 108) failed with exit code $($inst.ExitCode)."
