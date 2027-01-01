@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Dialogs
 
 Drawer {
     id: midiDrawer
@@ -15,6 +16,7 @@ Drawer {
     property var statusData: studio.midiStatus()
     property var mappingsData: studio.midiMappings()
     property var monitorData: studio.midiMonitorLog()
+    property string profileFeedback: ""
 
     readonly property var learnPresets: [
         { label: "Crossfader", target: "mixer.crossfader", type: "fader" },
@@ -24,6 +26,9 @@ Drawer {
         { label: "Deck A Sync", target: "deckA.sync", type: "button" },
         { label: "Deck A Jog Wheel", target: "deckA.jog", type: "jog" },
         { label: "Deck A Volume", target: "deckA.volume", type: "fader" },
+        { label: "Deck A EQ Low", target: "deckA.eqLow", type: "knob" },
+        { label: "Deck A EQ Mid", target: "deckA.eqMid", type: "knob" },
+        { label: "Deck A EQ High", target: "deckA.eqHigh", type: "knob" },
         { label: "Deck A Filter", target: "deckA.filter", type: "knob" },
         { label: "Deck A Tempo", target: "deckA.tempo", type: "fader" },
         { label: "Deck A Pad 1", target: "deckA.pad1", type: "pad" },
@@ -32,12 +37,44 @@ Drawer {
         { label: "Deck B Sync", target: "deckB.sync", type: "button" },
         { label: "Deck B Jog Wheel", target: "deckB.jog", type: "jog" },
         { label: "Deck B Volume", target: "deckB.volume", type: "fader" },
+        { label: "Deck B EQ Low", target: "deckB.eqLow", type: "knob" },
+        { label: "Deck B EQ Mid", target: "deckB.eqMid", type: "knob" },
+        { label: "Deck B EQ High", target: "deckB.eqHigh", type: "knob" },
         { label: "Deck B Filter", target: "deckB.filter", type: "knob" },
         { label: "Deck B Tempo", target: "deckB.tempo", type: "fader" },
         { label: "Deck B Pad 1", target: "deckB.pad1", type: "pad" },
         { label: "Talkover Toggle", target: "talkover.toggle", type: "button" },
-        { label: "Emergency Mic Mute", target: "mic.emergencyMute", type: "button" }
+        { label: "Emergency Mic Mute", target: "mic.emergencyMute", type: "button" },
+        { label: "Safe Mode Toggle", target: "safeMode.toggle", type: "button" }
     ]
+
+    FileDialog {
+        id: saveMidiDialog
+        title: "Save MIDI profile"
+        fileMode: FileDialog.SaveFile
+        nameFilters: ["MIDI profile JSON (*.json)"]
+        defaultSuffix: "json"
+        onAccepted: {
+            studio.setPlatformPickerActive(false)
+            midiDrawer.profileFeedback = studio.saveMidiProfileFile(selectedFile)
+                ? "MIDI profile saved."
+                : "Could not save MIDI profile."
+        }
+        onRejected: studio.setPlatformPickerActive(false)
+    }
+    FileDialog {
+        id: loadMidiDialog
+        title: "Load MIDI profile"
+        nameFilters: ["MIDI profile JSON (*.json)"]
+        onAccepted: {
+            studio.setPlatformPickerActive(false)
+            const loaded = studio.loadMidiProfileFile(selectedFile)
+            midiDrawer.profileFeedback = loaded > 0
+                ? ("Loaded " + loaded + " MIDI mapping" + (loaded === 1 ? "" : "s") + ".")
+                : "Could not load MIDI profile, or no valid mappings found."
+        }
+        onRejected: studio.setPlatformPickerActive(false)
+    }
 
     function reload() {
         statusData = studio.midiStatus()
@@ -220,9 +257,10 @@ Drawer {
             }
         }
 
-        // Active mappings list
+        // Active mappings list + Profile Save/Load
         RowLayout {
             Layout.fillWidth: true
+            spacing: 6
             Label {
                 text: "Mappings (" + (midiDrawer.mappingsData ? midiDrawer.mappingsData.length : 0) + ")"
                 color: midiDrawer.tok("textPrimary", "#F1F3F7")
@@ -231,10 +269,29 @@ Drawer {
                 Layout.fillWidth: true
             }
             Button {
+                objectName: "phantomMidiLoadProfileBtn"
+                text: "Load"
+                onClicked: { studio.setPlatformPickerActive(true); loadMidiDialog.open() }
+            }
+            Button {
+                objectName: "phantomMidiSaveProfileBtn"
+                text: "Save"
+                enabled: !!(midiDrawer.mappingsData && midiDrawer.mappingsData.length > 0)
+                onClicked: { studio.setPlatformPickerActive(true); saveMidiDialog.open() }
+            }
+            Button {
                 text: "Clear"
-                enabled: midiDrawer.mappingsData && midiDrawer.mappingsData.length > 0
+                enabled: !!(midiDrawer.mappingsData && midiDrawer.mappingsData.length > 0)
                 onClicked: studio.clearMidiMappings()
             }
+        }
+        Label {
+            visible: midiDrawer.profileFeedback.length > 0
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            color: midiDrawer.tok("textSecondary", "#B5BDD0")
+            font.pixelSize: 11
+            text: midiDrawer.profileFeedback
         }
 
         ListView {

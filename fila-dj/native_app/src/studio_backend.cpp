@@ -187,6 +187,7 @@ qint64 EngineAudioIoDevice::readData(char* data, qint64 maxlen) {
 }
 
 void EngineAudioIoDevice::renderFloatFrames(float* data,std::size_t n) noexcept {
+  const auto recordToken=recorder_?recorder_->captureToken():RecorderAdmission::kClosed;
   controlPlane_.drain(*engine_);
   splitCueOutput_.store(controlPlane_.splitCueEnabled(),std::memory_order_relaxed);
   // Pop live mic input if available (never blocks)
@@ -228,10 +229,10 @@ void EngineAudioIoDevice::renderFloatFrames(float* data,std::size_t n) noexcept 
   micMuted_.store(m0.mute, std::memory_order_relaxed);
   micFeedbackHz_.store(m0.feedback.feedbackDetected() ? m0.feedback.detectedFrequency() : 0.0f, std::memory_order_relaxed);
 
-  if (recorder_ && recorder_->active()) {
-    recorder_->pushStemStereo(0, outL_.data(), outR_.data(), n);
-    recorder_->pushStemStereo(1, musL_.data(), musR_.data(), n);
-    recorder_->pushStemStereo(2, micL_.data(), micR_.data(), n);
+  if (recorder_ && !(recordToken&RecorderAdmission::kClosed)) {
+    const RecorderStereoBlock stems[]={{outL_.data(),outR_.data()},
+      {musL_.data(),musR_.data()},{micL_.data(),micR_.data()}};
+    recorder_->pushStereoBatch(recordToken,stems,3,n);
   }
 
   const float* buses[][2]={{nullptr,nullptr},{outL_.data(),outR_.data()},
@@ -2658,16 +2659,39 @@ bool StudioBackend::startTransitionPreview(int fromDeck, int toDeck) {
   Q_UNUSED(fromDeck);
   if (toDeck < 0 || toDeck >= 4) return false;
   if (previewDeck_ == toDeck) return true;
-  if (previewDeck_ >= 0) stopTransitionPreview();
+  if (controlsLocked_ || concertMode_ || automix_ || recoveryRestoring_ || platformBackground_ ||
+      linkClientRequested_ || link_.status().value("role") == QLatin1String("client")) {
+    emit problem(QStringLiteral("Private preview is unavailable while controls are locked or another performance workflow is active."));
+    return false;
+  }
   if (!audioIo_.hasIndependentCueRoute() && !audioIo_.hasSplitCueRoute()) {
     emit problem(QStringLiteral("Route an independent headphone pair, or explicitly configure stereo Split Cue, before private preview."));
     return false;
   }
-  const auto d=deckSnapshot(toDeck);
+  // A stale GUI snapshot can still say "paused" while the render thread
+  // drains a queued Play. Inspect the actual deck under a non-blocking edit
+  // lease; never wait for the sink, never drain or apply commands here.
+  if (audioIo_.hasPendingControls() || !audioIo_.tryEdit()) {
+    emit problem(QStringLiteral("Audio controls are settling. Try private preview again when ready."));
+    return false;
+  }
+  const bool pending=audioIo_.hasPendingControls();
+  const auto d=RealtimeControlPlane::capture(engine_).decks[std::size_t(toDeck)];
+  audioIo_.endDeckChange();
+  if (pending) {
+    emit problem(QStringLiteral("Audio controls are settling. Try private preview again when ready."));
+    return false;
+  }
   if (d.frames() == 0) {
     emit problem(QStringLiteral("Load a track on Deck %1 before previewing.").arg(QChar('A' + toDeck)));
     return false;
   }
+  if (d.playing || d.scratching || d.cuePreviewOnly) {
+    emit problem(QStringLiteral("Pause Deck %1 before private preview. The playing deck was not changed.").arg(QChar('A' + toDeck)));
+    return false;
+  }
+  // Only replace an existing preview after the new target passes every guard.
+  if (previewDeck_ >= 0) stopTransitionPreview();
   previewDeck_ = toDeck;
   previewPrevPlaying_ = d.playing;
   previewPrevPfl_ = d.pfl;

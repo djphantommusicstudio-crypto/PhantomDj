@@ -1067,14 +1067,15 @@ Rectangle {
 
                 // Outer Vertical Pad Mode Tile (cycles Hot Cues, Loops, Jump, Pad FX, Sampler)
                 Key {
+                    objectName: "phantomPadModeBtn" + d.index
                     x: liveView.portrait ? 0 : (d.rightSide ? parent.width - parent.modeW : 0)
                     y: liveView.portrait ? parent.transH + 4 : parent.padsY
                     width: liveView.portrait ? (parent.width - 8) * 0.52 : parent.modeW
                     height: liveView.portrait ? parent.utilH : parent.padsH
                     rad: 6
-                    tint: d.ink
+                    tint: d.mode === 3 ? liveView.th.textMuted : d.ink
                     fill: liveView.th.surface
-                    text: (liveView.portrait ? "" : "PADS\n") + ["CUES","LOOPS","JUMP","FX","SMPL"][d.mode]
+                    text: (liveView.portrait ? "" : "PADS\n") + ["CUES","LOOPS","JUMP","FX N/A","SMPL"][d.mode]
                     onClicked: d.mode = (d.mode + 1) % 5
                 }
 
@@ -1106,15 +1107,18 @@ Rectangle {
                         model: 8
                         Key {
                             required property int index
+                            objectName: d.mode === 3 ? ("phantomDeck" + d.index + "FxPad" + index) : ""
                             width: Math.max(1, (parent.width - 9) / 4)
                             height: Math.max(1, (parent.height - 3) / 2)
                             rad: 5
                             readonly property bool hasCue: !!(d.track.cueMask & (1 << index))
                             readonly property color cueCol: liveView.cuePalette[index]
-                            readonly property bool fxLit: d.mode === 3 && d.track.fxSlot === index
+                            readonly property bool fxLit: false
                             readonly property bool classicCue: d.mode === 0 && liveView.th.padSolidCueFill
-                            enabled: d.mode === 4 || (d.track.count > 0 && (d.mode === 0 || d.mode === 3 || d.track.bpm > 0))
-                            tint: d.mode === 0 ? (hasCue ? "#FFFFFF" : liveView.th.textMuted) : d.ink
+                            // Mode 3 (Deck Pad FX) has no engine handler yet: keep honestly disabled rather than silent no-op.
+                            enabled: d.mode === 4 || (d.mode !== 3 && d.track.count > 0 && (d.mode === 0 || d.track.bpm > 0))
+                            tint: d.mode === 0 ? (hasCue ? "#FFFFFF" : liveView.th.textMuted)
+                                : d.mode === 3 ? liveView.th.textMuted : d.ink
                             fill: classicCue ? Qt.rgba(cueCol.r, cueCol.g, cueCol.b, 0.24) : liveView.th.controlBg
                             idleBorder: classicCue ? Qt.rgba(cueCol.r, cueCol.g, cueCol.b, 0.58) : liveView.th.border
                             activeFill: d.mode === 0 ? (classicCue ? cueCol : Qt.darker(cueCol, 1.55)) : Qt.darker(d.ink, 1.55)
@@ -1137,10 +1141,30 @@ Rectangle {
                                 if(d.mode === 0) d.cmd("pad", index)
                                 else if(d.mode === 1) d.cmd("loop", d.loops[index])
                                 else if(d.mode === 2) d.cmd("jump", d.jumps[index])
-                                else if(d.mode === 3) d.cmd("padfx", index)
-                                else d.cmd("sampler", index)
+                                else if(d.mode === 4) d.cmd("sampler", index)
                             }
                         }
+                    }
+                }
+                Rectangle {
+                    objectName: "phantomDeck" + d.index + "FxUnavailableBadge"
+                    visible: d.mode === 3
+                    x: liveView.portrait ? 4 : (d.rightSide ? 4 : parent.modeW + 8)
+                    y: parent.padsY + Math.max(2, (parent.padsH - height) / 2)
+                    width: Math.max(40, parent.gridW - 8)
+                    height: Math.min(parent.padsH - 4, 24)
+                    radius: 5
+                    color: Qt.rgba(liveView.th.surface.r, liveView.th.surface.g, liveView.th.surface.b, 0.92)
+                    border.color: liveView.th.borderStrong
+                    Text {
+                        anchors.centerIn: parent
+                        width: parent.width - 10
+                        horizontalAlignment: Text.AlignHCenter
+                        elide: Text.ElideRight
+                        text: "Deck Pad FX unavailable"
+                        color: liveView.th.textSecondary
+                        font.pixelSize: 10
+                        font.bold: true
                     }
                 }
             }
@@ -1164,6 +1188,7 @@ Rectangle {
         property real step: 0.01
         property string unit: "percent"
         property real baseBpm: 0
+        property string bpmState: ""
         property bool dragging: false
         property bool awaiting: false
         property bool dirty: false
@@ -1183,8 +1208,10 @@ Rectangle {
         function display(v) {
             if (unit === "tempo") {
                 const pct = (v - 1) * 100
-                return (baseBpm > 0 ? (baseBpm * v).toFixed(1) + " BPM  ·  " : "— BPM  ·  ")
-                    + (pct > 0 ? "+" : "") + pct.toFixed(1) + "%"
+                const bpmStr = baseBpm > 0
+                    ? (baseBpm * v).toFixed(1) + " BPM"
+                    : (bpmState === "pending" ? "Analyzing…" : bpmState === "queued" ? "BPM queued" : bpmState === "unknown" ? "BPM unknown" : "— BPM")
+                return bpmStr + "  ·  " + (pct > 0 ? "+" : "") + pct.toFixed(1) + "%"
             }
             if (unit === "eq") {
                 const db = (v - 1) * 18
@@ -1331,6 +1358,7 @@ Rectangle {
                 objectName: "phantomTempo" + (channel.deckId ? "B" : "A")
                 width: parent.width; deckId: channel.deckId; operation: "tempo"; label: "Tempo"; tint: channel.tint
                 from: 0.5; to: 2; neutral: 1; step: 0.001; unit: "tempo"; baseBpm: channel.trk.bpm || 0
+                bpmState: channel.trk.bpmState || ""
                 engineValue: channel.trk.speed ?? 1
                 enabled: channel.enabled && channel.trk.count > 0
             }
@@ -1546,18 +1574,20 @@ Rectangle {
                     }
 
                     Repeater {
-                        model: ["Gain","Low","Mid","High","Filter","Echo","Vol","Tempo"]
+                        model: ["Gain","Low","Mid","High","Filter","Echo N/A","Vol","Tempo"]
                         Column {
                             required property int index
                             required property string modelData
                             width: Math.max(24, Math.floor(liveView.portrait ? (chRow.width - 12) / 4 : (chRow.width - 102) / 8))
                             height: liveView.portrait ? 80 : chRow.height
+                            opacity: index === 5 ? 0.42 : 1.0
                             Text {
                                 anchors.horizontalCenter: parent.horizontalCenter
-                                text: modelData; color: chRow.col; font.pixelSize: 9; font.bold: true
+                                text: modelData; color: index === 5 ? liveView.th.textMuted : chRow.col; font.pixelSize: 9; font.bold: true
                             }
                             Dial {
                                 id: hubDial
+                                objectName: index === 5 ? ("phantomDeck" + chRow.index + "EchoDial") : ""
                                 width: Math.max(16, Math.min(parent.width, parent.height - 14)); height: width
                                 anchors.horizontalCenter: parent.horizontalCenter
                                 property int kKnob: 2 + chRow.index * 4 + (index === 6 ? 0 : (index - 1))
@@ -1567,19 +1597,21 @@ Rectangle {
                                     : index === 0 ? (chRow.trk.trim ?? 1)
                                     : (index >= 1 && index <= 3) ? (liveView.stateTick >= 0 ? liveView.value(2 + chRow.index * 4 + index) : 0)
                                     : index === 4 ? (chRow.trk.filter ?? 0)
-                                    : index === 5 ? (chRow.trk.echo ?? 0)
+                                    : index === 5 ? 0
                                     : index === 6 ? (liveView.stateTick >= 0 ? liveView.value(2 + chRow.index * 4) : 0)
                                     : (chRow.trk.speed ?? 1)
                                 onEngineValueChanged: if(engineValue > -998 && !pressed) value = engineValue
                                 onPressedChanged: if(!pressed && engineValue > -998) value = engineValue
-                                enabled: liveView.deckAllowed(chRow.index) && ((index >= 1 && index <= 3) || index === 6 ? liveView.mixerAllowed : true)
+                                // Deck echo FX send is not wired in StudioBackend::perform() / AudioEngine yet.
+                                enabled: index !== 5 && liveView.deckAllowed(chRow.index) && ((index >= 1 && index <= 3) || index === 6 ? liveView.mixerAllowed : true)
+                                ToolTip.visible: index === 5 && hovered
+                                ToolTip.text: "Deck echo FX send unavailable — not yet wired in audio engine."
                                 onMoved: {
                                     if(index === 0) liveView.send(chRow.index, "trim", 0, value)
                                     else if(index >= 1 && index <= 3) liveView.send(chRow.index, "level", 2 + chRow.index * 4 + index, value)
                                     else if(index === 4) liveView.send(chRow.index, "filter", 0, value)
-                                    else if(index === 5) liveView.send(chRow.index, "echo", 0, value)
                                     else if(index === 6) liveView.send(chRow.index, "level", 2 + chRow.index * 4, value)
-                                    else liveView.send(chRow.index, "tempo", 0, value)
+                                    else if(index === 7) liveView.send(chRow.index, "tempo", 0, value)
                                 }
                             }
                         }

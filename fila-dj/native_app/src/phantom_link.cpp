@@ -339,7 +339,8 @@ public slots:
     peer->deckMask = std::clamp(deckMask, 0, 15);
     peer->allowMixer = allowMixer;
     peer->allowLibrary = allowLibrary;
-    peer->allowTransfer = allowTransfer;
+    Q_UNUSED(allowTransfer);
+    peer->allowTransfer = false;
     if (mode_ == LinkOperatingMode::Collaborative) enforceExclusiveDeckMask(deviceId, peer->deckMask);
     saveTrustedDevice(peer->deviceId, peer->name, peer->pubEd, peer->deckMask,
                       peer->allowMixer, peer->allowLibrary, peer->allowTransfer, false);
@@ -357,6 +358,7 @@ public slots:
   }
 
   void setControllerAssignment(const QString& deviceId, int deckMask, bool allowMixer, bool allowLibrary, bool allowTransfer) {
+    Q_UNUSED(allowTransfer);
     const int mask = std::clamp(deckMask, 0, 15);
     if (mode_ == LinkOperatingMode::Collaborative) enforceExclusiveDeckMask(deviceId, mask);
     if (auto it = peersById_.find(deviceId); it != peersById_.end()) {
@@ -364,16 +366,16 @@ public slots:
       p.deckMask = mask;
       p.allowMixer = allowMixer;
       p.allowLibrary = allowLibrary;
-      p.allowTransfer = allowTransfer;
+      p.allowTransfer = false;
       saveTrustedDevice(p.deviceId, p.name, p.pubEd, p.deckMask, p.allowMixer, p.allowLibrary, p.allowTransfer, false);
       sendPeerOwnership(p);
     } else if (auto tr = trusted_.find(deviceId); tr != trusted_.end()) {
       tr->second.deckMask = mask;
       tr->second.allowMixer = allowMixer;
       tr->second.allowLibrary = allowLibrary;
-      tr->second.allowTransfer = allowTransfer;
+      tr->second.allowTransfer = false;
       saveTrustedDevice(tr->second.deviceId, tr->second.name, tr->second.pubEd, mask,
-                        allowMixer, allowLibrary, allowTransfer, tr->second.revoked);
+                        allowMixer, allowLibrary, false, tr->second.revoked);
     }
     emitSnapshot();
   }
@@ -489,10 +491,13 @@ public slots:
   }
 
   void requestTrackTransfer(const QString& canonicalPath, const QString& saveDir) {
-    if (role_ != Role::Client || state_ != LinkConnectionState::Connected) return;
-    transferSaveDir_ = saveDir;
-    transferBuf_.clear();
-    sendClientTcpEncrypted(LinkMsgType::TransferReq, {{"path", canonicalPath}});
+    Q_UNUSED(canonicalPath);
+    Q_UNUSED(saveDir);
+    // Fail closed: existing download persistence and protocol have not passed
+    // bounded streaming, atomic destination, cancellation and integrity gates.
+    const QString reason = QStringLiteral("Track transfer temporarily unavailable; host playback and remote library remain available.");
+    emit transferCompleted(QString(), QString(), false, reason);
+    emit notice(QStringLiteral("[TRANSFER_DENIED] %1").arg(reason));
   }
 
   // ---- Host State Broadcast & Replies ----
@@ -526,37 +531,12 @@ public slots:
   }
 
   void sendTransferReply(const QString& deviceId, const QString& canonicalPath, bool allowed, const QString& errorMsg) {
+    Q_UNUSED(canonicalPath);
+    Q_UNUSED(allowed);
     auto it = peersById_.find(deviceId);
     if (it == peersById_.end() || !it->second->authorized) return;
-    if (!allowed) {
-      sendPeerEncrypted(*it->second, LinkMsgType::Error, {{"code", "TRANSFER_DENIED"}, {"message", errorMsg}});
-      return;
-    }
-    QFile f(canonicalPath);
-    if (!f.open(QIODevice::ReadOnly)) {
-      sendPeerEncrypted(*it->second, LinkMsgType::Error, {{"code", "FILE_OPEN_FAILED"}, {"message", "Unable to open catalog file"}});
-      return;
-    }
-    const QByteArray allBytes = f.readAll();
-    const auto digest = sha256(reinterpret_cast<const std::uint8_t*>(allBytes.constData()),
-                               static_cast<std::size_t>(allBytes.size()));
-    const QString shaHex = QString::fromStdString(toHex(digest.data(), digest.size()));
-    const QString baseName = QFileInfo(canonicalPath).fileName();
-    constexpr int kChunk = 32768;
-    const int total = allBytes.size();
-    for (int off = 0; off < total || (total == 0 && off == 0); off += kChunk) {
-      const QByteArray slice = allBytes.mid(off, kChunk);
-      const bool eof = (off + slice.size()) >= total;
-      sendPeerEncrypted(*it->second, LinkMsgType::TransferChunk, {
-        {"name", baseName},
-        {"offset", off},
-        {"total", total},
-        {"eof", eof},
-        {"sha256", shaHex},
-        {"data", QString::fromLatin1(slice.toBase64())}
-      });
-      if (eof) break;
-    }
+    sendPeerEncrypted(*it->second, LinkMsgType::Error, {{"code", "TRANSFER_DENIED"}, {"message",
+      errorMsg.isEmpty() ? QStringLiteral("Track transfer temporarily unavailable") : errorMsg}});
   }
 
 signals:
@@ -689,7 +669,8 @@ private:
         rec.deckMask = sqlite3_column_int(stmt, 3);
         rec.allowMixer = sqlite3_column_int(stmt, 4) != 0;
         rec.allowLibrary = sqlite3_column_int(stmt, 5) != 0;
-        rec.allowTransfer = sqlite3_column_int(stmt, 6) != 0;
+        // Stored grants from earlier versions cannot enable unverified downloads.
+        rec.allowTransfer = false;
         rec.revoked = sqlite3_column_int(stmt, 7) != 0;
         rec.lastSeenMs = sqlite3_column_int64(stmt, 8);
         trusted_[rec.deviceId] = rec;
@@ -1113,7 +1094,7 @@ private:
         peer.deckMask = trIt->second.deckMask;
         peer.allowMixer = trIt->second.allowMixer;
         peer.allowLibrary = trIt->second.allowLibrary;
-        peer.allowTransfer = trIt->second.allowTransfer;
+        peer.allowTransfer = false;
         if (mode_ == LinkOperatingMode::ExtendedDeck) peer.deckMask = (peer.deckMask & 0x0C) ? (peer.deckMask & 0x0C) : 0x0C;
       } else {
         if (rateLimiter_.isLocked(rateKey, nowSteady)) {
@@ -1270,11 +1251,8 @@ private:
     }
 
     if (type == LinkMsgType::TransferReq) {
-      if (!peer.allowTransfer) {
-        sendPeerEncrypted(peer, LinkMsgType::Error, {{"code", "TRANSFER_DENIED"}, {"message", "File transfer not authorized for this device"}});
-        return true;
-      }
-      emit hostTransferRequested(peer.deviceId, obj.value("path").toString());
+      // Reject requests from legacy peers as well as this client.
+      sendPeerEncrypted(peer, LinkMsgType::Error, {{"code", "TRANSFER_DENIED"}, {"message", "Track transfer temporarily unavailable"}});
       return true;
     }
 
@@ -1551,7 +1529,7 @@ private:
       clientDeckMask_ = obj.value("deckMask").toInt(0x0F);
       clientAllowMixer_ = obj.value("allowMixer").toBool(true);
       clientAllowLibrary_ = obj.value("allowLibrary").toBool(true);
-      clientAllowTransfer_ = obj.value("allowTransfer").toBool(false);
+      // Older hosts may advertise a grant; this build never accepts downloads.
       mode_ = static_cast<LinkOperatingMode>(std::clamp(obj.value("mode").toInt(static_cast<int>(mode_)), 1, 3));
       reconnectAttempts_ = 0;
       state_ = LinkConnectionState::Connected;
@@ -1584,32 +1562,8 @@ private:
     }
 
     if (type == LinkMsgType::TransferChunk) {
-      const QByteArray chunk = QByteArray::fromBase64(obj.value("data").toString().toLatin1());
-      transferBuf_.append(chunk);
-      if (obj.value("eof").toBool(false)) {
-        const auto gotHash = sha256(reinterpret_cast<const std::uint8_t*>(transferBuf_.constData()),
-                                    static_cast<std::size_t>(transferBuf_.size()));
-        const QString gotHex = QString::fromStdString(toHex(gotHash.data(), gotHash.size()));
-        const QString expHex = obj.value("sha256").toString();
-        const QString safeName = QFileInfo(obj.value("name").toString("track.wav")).fileName();
-        if (gotHex != expHex) {
-          emit transferCompleted(QString(), gotHex, false, QStringLiteral("SHA-256 integrity verification failed"));
-          transferBuf_.clear();
-          return;
-        }
-        QDir dir(transferSaveDir_.isEmpty() ? QDir::tempPath() : transferSaveDir_);
-        dir.mkpath(".");
-        const QString outPath = dir.filePath(safeName);
-        QFile out(outPath);
-        if (!out.open(QIODevice::WriteOnly)) {
-          emit transferCompleted(outPath, gotHex, false, QStringLiteral("Cannot write downloaded track"));
-        } else {
-          out.write(transferBuf_);
-          out.close();
-          emit transferCompleted(outPath, gotHex, true, QString());
-        }
-        transferBuf_.clear();
-      }
+      // Never accumulate or write bytes from a legacy or unsolicited transfer.
+      emit notice(QStringLiteral("[TRANSFER_DENIED] Unrequested track transfer discarded"));
       return;
     }
 
@@ -1749,7 +1703,8 @@ private:
     st["deckMask"] = clientDeckMask_;
     st["allowMixer"] = clientAllowMixer_;
     st["allowLibrary"] = clientAllowLibrary_;
-    st["allowTransfer"] = clientAllowTransfer_;
+    st["allowTransfer"] = false;
+    st["transferAvailable"] = false;
 
     QVariantMap pairing;
     pairing["pin"] = pairingPin_;
@@ -1863,14 +1818,11 @@ private:
   int clientDeckMask_{0x0F};
   bool clientAllowMixer_{true};
   bool clientAllowLibrary_{true};
-  bool clientAllowTransfer_{false};
   bool autoReconnect_{false};
   int reconnectAttempts_{0};
   qint64 clientLastSeenMonoMs_{0};
   int pendingPings_{0};
   LatencyStats latency_;
-  QString transferSaveDir_;
-  QByteArray transferBuf_;
 };
 
 // ============================================================================

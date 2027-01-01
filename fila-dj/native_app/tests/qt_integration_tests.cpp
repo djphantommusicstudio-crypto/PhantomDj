@@ -249,6 +249,27 @@ private slots:
     QVERIFY(!studio.automix());QVERIFY(e.deckTransitionStatus()==Status::Cancelled);
   }
 
+  void testRecordingLifecycleThroughStudio() {
+    QTemporaryDir dir;QVERIFY(dir.isValid());
+    auto storage=std::make_unique<djfila::StudioBackend>();auto& studio=*storage;
+    QVERIFY(studio.loadDemoTracks());studio.perform({{"id",0},{"op","play"},{"value",1}});
+    auto& io=studio.audioIo();io.startStream(256,2,48000,djfila::DevicePcm::Int16,2048);io.setRealtimeActive(true);
+    QByteArray packet(2048*4,0);
+    for(int n=0;n<3;++n) {
+      QDir parent(dir.path());const QString folder=parent.filePath(QString::number(n));
+      QVERIFY(studio.startMultitrackRecording(folder,false));
+      QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
+      studio.stopMultitrackRecording();
+      QVERIFY(!studio.recorderStatus().value("active").toBool());
+      QCOMPARE(studio.recorderStatus().value("framesWritten").toLongLong(),2048LL);
+      const auto files=QDir(folder).entryInfoList({"*.wav"},QDir::Files);
+      QCOMPARE(files.size(),3);
+      for(const auto& file:files)QCOMPARE(file.size(),qint64(44+2048*4));
+      QVERIFY(studio.state(0).value("playing").toBool());
+    }
+    io.setRealtimeActive(false);io.stopStream();
+  }
+
   void testExportCopies() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -1744,6 +1765,55 @@ private slots:
     QVERIFY(!studio.state(1).value("cuePreview").toBool());
     QVERIFY(!studio.state(1).value("playing").toBool());
 
+    studio.audioIo().startStream(256,4);
+    QVERIFY(studio.audioIo().setPair(1,2,1.f));
+    // A currently audible deck must never be sought, muted, or changed to
+    // private cue, even with a valid headphone route.
+    studio.perform({{"id",1},{"op","play"},{"value",1}});
+    eng.deck(1).playhead=1234.;
+    const bool originalPfl=eng.deck(1).pfl;
+    QVERIFY(!studio.startTransitionPreview(0,1));
+    QCOMPARE(studio.transitionPreviewDeck(),-1);
+    QCOMPARE(eng.deck(1).playhead,1234.);
+    QCOMPARE(eng.deck(1).pfl,originalPfl);
+    QVERIFY(eng.deck(1).playing);
+    QVERIFY(!eng.deck(1).cuePreviewOnly);
+    {
+      float l[256]{},r[256]{};
+      djfila::EngineOutputs audible{};audible.masterL=l;audible.masterR=r;
+      bool heard=false;
+      for(int block=0;block<4;++block) {
+        eng.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,audible,256);
+        heard|=std::any_of(l,l+256,[](float x){return std::abs(x)>0.01f;});
+      }
+      QVERIFY(heard);
+    }
+    studio.perform({{"id",1},{"op","play"},{"value",0}});
+    // A queued Play also blocks preview even before the render snapshot changes.
+    studio.audioIo().setRealtimeActive(true);
+    QVERIFY(studio.audioIo().submitControl({djfila::AudioControlOp::Play,1,0,0,0,0,true}));
+    QVERIFY(!studio.startTransitionPreview(0,1));
+    QCOMPARE(studio.transitionPreviewDeck(),-1);
+    QByteArray pendingPlayPacket(256*4*sizeof(float),0);
+    QCOMPARE(studio.audioIo().pullTransport(pendingPlayPacket.data(),pendingPlayPacket.size()),qint64(pendingPlayPacket.size()));
+    QVERIFY(studio.state(1).value("playing").toBool());
+    QVERIFY(!studio.state(1).value("cuePreview").toBool());
+    studio.audioIo().setRealtimeActive(false);
+    studio.perform({{"id",1},{"op","play"},{"value",0}});
+    studio.setControlsLocked(true);
+    QVERIFY(!studio.startTransitionPreview(0,1));
+    studio.setControlsLocked(false);
+    QVERIFY(studio.startTransitionPreview(0,1));
+    // Rejecting an invalid second target must not stop an existing preview.
+    studio.perform({{"id",0},{"op","play"},{"value",1}});
+    QVERIFY(!studio.startTransitionPreview(1,0));
+    QCOMPARE(studio.transitionPreviewDeck(),1);
+    QVERIFY(studio.state(1).value("cuePreview").toBool());
+    QVERIFY(studio.state(0).value("playing").toBool());
+    studio.perform({{"id",0},{"op","play"},{"value",0}});
+    studio.stopTransitionPreview();
+    studio.audioIo().stopStream();
+    QCOMPARE(studio.transitionPreviewDeck(),-1);
     // 7. Recommendations capped <= 3 & dismissible; actionable alerts deduplicated
     QVERIFY(studio.smartRecommendations(0).size() <= 3);
     studio.dismissRecommendation(QStringLiteral("/fake/path.wav"));
@@ -1849,6 +1919,45 @@ private slots:
     QCOMPARE(studio.midiMappings().size(), 0);
     QCOMPARE(studio.importMidiProfile(exported), 2);
     QCOMPARE(studio.midiMappings().size(), 2);
+
+    // Actual local file Save/Load path, including Unicode path on Windows.
+    QTemporaryDir profileDir;
+    QVERIFY(profileDir.isValid());
+    const QUrl profile=QUrl::fromLocalFile(profileDir.filePath(QStringLiteral("MIDI-\u00e9.json")));
+    QVERIFY(studio.saveMidiProfileFile(profile));
+    QFile saved(profile.toLocalFile());
+    QVERIFY(saved.open(QIODevice::ReadOnly));
+    const QByteArray serialized=saved.readAll();
+    saved.close();
+    QVERIFY(serialized.contains("mixer.crossfader"));
+    studio.clearMidiMappings();
+    QCOMPARE(studio.loadMidiProfileFile(profile),2);
+    QCOMPARE(studio.midiMappings().size(),2);
+
+    // Invalid input/unknown URI must not alter the active profile.
+    const auto before=studio.exportMidiProfile();
+    const QUrl invalid=QUrl::fromLocalFile(profileDir.filePath("invalid.json"));
+    QFile malformed(invalid.toLocalFile());
+    QVERIFY(malformed.open(QIODevice::WriteOnly));
+    malformed.write("{\"name\":\"Do not apply\",\"mappings\":[{}]}");
+    malformed.close();
+    QCOMPARE(studio.loadMidiProfileFile(invalid),0);
+    QCOMPARE(studio.exportMidiProfile(),before);
+    QVERIFY(malformed.open(QIODevice::WriteOnly|QIODevice::Truncate));
+    QCOMPARE(malformed.write(QByteArray(1024*1024+1,' ')),qint64(1024*1024+1));
+    malformed.close();
+    QCOMPARE(studio.loadMidiProfileFile(invalid),0);
+    QCOMPARE(studio.exportMidiProfile(),before);
+    const QUrl remote("https://example.invalid/profile.json");
+    const QUrl provider("content://example.invalid/document/42");
+    QVERIFY(!studio.saveMidiProfileFile(remote));
+    QCOMPARE(studio.loadMidiProfileFile(remote),0);
+#ifndef Q_OS_ANDROID
+    QVERIFY(!studio.saveMidiProfileFile(provider));
+    QCOMPARE(studio.loadMidiProfileFile(provider),0);
+#endif
+    QVERIFY(!studio.saveMidiProfileFile(QUrl::fromLocalFile(profileDir.path())));
+    QCOMPARE(studio.exportMidiProfile(),before);
   }
 
   void testStereoAntiphaseWaveformAndCacheV2() {
@@ -3147,7 +3256,364 @@ private slots:
     }
     QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings in UI performance audit & safety suite");
   }
+  void testReleaseReadinessUiAuditAndBenchmarks() {
+    ScanRootSettingsIsolation scanRoots;
+    auto studioStorage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *studioStorage;
+    // Restore the shared explicit theme setting even if an assertion fails.
+    struct RestoreTheme {
+      QSettings& settings;
+      const bool had=settings.contains(QStringLiteral("screen/theme"));
+      const QVariant prior=settings.value(QStringLiteral("screen/theme"));
+      ~RestoreTheme() {
+        if (had) settings.setValue(QStringLiteral("screen/theme"),prior);
+        else settings.remove(QStringLiteral("screen/theme"));
+        settings.sync();
+      }
+    } restoreTheme{studio.settings_};
+    studio.setScreenValue(QStringLiteral("theme"), QStringLiteral("spectre"));
 
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto writeWav = [](const QString& path, double seconds, double freqHz, bool pulsed124Bpm) -> bool {
+      const int rate = 48000;
+      const int frames = std::max(480, static_cast<int>(rate * seconds));
+      QFile f(path);
+      if (!f.open(QIODevice::WriteOnly)) return false;
+      const quint32 dataBytes = static_cast<quint32>(frames * 2 * sizeof(qint16));
+      const quint32 riffBytes = 36 + dataBytes;
+      QDataStream s(&f);
+      s.setByteOrder(QDataStream::LittleEndian);
+      s.writeRawData("RIFF", 4);
+      s << riffBytes;
+      s.writeRawData("WAVEfmt ", 8);
+      s << quint32(16) << quint16(1) << quint16(2) << quint32(rate)
+        << quint32(rate * 4) << quint16(4) << quint16(16);
+      s.writeRawData("data", 4);
+      s << dataBytes;
+      constexpr double kTwoPi = 6.28318530717958647692;
+      const double beatSamples = rate * 60.0 / 124.0;
+      for (int i = 0; i < frames; ++i) {
+        double sample = 0.0;
+        if (pulsed124Bpm) {
+          const double beatPhase = std::fmod(static_cast<double>(i), beatSamples) / rate;
+          const double kick = std::sin(kTwoPi * (55.0 + 115.0 * std::exp(-beatPhase * 36.0)) * beatPhase)
+                              * std::exp(-beatPhase * 16.0) * 0.78;
+          const double tone = std::sin(kTwoPi * freqHz * i / rate) * 0.16;
+          sample = std::clamp(kick + tone, -0.95, 0.95);
+        } else {
+          // Pure steady unmodulated sine wave: no rhythmic onset / beat grid.
+          sample = std::sin(kTwoPi * freqHz * i / rate) * 0.35;
+        }
+        const auto pcm = static_cast<qint16>(sample * 28000.0);
+        s << pcm << pcm;
+      }
+      return f.flush();
+    };
+
+    const QString beatTrack = dir.filePath(QStringLiteral("Kick124_Groove.wav"));
+    const QString droneTrack = dir.filePath(QStringLiteral("Beatless_Drone.wav"));
+    QVERIFY(writeWav(beatTrack, 24.0, 220.0, true));
+    QVERIFY(writeWav(droneTrack, 24.0, 261.63, false));
+
+    // Create a 120-track real library folder to benchmark large-library scanning, precomputed
+    // haystack search, and scrolling during live dual-deck playback.
+    QDir libDir(dir.filePath(QStringLiteral("large_lib")));
+    QVERIFY(libDir.mkpath(QStringLiteral(".")));
+    for (int i = 0; i < 120; ++i) {
+      const QString name = (i == 77)
+          ? QStringLiteral("Phantom_Needle_Track_077.wav")
+          : QStringLiteral("Synth_Crate_Track_%1.wav").arg(i, 3, 10, QLatin1Char('0'));
+      QVERIFY(writeWav(libDir.filePath(name), 0.05, 180.0 + (i % 12) * 20.0, false));
+    }
+
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+      warnings.append(w);
+    });
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "AppRoot.qml failed to load in release readiness audit");
+    auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+    window->setProperty("splashVisible", false);
+    window->resize(1200, 780);
+    window->show();
+    (void)window->grabWindow();
+    QTest::qWait(60);
+
+    auto findVisual = [](auto&& self, QQuickItem* root, const QString& name) -> QQuickItem* {
+      if (!root) return nullptr;
+      if (root->objectName() == name) return root;
+      for (auto* child : root->childItems()) {
+        if (auto* found = self(self, child, name)) return found;
+      }
+      return nullptr;
+    };
+
+    auto* live = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomOriginalLive"));
+    auto* smartPanel = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomSmartPanel"));
+    auto* stageView = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomStageView"));
+    auto* soundcheck = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomSoundcheck"));
+    auto* fourDeck = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomFourDeckView"));
+    auto* midiDrawer = window->findChild<QObject*>(QStringLiteral("phantomMidiDrawer"));
+    QVERIFY(live && smartPanel && stageView && soundcheck && fourDeck && midiDrawer);
+
+    // 1. Empty SmartPanel confidence label must not claim "Grid 0% Key 0%".
+    auto* smartConf = findVisual(findVisual, smartPanel, QStringLiteral("phantomSmartConfidenceLabel"));
+    QVERIFY(smartConf != nullptr);
+    QVERIFY(!smartConf->property("text").toString().contains(QStringLiteral("NaN")));
+    QVERIFY(smartConf->property("text").toString().contains(QStringLiteral("Load tracks")));
+
+    // Hidden workspaces must not fetch full waveform metadata during these loads.
+    const int hiddenSmartMeta = smartPanel->property("mediaMetaFetchCount").toInt();
+    const int hiddenSmartRecs = smartPanel->property("recommendationsFetchCount").toInt();
+    const int hiddenFourMeta = fourDeck->property("mediaMetaFetchCount").toInt();
+
+    // 2. Load real 124 BPM beat fixture on Deck A and beatless sine on Deck B (BPM 182 check).
+    QVERIFY(studio.openTrack(0, beatTrack));
+    QVERIFY(studio.openTrack(1, droneTrack));
+    QTRY_VERIFY_WITH_TIMEOUT(studio.deckTransportState(0).value(QStringLiteral("count")).toLongLong() > 0 &&
+                             studio.deckTransportState(0).value(QStringLiteral("bpm")).toDouble() > 100.0, 8000);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.deckTransportState(1).value(QStringLiteral("count")).toLongLong() > 0 &&
+                             studio.deckTransportState(1).value(QStringLiteral("bpmState")).toString() == QStringLiteral("unknown"), 8000);
+    QCOMPARE(studio.deckTransportState(1).value(QStringLiteral("bpm")).toDouble(), 0.0);
+    QCOMPARE(smartPanel->property("mediaMetaFetchCount").toInt(), hiddenSmartMeta);
+    QCOMPARE(smartPanel->property("recommendationsFetchCount").toInt(), hiddenSmartRecs);
+    QCOMPARE(fourDeck->property("mediaMetaFetchCount").toInt(), hiddenFourMeta);
+
+    QTest::qWait(80);
+    auto* bpmLblA = findVisual(findVisual, live, QStringLiteral("phantomDeckBpm0"));
+    auto* bpmLblB = findVisual(findVisual, live, QStringLiteral("phantomDeckBpm1"));
+    QVERIFY(bpmLblA && bpmLblB);
+    QTRY_VERIFY_WITH_TIMEOUT(bpmLblA->property("text").toString().contains(QStringLiteral("BPM")), 1500);
+    QTRY_COMPARE_WITH_TIMEOUT(bpmLblB->property("text").toString(), QStringLiteral("BPM unknown"), 1500);
+
+    // 3. Honest unavailable controls in Live.qml: desktop Echo dial & Pad FX mode 3 must be disabled.
+    live->setProperty("touchMixer", false);
+    live->setProperty("hubOpen", true);
+    QTest::qWait(50);
+    auto* echoDial0 = findVisual(findVisual, live, QStringLiteral("phantomDeck0EchoDial"));
+    QVERIFY(echoDial0 != nullptr);
+    QCOMPARE(echoDial0->isEnabled(), false);
+    live->setProperty("hubOpen", false);
+    QTest::qWait(40);
+
+    auto* padModeBtn0 = findVisual(findVisual, live, QStringLiteral("phantomPadModeBtn0"));
+    auto* fxBadge0 = findVisual(findVisual, live, QStringLiteral("phantomDeck0FxUnavailableBadge"));
+    QVERIFY(padModeBtn0 && fxBadge0);
+    QCOMPARE(fxBadge0->isVisible(), false);
+    for (int tap = 0; tap < 3; ++tap) {
+      QVERIFY(QMetaObject::invokeMethod(padModeBtn0, "click"));
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(fxBadge0->isVisible(), 1000);
+    auto* fxPad0 = findVisual(findVisual, live, QStringLiteral("phantomDeck0FxPad0"));
+    QVERIFY(fxPad0 != nullptr);
+    QCOMPARE(fxPad0->isEnabled(), false);
+    QVERIFY(QMetaObject::invokeMethod(padModeBtn0, "click")); // mode 4 Sampler
+    QTRY_VERIFY_WITH_TIMEOUT(!fxBadge0->isVisible(), 1000);
+    QVERIFY(QMetaObject::invokeMethod(padModeBtn0, "click")); // back to mode 0 Cues
+
+    // 4. Start live dual-deck audio streaming to verify continuity through workspace switches,
+    // SmartPanel grid tools, StageView live state, FourDeckView perf, and 120-track search.
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 1}});
+    auto& io = studio.audioIo();
+    io.startStream(256, 2);
+    io.setRealtimeActive(true);
+    std::atomic<bool> stopAudio{false};
+    std::atomic<int> blocksPulled{0};
+    std::atomic<int> nonFinite{0};
+    std::atomic<int> silentBlocks{0};
+    std::thread audioPull([&] {
+      while (!stopAudio.load(std::memory_order_relaxed)) {
+        const QByteArray blk = io.read(256 * 2 * sizeof(float));
+        if (blk.size() == static_cast<qsizetype>(256 * 2 * sizeof(float))) {
+          const auto* f = reinterpret_cast<const float*>(blk.constData());
+          float pk = 0.0f;
+          for (int i = 0; i < 512; ++i) {
+            if (!std::isfinite(f[i])) ++nonFinite;
+            pk = std::max(pk, std::abs(f[i]));
+          }
+          if (pk < 1e-4f) ++silentBlocks;
+          ++blocksPulled;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      }
+    });
+    struct PullGuard {
+      djfila::EngineAudioIoDevice& io;
+      std::atomic<bool>& stop;
+      std::thread& worker;
+      bool done = false;
+      void finish() {
+        if (done) return;
+        done = true;
+        stop.store(true, std::memory_order_relaxed);
+        if (worker.joinable()) worker.join();
+        io.setRealtimeActive(false);
+        io.stopStream();
+      }
+      ~PullGuard() { finish(); }
+    } pullGuard{io, stopAudio, audioPull};
+
+    // 5. StageView live transport & track name wiring (Workspace 2).
+    window->setProperty("activeWorkspace", 2);
+    QTest::qWait(130);
+    auto* stageBtnA = findVisual(findVisual, stageView, QStringLiteral("phantomStageDeckBtn0"));
+    QVERIFY(stageBtnA != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(stageBtnA->property("highlighted").toBool(), 1500);
+    QVERIFY(stageBtnA->property("text").toString().contains(QStringLiteral("Kick124")));
+    QVERIFY(stageBtnA->property("text").toString().contains(QStringLiteral("PLAYING")));
+
+    // 6. Soundcheck venue feedback & honest headphone button (Workspace 3).
+    window->setProperty("activeWorkspace", 3);
+    QTest::qWait(60);
+    auto* saveVenueBtn = findVisual(findVisual, soundcheck, QStringLiteral("phantomSaveVenueBtn"));
+    auto* venueFeedback = findVisual(findVisual, soundcheck, QStringLiteral("phantomVenueFeedback"));
+    auto* hpTestBtn = findVisual(findVisual, soundcheck, QStringLiteral("phantomSoundcheckHeadphoneBtn"));
+    QVERIFY(saveVenueBtn && venueFeedback && hpTestBtn);
+    const auto actualCue = studio.hardwareCapsMap();
+    QCOMPARE(hpTestBtn->isEnabled(), actualCue.value("hasHeadphoneBus").toBool() || actualCue.value("splitCueRouted").toBool());
+    QVERIFY(QMetaObject::invokeMethod(saveVenueBtn, "click"));
+    QTRY_VERIFY_WITH_TIMEOUT(venueFeedback->property("text").toString().contains(QStringLiteral("Saved venue profile")), 1000);
+
+    // 7. SmartPanel real backend grid controls, preview button & recommendations card (Workspace 4).
+    window->setProperty("activeWorkspace", 4);
+    QTest::qWait(80);
+    auto* downbeatBtn = findVisual(findVisual, smartPanel, QStringLiteral("phantomGridDownbeatBtn"));
+    auto* nudgeBtn = findVisual(findVisual, smartPanel, QStringLiteral("phantomGridNudgeRightBtn"));
+    auto* previewBtn = findVisual(findVisual, smartPanel, QStringLiteral("phantomSmartPreviewButton"));
+    auto* smartFb = findVisual(findVisual, smartPanel, QStringLiteral("phantomSmartFeedback"));
+    QVERIFY(downbeatBtn && nudgeBtn && previewBtn && smartFb);
+    QVERIFY(studio.deckTransportState(1).value("playing").toBool());
+    QTRY_VERIFY_WITH_TIMEOUT(!previewBtn->isEnabled(), 1500);
+    // A real warning action must suppress the backend's current session alert.
+    auto* dismissGrid = findVisual(findVisual, smartPanel, QStringLiteral("phantomAlertDismiss_uncertain_grid_1"));
+    QVERIFY(dismissGrid);
+    QVERIFY(QMetaObject::invokeMethod(dismissGrid, "click"));
+    for (const auto& item : studio.actionableAlerts())
+      QVERIFY(item.toMap().value("id").toString() != QStringLiteral("uncertain_grid_1"));
+    QTRY_VERIFY_WITH_TIMEOUT(downbeatBtn->isEnabled(), 1500);
+    QVERIFY(QMetaObject::invokeMethod(downbeatBtn, "click"));
+    QTRY_VERIFY_WITH_TIMEOUT(studio.deckTransportState(0).value(QStringLiteral("gridConfirmed")).toBool(), 1000);
+    QVERIFY(smartFb->property("text").toString().contains(QStringLiteral("Downbeat")));
+    const qint64 beatBefore = studio.deckTransportState(0).value(QStringLiteral("beatFrame")).toLongLong();
+    const int recsBeforeNudge = smartPanel->property("recommendationsFetchCount").toInt();
+    QVERIFY(QMetaObject::invokeMethod(nudgeBtn, "click"));
+    QTRY_VERIFY_WITH_TIMEOUT(studio.deckTransportState(0).value(QStringLiteral("beatFrame")).toLongLong() != beatBefore, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(smartPanel->property("recommendationsFetchCount").toInt() > recsBeforeNudge, 2000);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.deckTransportState(0).value("waveProvisional").toBool() &&
+                             !studio.deckTransportState(1).value("waveProvisional").toBool() &&
+                             !studio.deckTransportState(0).value("bpmPending").toBool() &&
+                             !studio.deckTransportState(1).value("bpmPending").toBool(), 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(!smartPanel->property("recommendationRefreshPending").toBool(), 2000);
+    const int settledRecs = smartPanel->property("recommendationsFetchCount").toInt();
+    const int settledMeta = smartPanel->property("mediaMetaFetchCount").toInt();
+    for (int n = 0; n < 4; ++n) {
+      studio.setSmartMode(studio.smartMode()); // generic changed signal, no catalog/revision change
+      QTest::qWait(100);
+    }
+    QTest::qWait(450);
+    QCOMPARE(smartPanel->property("recommendationsFetchCount").toInt(), settledRecs);
+    QCOMPARE(smartPanel->property("mediaMetaFetchCount").toInt(), settledMeta);
+
+    // 8. FourDeckView steady-state polling perf benchmark (Workspace 6: 0 mediaMeta refetches during playback!).
+    window->setProperty("activeWorkspace", 6);
+    QTRY_VERIFY_WITH_TIMEOUT(fourDeck->property("mediaMetaFetchCount").toInt() > hiddenFourMeta, 1500);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.deckTransportState(0).value("waveProvisional").toBool() &&
+                             !studio.deckTransportState(1).value("waveProvisional").toBool() &&
+                             !studio.deckTransportState(0).value("bpmPending").toBool() &&
+                             !studio.deckTransportState(1).value("bpmPending").toBool(), 10000);
+    QTest::qWait(100);
+    const int fdMetaBefore = fourDeck->property("mediaMetaFetchCount").toInt();
+    QTest::qWait(320);
+    const int fdMetaDelta = fourDeck->property("mediaMetaFetchCount").toInt() - fdMetaBefore;
+    QCOMPARE(fdMetaDelta, 0);
+    qInfo() << "[RELEASE-BENCH] FourDeckView 320ms steady 4-deck poll: mediaMetaFetchDelta =" << fdMetaDelta;
+
+    // 9. Large-library (120 tracks) scan + PrepareLibrary search & scroll benchmark during live playback.
+    window->setProperty("activeWorkspace", 0);
+    window->setProperty("desktopLibraryOpen", true);
+    studio.scanFolder(QUrl::fromLocalFile(libDir.absolutePath()));
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.libraryScanning() && studio.libraryEntries().size() >= 120, 15000);
+    QTest::qWait(80);
+
+    auto* prepareSearch = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomPrepareSearch"));
+    auto* prepareTracks = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomPrepareTracks"));
+    QVERIFY(prepareSearch && prepareTracks);
+    QTRY_VERIFY_WITH_TIMEOUT(prepareTracks->property("count").toInt() >= 120, 2000);
+    const int totalCount = prepareTracks->property("count").toInt();
+
+    QElapsedTimer searchTimer;
+    searchTimer.start();
+    prepareSearch->setProperty("text", QStringLiteral("Needle_Track_077"));
+    QTRY_COMPARE_WITH_TIMEOUT(prepareTracks->property("count").toInt(), 1, 1500);
+    const qint64 searchMs = searchTimer.elapsed();
+
+    prepareSearch->setProperty("text", QString());
+    QTRY_COMPARE_WITH_TIMEOUT(prepareTracks->property("count").toInt(), totalCount, 1500);
+    prepareTracks->setProperty("contentY", 1200.0);
+    QTest::qWait(30);
+    prepareTracks->setProperty("contentY", 0.0);
+    window->setProperty("desktopLibraryOpen", false);
+    qInfo() << "[RELEASE-BENCH] Large library (" << totalCount << " tracks) debounced search settled in" << searchMs << "ms";
+
+    // 10. MIDI panel Save/Load profile buttons + responsive rotation across all 5 themes.
+    QVERIFY(QMetaObject::invokeMethod(midiDrawer, "open"));
+    QTRY_VERIFY_WITH_TIMEOUT(midiDrawer->property("opened").toBool(), 1500);
+    QVERIFY(window->findChild<QObject*>(QStringLiteral("phantomMidiSaveProfileBtn")) != nullptr);
+    QVERIFY(window->findChild<QObject*>(QStringLiteral("phantomMidiLoadProfileBtn")) != nullptr);
+    QVariant backRet;
+    QVERIFY(QMetaObject::invokeMethod(window, "handleBackNavigation", Q_RETURN_ARG(QVariant, backRet)));
+    QCOMPARE(backRet.toBool(), true);
+    QTRY_VERIFY_WITH_TIMEOUT(!midiDrawer->property("visible").toBool(), 1500);
+
+    const QList<QSize> sizes = {QSize(390, 844), QSize(640, 360), QSize(844, 390), QSize(1200, 780)};
+    const QStringList themes = {QStringLiteral("club_classic"), QStringLiteral("ice"),
+                                QStringLiteral("ember"), QStringLiteral("mono"), QStringLiteral("spectre")};
+    for (int i = 0; i < themes.size(); ++i) {
+      window->resize(sizes[i % sizes.size()]);
+      QVERIFY(QMetaObject::invokeMethod(window, "setTheme", Q_ARG(QVariant, themes[i])));
+      QTest::qWait(35);
+    }
+
+    pullGuard.finish();
+    QVERIFY(blocksPulled.load() > 25);
+    QCOMPARE(nonFinite.load(), 0);
+    QCOMPARE(silentBlocks.load(), 0);
+    qInfo() << "[RELEASE-BENCH] Continuous dual-deck pull across all workspaces/search/rotations: blocks ="
+            << blocksPulled.load() << "nonFinite =" << nonFinite.load() << "silent =" << silentBlocks.load();
+
+    // Even if the output route changes, the visible Stop button must still
+    // release an already active private preview. Use deterministic 4ch IO.
+    window->setProperty("activeWorkspace", 4);
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 0}});
+    studio.perform({{"id", 1}, {"op", "seek"}, {"value", 0}});
+    djfila::HardwareCapabilities previewCaps;
+    previewCaps.physicalOutputChannels = 4;
+    studio.audioEngine().setHardwareCapabilities(previewCaps);
+    io.startStream(256, 4);
+    struct PreviewGuard {
+      djfila::StudioBackend& studio;
+      djfila::EngineAudioIoDevice& io;
+      ~PreviewGuard() { studio.stopTransitionPreview(); io.stopStream(); }
+    } previewGuard{studio, io};
+    QVERIFY(io.setPair(1, 2, 1.0f));
+    QVERIFY(studio.startTransitionPreview(0, 1));
+    QTRY_VERIFY_WITH_TIMEOUT(previewBtn->isEnabled() && previewBtn->property("text").toString().contains("Stop Preview"), 1500);
+    QVERIFY(QMetaObject::invokeMethod(previewBtn, "click"));
+    QTRY_COMPARE_WITH_TIMEOUT(studio.transitionPreviewDeck(), -1, 1500);
+    QVERIFY(!studio.deckTransportState(1).value("cuePreview").toBool());
+    QVERIFY(!studio.deckTransportState(1).value("playing").toBool());
+
+    if (!warnings.isEmpty()) {
+      for (const auto& w : warnings) qWarning() << "ReleaseReadiness QML warning:" << w.toString();
+    }
+    QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings in release-readiness UI audit");
+  }
 
 };
 

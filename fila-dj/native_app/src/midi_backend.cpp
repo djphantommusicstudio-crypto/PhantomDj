@@ -2,6 +2,11 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
+#include <QSaveFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
 #include <QMetaObject>
 #include <QStandardPaths>
 #include <QUrl>
@@ -9,7 +14,6 @@
 #ifdef Q_OS_ANDROID
 #include <QJniEnvironment>
 #include <QJniObject>
-#include <QJsonDocument>
 #endif
 
 #include <algorithm>
@@ -18,6 +22,73 @@
 namespace djfila {
 
 namespace {
+constexpr qsizetype kMaxMidiProfileBytes=1024*1024;
+
+// Only a user-selected local file or Android SAF document is eligible.
+// Qt's Android content URI file engine uses the OS-granted provider access;
+// no storage permission or guessed filesystem path is needed.
+QString midiDocumentPath(const QUrl& url) {
+  if (url.isLocalFile()) return url.toLocalFile();
+#ifdef Q_OS_ANDROID
+  if (url.scheme()==QLatin1String("content") && !url.host().isEmpty())
+    return url.toString(QUrl::FullyEncoded);
+#endif
+  return {};
+}
+
+bool writeMidiDocument(const QString& path,bool local,const QByteArray& bytes) {
+  if (path.isEmpty() || bytes.isEmpty() || bytes.size()>kMaxMidiProfileBytes) return false;
+  if (local) {
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    return file.open(QIODevice::WriteOnly) && file.write(bytes)==bytes.size() && file.commit();
+  }
+#ifdef Q_OS_ANDROID
+  QFile file(path);
+  if (!file.open(QIODevice::WriteOnly|QIODevice::Truncate) ||
+      file.write(bytes)!=bytes.size() || !file.flush()) return false;
+  file.close();
+  return file.error()==QFileDevice::NoError;
+#else
+  return false;
+#endif
+}
+
+QByteArray readMidiDocument(const QString& path) {
+  if (path.isEmpty()) return {};
+  QFile file(path);
+  if (!file.open(QIODevice::ReadOnly) || file.size()>kMaxMidiProfileBytes) return {};
+  QByteArray bytes;
+  char buffer[16384];
+  while (true) {
+    const auto n=file.read(buffer,sizeof(buffer));
+    if (n<0 || bytes.size()+n>kMaxMidiProfileBytes) return {};
+    if (!n) break;
+    bytes.append(buffer,n);
+  }
+  if (file.error()!=QFileDevice::NoError) return {};
+  return bytes;
+}
+
+// Reject malformed/wrong-shaped files before the existing merging parser can
+// change profile metadata or install a partially decoded mapping.
+bool validMidiProfile(const QByteArray& bytes) {
+  QJsonParseError error;
+  const auto json=QJsonDocument::fromJson(bytes,&error);
+  if (error.error!=QJsonParseError::NoError || !json.isObject()) return false;
+  const auto mappings=json.object().value(QStringLiteral("mappings"));
+  if (!mappings.isArray() || mappings.toArray().isEmpty()) return false;
+  for (const auto& item:mappings.toArray()) {
+    if (!item.isObject()) return false;
+    const auto map=item.toObject();
+    if (!map.value(QStringLiteral("midiKey")).isString() ||
+        map.value(QStringLiteral("midiKey")).toString().isEmpty() ||
+        !map.value(QStringLiteral("target")).isString() ||
+        map.value(QStringLiteral("target")).toString().isEmpty()) return false;
+  }
+  return true;
+}
+
 #ifdef Q_OS_ANDROID
 constexpr auto kAndroidMidiBridge="org/filadj/studio/PhantomMidiBridge";
 
@@ -411,16 +482,20 @@ int StudioBackend::importMidiProfile(const QString& json) {
 }
 
 bool StudioBackend::saveMidiProfileFile(const QUrl& url) const {
-  const QString path = url.isLocalFile() ? url.toLocalFile() : url.toString();
-  return !path.isEmpty() && midi_.saveProfileToFile(path.toStdString());
+  return writeMidiDocument(midiDocumentPath(url),url.isLocalFile(),
+                            QByteArray::fromStdString(midi_.exportProfileJson()));
 }
 
 int StudioBackend::loadMidiProfileFile(const QUrl& url) {
-  const QString path = url.isLocalFile() ? url.toLocalFile() : url.toString();
-  if (path.isEmpty()) return 0;
-  const int count = midi_.loadProfileFromFile(path.toStdString());
-  if (count > 0) {
-    midi_.saveProfileToFile(midiProfilePath().toStdString());
+  const auto bytes=readMidiDocument(midiDocumentPath(url));
+  if (!validMidiProfile(bytes)) return 0;
+  const int count=midi_.importProfileJson(bytes.toStdString());
+  if (count>0) {
+    // Preserve legacy merge semantics (not a replace-all). The active profile
+    // has been loaded even if its private persistence fails; report that
+    // separately and do not silently promise durability.
+    if (!writeMidiDocument(midiProfilePath(),true,QByteArray::fromStdString(midi_.exportProfileJson())))
+      emit problem(QStringLiteral("MIDI mappings loaded for this session; could not save the private profile."));
     emit midiUpdated();
   }
   return count;

@@ -444,7 +444,7 @@ private slots:
     QVERIFY(client.state(0).value("playing").toBool());
   }
 
-  void testAuthorizedLibraryBrowseSafeTransferAndLoopbackLatency() {
+  void testAuthorizedLibraryBrowseTransferRefusalAndLoopbackLatency() {
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
     const QString musicDir = tmp.filePath("music");
@@ -489,28 +489,38 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(!loadedSpy.isEmpty(), 8000);
     QCOMPARE(loadedSpy.first().at(0).toInt(), 1);
 
-    // 3. Unauthorized transfer & path traversal MUST be rejected
+    // 3. The legacy two-second synthetic WAV transfer used to succeed.
+    // Containment: no download is advertised or attempted until checked,
+    // atomic user-selected destinations and bounded streaming are verified.
     QSignalSpy noticeSpy(&client, &djfila::PhantomLinkService::linkNotice);
-    client.requestTrackTransfer(QStringLiteral("/etc/passwd"), tmp.filePath("dl"));
+    QSignalSpy xferSpy(&client, &djfila::PhantomLinkService::transferCompleted);
+    const QString dest=tmp.filePath("dl");
+    client.requestTrackTransfer(QStringLiteral("/not-in-catalog.wav"), dest);
+    QTRY_COMPARE_WITH_TIMEOUT(xferSpy.count(), 1, 3000);
+    QVERIFY(!xferSpy.last().at(2).toBool());
+    QVERIFY(xferSpy.last().at(0).toString().isEmpty());
     QTRY_VERIFY_WITH_TIMEOUT(!noticeSpy.isEmpty(), 3000);
     QVERIFY(noticeSpy.last().first().toString().contains(QStringLiteral("TRANSFER_DENIED")));
+    QVERIFY(!QFileInfo::exists(dest));
 
-    // Grant transfer permission -> still rejects non-catalog path traversal!
-    const QString clientId = host.linkConnectedControllers().first().toMap().value("deviceId").toString();
-    host.linkAssignController(clientId, 0x0F, true, true, true);
-    QTest::qWait(80);
-    const int nBefore = noticeSpy.count();
-    client.requestTrackTransfer(QStringLiteral("/etc/passwd"), tmp.filePath("dl"));
-    QTRY_VERIFY_WITH_TIMEOUT(noticeSpy.count() > nBefore, 3000);
-    QVERIFY(noticeSpy.last().first().toString().contains(QStringLiteral("TRANSFER_DENIED")));
-
-    // Authorized catalog file transfer -> completes with verified SHA-256!
-    QSignalSpy xferSpy(&client, &djfila::PhantomLinkService::transferCompleted);
-    client.requestTrackTransfer(catalogPath, tmp.filePath("dl"));
-    QTRY_VERIFY_WITH_TIMEOUT(!xferSpy.isEmpty(), 5000);
-    QVERIFY(xferSpy.first().at(2).toBool());
-    const QString savedPath = xferSpy.first().at(0).toString();
-    QCOMPARE(QFileInfo(savedPath).size(), QFileInfo(wavPath).size());
+    // A legacy grant attempt cannot enable transfer on either peer.
+    const QString clientId=host.linkConnectedControllers().first().toMap().value("deviceId").toString();
+    host.linkAssignController(clientId,0x0F,true,true,true);
+    QTRY_VERIFY_WITH_TIMEOUT(!host.linkConnectedControllers().first().toMap().value("allowTransfer").toBool(),3000);
+    QTRY_VERIFY_WITH_TIMEOUT(client.status().contains("transferAvailable"),3000);
+    QVERIFY(!client.status().value("transferAvailable").toBool());
+    QVERIFY(!client.status().value("allowTransfer").toBool());
+    client.requestTrackTransfer(catalogPath,dest);
+    QTRY_COMPARE_WITH_TIMEOUT(xferSpy.count(),2,3000);
+    QVERIFY(!xferSpy.last().at(2).toBool());
+    QVERIFY(!QFileInfo::exists(dest));
+    // A default (empty) destination must not silently fall back to temp.
+    client.requestTrackTransfer(catalogPath,QString());
+    QTRY_COMPARE_WITH_TIMEOUT(xferSpy.count(),3,3000);
+    QVERIFY(!xferSpy.last().at(2).toBool());
+    QCOMPARE(client.status().value("state").toInt(),
+            static_cast<int>(djfila::LinkConnectionState::Connected));
+    QVERIFY(QFileInfo::exists(wavPath));
 
     // 4. Loopback latency & sustained control telemetry measurement
     auto& io = host.audioIo();

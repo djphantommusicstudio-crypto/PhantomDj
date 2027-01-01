@@ -19,9 +19,16 @@ ScrollView {
         Label { width: 260; wrapMode: Text.Wrap; text: "All active output pairs may carry this microphone. Lower speaker levels and point the microphone away from speakers first." }
         onAccepted: root.liveInput = studio.enableMicrophone(true, input.currentIndex,true)
     }
-    PluginEditor { id: editor }
+    PluginEditor { id: editor; theme: root.theme }
     property var meters: ({})
+    property string sceneFeedback: ""
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+    Timer {
+        id: hwRefreshThrottle
+        interval: 400
+        repeat: false
+        onTriggered: if (root.visible && root.appForeground) root.refreshHardware()
+    }
     function refreshView() {
         root.liveInput = studio.micConnected()
         root.rackModel = studio.micRackSlots(root.activeMic)
@@ -31,6 +38,7 @@ ScrollView {
     onVisibleChanged: {
         if (visible && appForeground) refreshView()
         else if (!visible) {
+            hwRefreshThrottle.stop()
             if (confirmInput && confirmInput.visible) confirmInput.close()
             if (editor && editor.visible) editor.close()
         }
@@ -59,7 +67,7 @@ ScrollView {
     Connections {
         target: studio
         function onConcertUpdated() { if (root.visible && root.appForeground) { root.liveInput=studio.micConnected(); root.rackModel = studio.micRackSlots(root.activeMic); root.sceneList = studio.concertScenes() } }
-        function onChanged() { if (root.visible && root.appForeground) root.refreshHardware() }
+        function onChanged() { if (root.visible && root.appForeground && !hwRefreshThrottle.running) hwRefreshThrottle.start() }
     }
 
     GridLayout {
@@ -203,12 +211,29 @@ ScrollView {
                     text: "Output: " + root.hwCaps.outputDevice + " (" + root.hwCaps.outputChannels + " ch)\nInput: " + root.hwCaps.inputDevice
                 }
                 Label {
-                    visible: !root.hwCaps.hasBoothBus
-                    text: "Stereo output only. Independent monitor and booth sends unavailable."
+                    visible: !root.hwCaps.hasBoothBus && !root.hwCaps.hasStageBus
+                    text: "Stereo output only. Independent monitor and booth sends unavailable. Configure multi-channel outputs in Diagnostics."
                     color: root.tok("textMuted", "#8793A8"); wrapMode: Text.Wrap; Layout.fillWidth: true
                 }
-                Button { visible: root.hwCaps.hasBoothBus; text: "Booth Bus Active"; highlighted: true }
-                Button { visible: root.hwCaps.hasStageBus; text: "Stage Monitor Bus Active"; highlighted: true }
+                RowLayout {
+                    visible: !!root.hwCaps.hasBoothBus || !!root.hwCaps.hasStageBus
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Rectangle {
+                        objectName: "phantomBoothBusBadge"
+                        visible: !!root.hwCaps.hasBoothBus
+                        radius: 6; implicitHeight: 26; implicitWidth: boothLbl.implicitWidth + 16
+                        color: Qt.darker(root.tok("ok", "#22C55E"), 2.8); border.color: root.tok("ok", "#22C55E")
+                        Label { id: boothLbl; anchors.centerIn: parent; text: "Booth Bus Routed"; color: root.tok("textPrimary", "#F1F3F7"); font.pixelSize: 11; font.bold: true }
+                    }
+                    Rectangle {
+                        objectName: "phantomStageBusBadge"
+                        visible: !!root.hwCaps.hasStageBus
+                        radius: 6; implicitHeight: 26; implicitWidth: stageLbl.implicitWidth + 16
+                        color: Qt.darker(root.tok("ok", "#22C55E"), 2.8); border.color: root.tok("ok", "#22C55E")
+                        Label { id: stageLbl; anchors.centerIn: parent; text: "Stage Monitor Routed"; color: root.tok("textPrimary", "#F1F3F7"); font.pixelSize: 11; font.bold: true }
+                    }
+                }
                 Button { text: "STOP ALL SAMPLES"; Layout.fillWidth: true; onClicked: studio.stopAllSamples() }
                 Button { text: studio.emergencyMicMute ? "RELEASE MIC MUTE" : "EMERGENCY MIC MUTE"; Layout.fillWidth: true; highlighted: studio.emergencyMicMute; onClicked: studio.emergencyMicMute = !studio.emergencyMicMute }
                 Button { text: studio.safeMode ? "DISABLE SAFE MODE" : "ENABLE SAFE MODE"; Layout.fillWidth: true; highlighted: studio.safeMode; onClicked: studio.safeMode = !studio.safeMode }
@@ -237,13 +262,47 @@ ScrollView {
                 Label { text: "CONCERT SCENES"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
                 RowLayout {
                     TextField { id: sceneName; Layout.fillWidth: true; placeholderText: "Scene name" }
-                    Button { text: "Save"; onClicked: { if (studio.saveConcertScene(sceneName.text)) sceneName.text = "" } }
+                    Button {
+                        text: "Save"
+                        onClicked: {
+                            const nm = sceneName.text.trim()
+                            if (nm.length > 0 && studio.saveConcertScene(nm)) {
+                                root.sceneFeedback = "Saved scene \"" + nm + "\""
+                                sceneName.text = ""
+                            } else {
+                                root.sceneFeedback = "Enter a scene name to save."
+                            }
+                        }
+                    }
                 }
                 RowLayout {
                     visible: root.sceneList.length > 0
                     ComboBox { id: sceneBox; Layout.fillWidth: true; model: root.sceneList }
-                    Button { text: "Recall"; onClicked: if (sceneBox.currentText) studio.recallConcertScene(sceneBox.currentText) }
-                    Button { text: "✕"; onClicked: if (sceneBox.currentText) studio.deleteConcertScene(sceneBox.currentText) }
+                    Button {
+                        text: "Recall"
+                        onClicked: if (sceneBox.currentText) {
+                            root.sceneFeedback = studio.recallConcertScene(sceneBox.currentText)
+                                ? ("Recalled \"" + sceneBox.currentText + "\"")
+                                : "Could not recall scene."
+                        }
+                    }
+                    Button {
+                        text: "✕"
+                        onClicked: if (sceneBox.currentText) {
+                            const delName = sceneBox.currentText
+                            root.sceneFeedback = studio.deleteConcertScene(delName)
+                                ? ("Deleted \"" + delName + "\"")
+                                : "Could not delete scene."
+                        }
+                    }
+                }
+                Label {
+                    visible: root.sceneFeedback.length > 0
+                    text: root.sceneFeedback
+                    color: root.tok("textSecondary", "#B5BDD0")
+                    font.pixelSize: 11
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
                 }
             }
         }

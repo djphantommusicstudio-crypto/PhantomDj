@@ -740,7 +740,12 @@ ApplicationWindow {
                         anchors.fill:parent; anchors.leftMargin: 6; anchors.rightMargin: 6; spacing: 6
                         Label { text:modelData ? ((modelData.favorite ? "★ " : "") + (modelData.name||"")) : ""; color: phantomTheme.textPrimary; elide:Text.ElideRight; Layout.fillWidth:true }
                         Label { text:(modelData && modelData.artist)||""; color: phantomTheme.textSecondary; elide:Text.ElideRight; visible: panel.width >= 580; Layout.preferredWidth:panel.width*0.17 }
-                        Label { text:modelData && modelData.bpm > 0 ? Number(modelData.bpm).toFixed(1)+" BPM" : "— BPM"; color: phantomTheme.textSecondary; visible:panel.width>=580; Layout.preferredWidth:70 }
+                        Label {
+                            text: modelData && Number(modelData.bpm) > 0
+                                ? Number(modelData.bpm).toFixed(1) + " BPM"
+                                : (modelData && modelData.bpm !== undefined ? "BPM unknown" : "Not analyzed")
+                            color: phantomTheme.textSecondary; visible: panel.width >= 580; Layout.preferredWidth: 96; elide: Text.ElideRight
+                        }
                         Label { text:(modelData && modelData.key)||"—"; color: phantomTheme.textSecondary; visible:panel.width>=700; Layout.preferredWidth:42 }
                         Label { text:(modelData && modelData.playlist)||""; color: phantomTheme.textSecondary; visible:panel.width>=900; elide:Text.ElideRight; Layout.preferredWidth:110 }
                         Button { text: "A"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:!!modelData && modelData.exists!==false; onClicked:if(modelData && modelData.path) appWindow.requestSafeTrackLoad(0, modelData.path, modelData.name || modelData.path, false); Accessible.name:"Load Deck A" }
@@ -1007,7 +1012,10 @@ ApplicationWindow {
             Soundcheck { theme: phantomTheme }
 
             // 4: Native Quantum DSP Smart Engine Panel
-            SmartPanel { theme: phantomTheme }
+            SmartPanel {
+                theme: phantomTheme
+                onRequestLoadTrack: (deckIdx, path, label) => appWindow.requestSafeTrackLoad(deckIdx, path, label, false)
+            }
 
             // 5: Real Measured Audio Diagnostics & Multitrack Recording
             Diagnostics { theme: phantomTheme }
