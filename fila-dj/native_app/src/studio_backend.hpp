@@ -218,7 +218,7 @@ public:
   Q_INVOKABLE bool mapOutput(int pair,int bus,double level,bool confirmed);
   Q_INVOKABLE bool micConnected() const { return micSourceIo_!=nullptr; }
   Q_INVOKABLE QString info() const;
-  Q_INVOKABLE QString version() const;
+  Q_INVOKABLE QString version() const { return QStringLiteral("0.7.0"); }
   Q_INVOKABLE QString buildIdentity() const;
   Q_INVOKABLE int buildNumber() const;
   Q_INVOKABLE void updates(bool silent);

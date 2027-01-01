@@ -575,7 +575,6 @@ StudioBackend::~StudioBackend() {
   phantomStartupTrace("backend: destructor body finished");
 }
 
-QString StudioBackend::version() const { return QString::fromLatin1(PHANTOM_VERSION_STRING); }
 QString StudioBackend::buildIdentity() const { return QString::fromLatin1(PHANTOM_BUILD_ID_STRING); }
 int StudioBackend::buildNumber() const { return PHANTOM_RECOVERY_BUILD_CODE; }
 
