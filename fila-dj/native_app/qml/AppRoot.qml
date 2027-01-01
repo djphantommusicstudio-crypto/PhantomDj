@@ -80,8 +80,14 @@ ApplicationWindow {
     function toggleMusicLibrary() {
         if(remoteController) return
         selectWorkspace(0)
-        if(canDockLibrary) desktopLibraryOpen = !desktopLibraryOpen
-        else library.open()
+        if(canDockLibrary) {
+            // The Windows mixer hub takes the full DJ area while open.
+            // An explicit library request returns from the hub to the dock.
+            if(compactWindowsDj && liveDesk.hubOpen) {
+                liveDesk.hubOpen = false
+                desktopLibraryOpen = true
+            } else desktopLibraryOpen = !desktopLibraryOpen
+        } else library.open()
     }
 
     function refreshInsets() {
@@ -967,7 +973,7 @@ ApplicationWindow {
             Item {
                 id: djHost
                 // Preserve room for all existing deck controls, even on a short laptop.
-                readonly property int liveMinimumHeight: Math.min(height, appWindow.compactWindowsDj && appWindow.canDockLibrary && appWindow.desktopLibraryOpen && width >= 1000 && height >= 600 ? 438 : 340)
+                readonly property int liveMinimumHeight: Math.min(height, appWindow.compactWindowsDj && appWindow.canDockLibrary && appWindow.desktopLibraryOpen && !liveDesk.hubOpen && width >= 1000 && height >= 600 ? 438 : 340)
                 QtObject {
                     id: djPrefs
                     property real rpm: 33.33
@@ -999,7 +1005,9 @@ ApplicationWindow {
                     }
                     PrepareLibrary {
                         objectName: "phantomDesktopLibraryDock"
-                        visible: appWindow.desktopLibraryOpen && appWindow.canDockLibrary
+                        // Preserve the user's dock preference, but expand Live for full-size
+                        // mixer gestures. The dock returns when the hub closes.
+                        visible: appWindow.desktopLibraryOpen && appWindow.canDockLibrary && (!appWindow.compactWindowsDj || !liveDesk.hubOpen)
                         docked: true
                         SplitView.preferredHeight: appWindow.compactWindowsDj ? Math.min(Math.max(145, djHost.height - djHost.liveMinimumHeight - 10), Math.max(145, djHost.height * 0.47)) : Math.max(145, djHost.height * 0.30)
                         SplitView.minimumHeight: Math.min(145, Math.max(0, djHost.height * 0.25))

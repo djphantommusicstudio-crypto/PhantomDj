@@ -2354,7 +2354,20 @@ private slots:
     };
     auto lookup=[&](const QString& name){return find(find,window->contentItem(),name);};
     auto* live=lookup("phantomOriginalLive");QVERIFY(live);
-    live->setProperty("touchMixer",false);live->setProperty("hubOpen",true);
+    live->setProperty("touchMixer",false);
+#ifdef Q_OS_WIN
+    auto* dock=lookup("phantomDesktopLibraryDock");QVERIFY(dock);
+    QTRY_VERIFY_WITH_TIMEOUT(dock->isVisible() && dock->height()>=140,1500);
+    const qreal dockedHeight=live->height();
+#endif
+    live->setProperty("hubOpen",true);
+#ifdef Q_OS_WIN
+    QTRY_VERIFY_WITH_TIMEOUT(!dock->isVisible() && live->height()>dockedHeight,1500);
+    QVERIFY(window->property("desktopLibraryOpen").toBool());
+    const qreal expandedHeight=live->height();
+    // Allow SplitView to settle before mapping physical pointer coordinates.
+    (void)window->grabWindow();
+#endif
     auto* dial=lookup("phantomDeck0EchoDial");QVERIFY(dial);
     QTRY_VERIFY_WITH_TIMEOUT(dial->isVisible()&&dial->isEnabled(),1500);
     // Exercise the actual desktop pointer path; offscreen keyboard focus
@@ -2375,6 +2388,17 @@ private slots:
     QCOMPARE(studio.state(1).value("echo").toDouble(),0.);
     studio.setControlsLocked(true);QTRY_VERIFY_WITH_TIMEOUT(!dial->isEnabled(),1000);
     studio.setControlsLocked(false);QTRY_VERIFY_WITH_TIMEOUT(dial->isEnabled(),1000);
+#ifdef Q_OS_WIN
+    live->setProperty("hubOpen",false);
+    QTRY_VERIFY_WITH_TIMEOUT(dock->isVisible() && live->height()<=expandedHeight-140,1500);
+    // Explicit library request from Hub must reveal the dock, not toggle the
+    // remembered preference off. Keep actual pointer-path tests above intact.
+    live->setProperty("hubOpen",true);
+    QTRY_VERIFY_WITH_TIMEOUT(!dock->isVisible(),1500);
+    QVERIFY(QMetaObject::invokeMethod(window,"toggleMusicLibrary"));
+    QTRY_VERIFY_WITH_TIMEOUT(dock->isVisible() && !live->property("hubOpen").toBool(),1500);
+    live->setProperty("hubOpen",true);
+#endif
     live->setProperty("touchMixer",true);
     auto* touch=QTest::createTouchDevice();
     for(const QSize& size:{QSize(390,844),QSize(844,390)}) {
