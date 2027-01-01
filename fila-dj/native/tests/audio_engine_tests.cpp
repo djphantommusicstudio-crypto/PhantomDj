@@ -1565,7 +1565,89 @@ void testDeckEchoSignalAndIsolation() {
   std::cout<<"[ECHO] fixed 250 ms, stereo feedback, exact dry, reset and private preview isolation passed\n";
 }
 
+void testBeatPadEchoPrimitive() {
+  for(double sr:{44100.,48000.,96000.})for(float bpm:{80.f,120.f,174.f})for(float rate:{.5f,1.f,1.5f})for(int slot:{0,1}) {
+    BeatPadEcho echo;echo.prepare(sr);
+    const auto period=std::size_t(std::llround(48000.*60./(double(bpm)*rate)*(slot==0?.5:1.)));
+    if(period>std::size_t(sr*2)){assert(!echo.start(slot,bpm,rate));continue;}
+    assert(echo.start(slot,bpm,rate));
+    for(std::size_t i=0;i<period*2+2049;++i) {
+      float l=i==2048?.2f:0.f,r=0.f;echo.process(l,r);
+      const float expected=i==2048?.2f:(i==2048+period?.09f:(i==2048+period*2?.027f:0.f));
+      assert(std::abs(l-expected)<.0001f&&r==0.f);
+    }
+    echo.off();for(int i=0;i<2400;++i){float l=.25f,r=-.25f;echo.process(l,r);}
+    float l=.25f,r=-.25f;echo.process(l,r);assert(l==.25f&&r==-.25f&&!echo.active());
+  }
+  auto storage=std::make_unique<AudioEngine>();auto& e=*storage;
+  e.prepare(48000,256);std::vector<float> samples(100000);e.loadDeckBuffer(0,samples,samples,120.f);
+  auto& d=e.deck(0);RealtimeControlPlane plane;
+  auto doCmd=[&](AudioControlCommand c){assert(plane.submit(c));plane.drain(e);};
+  doCmd({AudioControlOp::Play,0,0,0,0,0,true});
+  const double epoch=d.transportCueEpoch;
+  doCmd({AudioControlOp::PadFx,0,0,epoch,120.,1.,false});assert(d.padEcho.slot()==-1);
+  doCmd({AudioControlOp::PadFx,0,0,epoch+1.,120.,1.,true});assert(d.padEcho.slot()==-1);
+  doCmd({AudioControlOp::PadFx,0,0,epoch,121.,1.,true});assert(d.padEcho.slot()==-1);
+  doCmd({AudioControlOp::PadFx,0,0,epoch,120.,1.,true});assert(d.padEcho.slot()==0);
+  doCmd({AudioControlOp::Rate,0,1.2});assert(d.padEcho.slot()==-1);
+  doCmd({AudioControlOp::PadFx,0,1,epoch,120.,1.2,true});assert(d.padEcho.slot()==1);
+  doCmd({AudioControlOp::PadFx,0,7,epoch});assert(d.padEcho.slot()==-1&&d.rate>1.19f&&d.fxSend==0.f);
+  // Audible integration, using original synthetic impulse on one stereo channel.
+  e.prepare(48000,256);HardwareCapabilities caps;caps.physicalOutputChannels=4;e.setHardwareCapabilities(caps);
+  e.setCrossfader(0.f,CrossfaderCurve::Linear);e.setSplitCue(false,0.f);
+  std::vector<float> impulse(150000),silence(150000);impulse[2048]=.3f;
+  e.loadDeckBuffer(0,impulse,silence,120.f);d.pfl=true;d.trim.reset(1.f);d.volume.reset(1.f);
+  doCmd({AudioControlOp::Rate,0,1.});doCmd({AudioControlOp::Play,0,0,0,0,0,true});
+  doCmd({AudioControlOp::PadFx,0,1,double(d.transportCueEpoch),120.,1.,true});
+  float dry=0.f,wet=0.f;
+  for(int k=0;k<110;++k){
+    float l[256]{},r[256]{},p[256]{},q[256]{};
+    EngineOutputs out{};out.masterL=l;out.masterR=r;out.headphoneL=p;out.headphoneR=q;
+    e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+    for(int j=0;j<256;++j){
+      const int n=k*256+j;assert(std::isfinite(l[j])&&std::isfinite(p[j])&&std::abs(q[j])<.001f);
+      if(n==2048)dry=p[j];if(n==26048)wet=p[j];
+    }
+  }
+  assert(dry>.1f&&std::abs(wet-.45f*dry)<.001f);
+  e.setSafeMode(true);e.setSafeMode(false);
+  float l[256]{},r[256]{},p[256]{},q[256]{};EngineOutputs out{};out.masterL=l;out.masterR=r;out.headphoneL=p;out.headphoneR=q;
+  e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+  assert(d.padEcho.slot()==-1&&d.fxSend==0.f&&d.playing);
+  // Parallel effects must equal the independent wet deltas summed on
+  // the dry signal, with no cross-fed repeats or non-finite samples.
+  auto parallel=[&](bool fixed,bool beat,bool turnFixedOff,bool turnPadOff) {
+    auto store=std::make_unique<AudioEngine>();auto& a=*store;
+    a.prepare(48000,256);a.setHardwareCapabilities(caps);a.setCrossfader(0.f,CrossfaderCurve::Linear);a.setSplitCue(false,0.f);
+    a.loadDeckBuffer(0,impulse,silence,120.f);auto& x=a.deck(0);x.pfl=true;x.trim.reset(1.f);x.volume.reset(1.f);
+    RealtimeControlPlane p;
+    auto c=[&](AudioControlCommand v){assert(p.submit(v));p.drain(a);};
+    c({AudioControlOp::Play,0,0,0,0,0,true});
+    if(fixed)c({AudioControlOp::Echo,0,1.});
+    if(beat)c({AudioControlOp::PadFx,0,1,double(x.transportCueEpoch),120.,1.,true});
+    std::vector<float> output;
+    for(int block=0;block<260;++block){
+      if(block==110&&turnFixedOff)c({AudioControlOp::Echo,0,0.});
+      if(block==110&&turnPadOff)c({AudioControlOp::PadFx,0,7,double(x.transportCueEpoch)});
+      float l[256]{},r[256]{},h[256]{},q[256]{};EngineOutputs o{};o.masterL=l;o.masterR=r;o.headphoneL=h;o.headphoneR=q;
+      a.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,o,256);
+      for(auto v:h){assert(std::isfinite(v));output.push_back(v);}
+    }
+    return output;
+  };
+  const auto drySignal=parallel(false,false,false,false);
+  const auto fixedSignal=parallel(true,false,false,false),beatSignal=parallel(false,true,false,false);
+  const auto both=parallel(true,true,false,false);
+  const auto padOff=parallel(true,true,false,true),fixedOff=parallel(true,true,true,false);
+  for(std::size_t i=0;i<both.size();++i)assert(std::abs(both[i]-fixedSignal[i]-beatSignal[i]+drySignal[i])<.0001f);
+  for(std::size_t i=29000;i<both.size();++i){
+    assert(std::abs(padOff[i]-fixedSignal[i])<.0001f);
+    assert(std::abs(fixedOff[i]-beatSignal[i])<.0001f);
+  }
+  std::cout<<"[PAD FX] variable half/one-beat echo timing, bounded delay, independent send and admission passed\n";
+}
 int main(int argc,char** argv) {
+  testBeatPadEchoPrimitive();
   testDeckEchoSignalAndIsolation();
   testTransportCueMomentary();
   testSyncValidGridAndAudibleTiming();

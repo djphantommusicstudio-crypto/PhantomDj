@@ -96,6 +96,49 @@ private:
   float wet_{},target_{},rampStep_{1.f};
 };
 
+// Independent render-owned beat delay, bounded to two output seconds.
+class BeatPadEcho {
+public:
+  void prepare(double sampleRate) {
+    const double sr=std::clamp(sampleRate,8000.,192000.);
+    const auto cap=std::size_t(std::llround(sr*2.));
+    left_.assign(cap,0.f);right_.assign(cap,0.f);
+    rampStep_=float(1./(sr*.012));reset();
+  }
+  void reset() noexcept { pos_=valid_=delay_=0;wet_=0.f;slot_=-1; }
+  bool start(int slot,float bpm,float rate) noexcept {
+    if((slot!=0&&slot!=1)||!std::isfinite(bpm)||!std::isfinite(rate)||
+        bpm<40.f||bpm>260.f||rate<.5f||rate>2.f)return false;
+    // Deck media is normalized to 48 kHz and advances rate source frames
+    // per rendered frame; derive delay from that authoritative frame clock.
+    const auto delay=std::size_t(std::llround(48000.*60./(double(bpm)*rate)*(slot==0?.5:1.)));
+    if(!delay||delay>left_.size())return false;
+    if(slot_==slot&&delay_==delay)return true;
+    reset();delay_=delay;slot_=slot;return true;
+  }
+  void off() noexcept { slot_=-1; }
+  int slot() const noexcept{return slot_;}
+  bool active() const noexcept{return slot_>=0||wet_>0.f;}
+  void process(float& l,float& r) noexcept {
+    if(!active()||!delay_){reset();return;}
+    wet_+=std::clamp((slot_>=0?1.f:0.f)-wet_,-rampStep_,rampStep_);
+    if(slot_<0&&wet_<=0.f){reset();return;}
+    const float dl=valid_==delay_?left_[pos_]:0.f;
+    const float dr=valid_==delay_?right_[pos_]:0.f;
+    const float il=std::isfinite(l)?l:0.f,ir=std::isfinite(r)?r:0.f;
+    left_[pos_]=std::clamp(il+wet_*.3f*dl,-4.f,4.f);
+    right_[pos_]=std::clamp(ir+wet_*.3f*dr,-4.f,4.f);
+    if(++pos_==delay_)pos_=0;
+    if(valid_<delay_)++valid_;
+    l=il+.45f*wet_*dl;r=ir+.45f*wet_*dr;
+  }
+private:
+  std::vector<float> left_,right_;
+  std::size_t pos_{},valid_{},delay_{};
+  float wet_{},rampStep_{1.f};
+  int slot_{-1};
+};
+
 struct DeckState {
   PlaybackSource* stream{};
   std::atomic<PlaybackAvailability> decodeStatus{PlaybackAvailability::Ready};
@@ -131,6 +174,7 @@ struct DeckState {
   float filterPos{0.0f}; // -1 LP .. 0 neutral .. +1 HP
   float fxSend{0.0f};
   DeckEcho echo;
+  BeatPadEcho padEcho;
   unsigned echoResetGeneration{};
   BiquadFilter eqLowL, eqLowR, eqMidL, eqMidR, eqHighL, eqHighR;
   BiquadFilter lpL, lpR, hpL, hpR;

@@ -14,7 +14,7 @@ enum class AudioControlOp : std::uint8_t {
   Play, PlayFrom, TogglePlay, StopReset, PauseRelease, SeekFrame, SeekFraction, JumpBeats,
   Rate, Volume, Trim, Eq, Filter, KeyLock, Slip, Reverse, Pfl, Match, LoopSet,
   Scratch, Bpm, PreviewStart, PreviewRestore, Crossfade, SplitCue, MasterGain,
-  MicGain, MicMute, MicMonitor, MicEq, Talkover, TransitionStart, TransitionCancel, CueDown, CueUp, Echo
+  MicGain, MicMute, MicMonitor, MicEq, Talkover, TransitionStart, TransitionCancel, CueDown, CueUp, Echo, PadFx, PadFxReset
 };
 struct AudioControlCommand {
   AudioControlOp op{};
@@ -29,6 +29,7 @@ struct RealtimeDeckSnapshot {
   std::size_t count{};
   double playhead{},loopStart{},loopEnd{},transportCueFrame{};
   std::uint32_t transportCueEpoch{};
+  int fxSlot{-1};
   float rate{1},bpm{120},peakMeter{},trim{1},filterPos{},fxSend{},volume{0.85f},eqLowDb{},eqMidDb{},eqHighDb{};
   bool stream{},playing{},reverse{},slipMode{},scratching{},loopEnabled{},keyLock{},pfl{},cuePreviewOnly{},isolatorMode{},transportCueDown{},transportCueHeld{};
   PlaybackAvailability decodeStatus{PlaybackAvailability::Ready};
@@ -249,7 +250,9 @@ public:
   void apply(AudioEngine& e,const AudioControlCommand& c) noexcept {
     if (!valid(c)) return;
     switch(c.op) {
-    case AudioControlOp::TransitionStart:e.startDeckTransition(c.deck,c.a,c.b);return;
+    case AudioControlOp::TransitionStart:
+      if(e.startDeckTransition(c.deck,c.a,c.b))for(std::size_t i=0;i<AudioEngine::kMaxDecks;++i)e.deck(i).padEcho.reset();
+      return;
     case AudioControlOp::TransitionCancel:e.cancelDeckTransition();return;
     case AudioControlOp::Crossfade:
       e.setCrossfader(float(c.a),static_cast<CrossfaderCurve>(int(std::clamp(c.b,0.,2.)))); return;
@@ -263,6 +266,24 @@ public:
     default: break;
     }
     auto& d=e.deck(c.deck);
+    if(c.op==AudioControlOp::PadFxReset) {d.padEcho.reset();return;}
+    if(c.op==AudioControlOp::PadFx) {
+      if(c.b!=double(d.transportCueEpoch))return;
+      if(c.a==7.) {d.padEcho.off();return;}
+      if(!c.flag||!d.frames()||!d.playing||d.transportCueHeld||d.transportCueDown||d.cuePreviewOnly||d.scratching||d.reverse||d.loopEnabled||d.slipMode||e.safeModeEnabled()||e.deckTransitionStatus()==AudioEngine::DeckTransitionStatus::Running||d.decodeStatus.load()!=PlaybackAvailability::Ready||std::abs(c.c-d.bpm)>.01||std::abs(c.d-d.rate)>.0001)return;
+      d.padEcho.start(int(c.a),d.bpm,d.rate);return;
+    }
+    switch(c.op) {
+    case AudioControlOp::Play:case AudioControlOp::PlayFrom:case AudioControlOp::TogglePlay:
+    case AudioControlOp::StopReset:case AudioControlOp::PauseRelease:case AudioControlOp::SeekFrame:
+    case AudioControlOp::SeekFraction:case AudioControlOp::JumpBeats:case AudioControlOp::Rate:
+    case AudioControlOp::KeyLock:case AudioControlOp::Slip:case AudioControlOp::Reverse:case AudioControlOp::Match:
+    case AudioControlOp::LoopSet:case AudioControlOp::Scratch:case AudioControlOp::Bpm:
+    case AudioControlOp::PreviewStart:case AudioControlOp::PreviewRestore:case AudioControlOp::CueDown:
+    case AudioControlOp::CueUp:case AudioControlOp::Filter:
+      d.padEcho.reset();break;
+    default:break;
+    }
     if ((c.op==AudioControlOp::CueDown || c.op==AudioControlOp::CueUp) &&
         c.a!=double(d.transportCueEpoch)) return;
     if (c.op==AudioControlOp::CueDown && (d.transportCueDown || !d.frames() ||
@@ -367,7 +388,7 @@ public:
     for(std::size_t i=0;i<s.decks.size();++i) {
       const auto& d=e.deck(i);auto& o=s.decks[i];
       o.count=d.frames();o.playhead=d.playhead;o.loopStart=d.loopStart;o.loopEnd=d.loopEnd;
-      o.transportCueFrame=d.transportCueFrame;o.transportCueEpoch=d.transportCueEpoch;
+      o.transportCueFrame=d.transportCueFrame;o.transportCueEpoch=d.transportCueEpoch;o.fxSlot=d.padEcho.slot();
       o.transportCueDown=d.transportCueDown;o.transportCueHeld=d.transportCueHeld;
       o.rate=d.rate;o.bpm=d.bpm;o.peakMeter=d.peakMeter;o.trim=d.trim.target();o.filterPos=d.filterPos;
       o.fxSend=d.fxSend;o.volume=d.volume.target();o.eqLowDb=d.eqLowDb;o.eqMidDb=d.eqMidDb;o.eqHighDb=d.eqHighDb;o.stream=d.stream!=nullptr;o.playing=d.playing;
@@ -390,6 +411,8 @@ public:
     if (!std::isfinite(c.a)||!std::isfinite(c.b)||!std::isfinite(c.c)||!std::isfinite(c.d)) return false;
     switch(c.op) {
     case AudioControlOp::Crossfade:case AudioControlOp::MasterGain:case AudioControlOp::SplitCue:return true;
+    case AudioControlOp::PadFx:
+      return c.deck>=0&&c.deck<int(AudioEngine::kMaxDecks)&&(c.a==0.||c.a==1.||c.a==7.)&&c.b>=0.&&c.b<=4294967295.&&std::floor(c.b)==c.b;
     case AudioControlOp::CueDown:case AudioControlOp::CueUp:
       return c.deck>=0&&c.deck<int(AudioEngine::kMaxDecks)&&c.a>=0.0&&
         c.a<=4294967295.0&&std::floor(c.a)==c.a;
@@ -408,7 +431,7 @@ private:
         if(d.keyLock)d.keyShifter.reset();
       }
       d.transportCueHeld=false;d.transportCueDown=false;
-      d.playing=false;d.cuePreviewOnly=false;d.echo.reset();e.setDeckScratch(i,false,0);
+      d.playing=false;d.cuePreviewOnly=false;d.echo.reset();d.padEcho.reset();e.setDeckScratch(i,false,0);
     }
     // No private or live-microphone signal survives a discarded safety command.
     e.setEmergencyMicMute(true);splitCue_=false;e.setSplitCue(false,0.f);

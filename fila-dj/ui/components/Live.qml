@@ -1206,9 +1206,9 @@ Rectangle {
                     width: liveView.portrait ? (parent.width - 8) * 0.52 : parent.modeW
                     height: liveView.portrait ? parent.utilH : parent.padsH
                     rad: 6
-                    tint: d.mode === 3 ? liveView.th.textMuted : d.ink
+                    tint: d.ink
                     fill: liveView.th.surface
-                    text: (liveView.portrait ? "" : "PADS\n") + ["CUES","LOOPS","JUMP","FX N/A","SMPL"][d.mode]
+                    text: (liveView.portrait ? "" : "PADS\n") + ["CUES","LOOPS","JUMP","FX","SMPL"][d.mode]
                     onClicked: d.mode = (d.mode + 1) % 5
                 }
 
@@ -1246,12 +1246,13 @@ Rectangle {
                             rad: 5
                             readonly property bool hasCue: !!(d.track.cueMask & (1 << index))
                             readonly property color cueCol: liveView.cuePalette[index]
-                            readonly property bool fxLit: false
+                            readonly property bool fxLit: d.mode === 3 && index < 2 && d.track.fxSlot === index
                             readonly property bool classicCue: d.mode === 0 && liveView.th.padSolidCueFill
-                            // Mode 3 (Deck Pad FX) has no engine handler yet: keep honestly disabled rather than silent no-op.
-                            enabled: d.mode === 4 || (d.mode !== 3 && d.track.count > 0 && (d.mode === 0 || d.track.bpm > 0))
+                            enabled: d.mode === 3 ? (!liveView.remote && (index === 7 ||
+                                (index < 2 && (index === 0 ? !!d.track.padFxHalf : !!d.track.padFxWhole) && !studio.safeMode && !studio.controlsLocked && liveView.appForeground && !liveView.coveredByOverlay))) :
+                                (d.mode === 4 || (d.track.count > 0 && (d.mode === 0 || d.track.bpm > 0)))
                             tint: d.mode === 0 ? (hasCue ? "#FFFFFF" : liveView.th.textMuted)
-                                : d.mode === 3 ? liveView.th.textMuted : d.ink
+                                : d.mode === 3 && !enabled ? liveView.th.textMuted : d.ink
                             fill: classicCue ? Qt.rgba(cueCol.r, cueCol.g, cueCol.b, 0.24) : liveView.th.controlBg
                             idleBorder: classicCue ? Qt.rgba(cueCol.r, cueCol.g, cueCol.b, 0.58) : liveView.th.border
                             activeFill: d.mode === 0 ? (classicCue ? cueCol : Qt.darker(cueCol, 1.55)) : Qt.darker(d.ink, 1.55)
@@ -1261,7 +1262,7 @@ Rectangle {
                             text: d.mode === 0 ? String((d.labels && d.labels[index]) || ("Cue " + (index + 1))).toUpperCase()
                                 : d.mode === 1 ? ("L " + d.loops[index])
                                 : d.mode === 2 ? ((d.jumps[index] > 0 ? "+" : "") + d.jumps[index])
-                                : d.mode === 3 ? liveView.padFxNames[index]
+                                : d.mode === 3 ? (index >= 2 && index <= 6 ? liveView.padFxNames[index] + " N/A" : liveView.padFxNames[index])
                                 : liveView.samplerNames[index]
                             onPressAndHold: {
                                 if(d.mode === 0 && !liveView.remote){
@@ -1274,6 +1275,7 @@ Rectangle {
                                 if(d.mode === 0) d.cmd("pad", index)
                                 else if(d.mode === 1) d.cmd("loop", d.loops[index])
                                 else if(d.mode === 2) d.cmd("jump", d.jumps[index])
+                                else if(d.mode === 3 && (index < 2 || index === 7)) d.cmd("padFx", index)
                                 else if(d.mode === 4) d.cmd("sampler", index)
                             }
                         }
@@ -1281,7 +1283,8 @@ Rectangle {
                 }
                 Rectangle {
                     objectName: "phantomDeck" + d.index + "FxUnavailableBadge"
-                    visible: d.mode === 3
+                    // Partial availability is shown on each unsupported pad.
+                    visible: false
                     x: liveView.portrait ? 4 : (d.rightSide ? 4 : parent.modeW + 8)
                     y: parent.padsY + Math.max(2, (parent.padsH - height) / 2)
                     width: Math.max(40, parent.gridW - 8)

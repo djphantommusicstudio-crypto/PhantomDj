@@ -419,6 +419,11 @@ StudioBackend::StudioBackend(QObject* parent)
   PlatformAudioSession::setKeepScreenOn(screenValue(QStringLiteral("awake"), false).toBool());
 #endif
 
+  connect(qGuiApp,&QGuiApplication::applicationStateChanged,this,[this](Qt::ApplicationState state){
+    if(state==Qt::ApplicationSuspended || state==Qt::ApplicationHidden)
+      for(int i=0;i<4;++i)submitControl({AudioControlOp::PadFxReset,i});
+  });
+
   // Embedded local Phantom Link networking callbacks (never blocks real-time audio thread)
   connect(&link_, &PhantomLinkService::stateChanged, this, [this]() {
     emit linkUpdated();
@@ -445,7 +450,7 @@ StudioBackend::StudioBackend(QObject* parent)
   connect(&link_, &PhantomLinkService::linkNotice, this, &StudioBackend::problem);
   connect(&link_, &PhantomLinkService::hostRemoteCommand, this, [this](const QString&, const QVariantMap& cmd) {
     // Deck Echo stays local-only until its Link contract is verified.
-    if (cmd.value("op").toString()==QLatin1String("echo")) return;
+    if (cmd.value("op").toString()==QLatin1String("echo") || cmd.value("op").toString()==QLatin1String("padFx")) return;
     perform(cmd);
   });
   connect(&link_, &PhantomLinkService::hostRemoteJog, this, [this](const QString&, int deckIdx, bool touching, double velocity, double bend) {
@@ -588,7 +593,7 @@ void StudioBackend::stopOutput(const QString& reason) {
     auto& d=engine_.deck(i);
     d.playing=false;
     d.transportCueDown=false;d.transportCueHeld=false;
-    d.echo.reset();
+    d.echo.reset();d.padEcho.reset();
     engine_.setDeckScratch(i,false,0.f);
   }
   if (recorder_.active()) stopMultitrackRecording();
@@ -663,7 +668,7 @@ void StudioBackend::setConcertMode(bool on) {
   if (concertMode_ == on) return;
   // Switching DJ Mode <-> Concert Mode NEVER stops playback or recreates the audio device.
   if (on && automix_) endAutomix("Concert Mode");
-  if (on) releaseTransportCues();
+  if (on) {releaseTransportCues();for(int i=0;i<4;++i)submitControl({AudioControlOp::PadFxReset,i});}
   concertMode_ = on;
   pauseIndex_=platformBackground_ || on || cooldownTicks_>0 || recorder_.active();
   emit modeChanged();
@@ -671,14 +676,14 @@ void StudioBackend::setConcertMode(bool on) {
 
 void StudioBackend::setStageView(bool on) {
   if (stageView_ == on) return;
-  if (on) releaseTransportCues();
+  if (on) {releaseTransportCues();for(int i=0;i<4;++i)submitControl({AudioControlOp::PadFxReset,i});}
   stageView_ = on;
   emit modeChanged();
 }
 
 void StudioBackend::setControlsLocked(bool on) {
   if (controlsLocked_ == on) return;
-  if (on) releaseTransportCues();
+  if (on) {releaseTransportCues();for(int i=0;i<4;++i)submitControl({AudioControlOp::PadFxReset,i});}
   controlsLocked_ = on;
   emit safetyChanged();
 }
@@ -1740,7 +1745,22 @@ QVariantMap StudioBackend::state(int deckIdx) const {
   m[QStringLiteral("splitCue")] = splitCue_;
   m[QStringLiteral("cueMix")] = cueMix_;
   m[QStringLiteral("automix")] = automix_;
-  m[QStringLiteral("fxSlot")] = -1;
+  m[QStringLiteral("fxSlot")] = d.fxSlot;
+  const auto fxDiagnostics=audioIo_.engineSnapshot().diagnostics;
+  const bool fxStart=knownBpm && std::isfinite(d.rate) && d.rate>=.5f && d.rate<=2.f && d.playing && d.decodeStatus==PlaybackAvailability::Ready &&
+      !d.cuePreviewOnly && !d.transportCueDown && !d.transportCueHeld &&
+      !d.loopEnabled && !d.reverse && !d.slipMode && !d.scratching &&
+      !safeMode() && !controlsLocked_ && !platformBackground_ && !concertMode_ &&
+      !stageView_ && !recoveryRestoring_ && !automix_ && !linkClientRequested_ &&
+      QGuiApplication::applicationState()!=Qt::ApplicationSuspended &&
+      QGuiApplication::applicationState()!=Qt::ApplicationHidden &&
+      std::abs(meta.smart.bpm-d.bpm)<=.01 && !fxDiagnostics.safeMode;
+  m[QStringLiteral("padFxStart")]=fxStart;
+  const double fxDelay=fxStart?48000.*60./(meta.smart.bpm*d.rate):0.;
+  const double fxMax=std::clamp(fxDiagnostics.sampleRate,8000.,192000.)*2.;
+  m[QStringLiteral("padFxHalf")]=fxStart && std::isfinite(fxDelay) && std::llround(fxDelay*.5)<=std::llround(fxMax);
+  m[QStringLiteral("padFxWhole")]=fxStart && std::isfinite(fxDelay) && std::llround(fxDelay)<=std::llround(fxMax);
+
   int cueMask = 0;
   QVariantList cueList;
   for (int i = 0; i < 8; ++i) {
@@ -1808,7 +1828,22 @@ QVariantMap StudioBackend::deckTransportState(int deckIdx) const {
   m[QStringLiteral("splitCue")] = splitCue_;
   m[QStringLiteral("cueMix")] = cueMix_;
   m[QStringLiteral("automix")] = automix_;
-  m[QStringLiteral("fxSlot")] = -1;
+  m[QStringLiteral("fxSlot")] = d.fxSlot;
+  const auto fxDiagnostics=audioIo_.engineSnapshot().diagnostics;
+  const bool fxStart=knownBpm && std::isfinite(d.rate) && d.rate>=.5f && d.rate<=2.f && d.playing && d.decodeStatus==PlaybackAvailability::Ready &&
+      !d.cuePreviewOnly && !d.transportCueDown && !d.transportCueHeld &&
+      !d.loopEnabled && !d.reverse && !d.slipMode && !d.scratching &&
+      !safeMode() && !controlsLocked_ && !platformBackground_ && !concertMode_ &&
+      !stageView_ && !recoveryRestoring_ && !automix_ && !linkClientRequested_ &&
+      QGuiApplication::applicationState()!=Qt::ApplicationSuspended &&
+      QGuiApplication::applicationState()!=Qt::ApplicationHidden &&
+      std::abs(meta.smart.bpm-d.bpm)<=.01 && !fxDiagnostics.safeMode;
+  m[QStringLiteral("padFxStart")]=fxStart;
+  const double fxDelay=fxStart?48000.*60./(meta.smart.bpm*d.rate):0.;
+  const double fxMax=std::clamp(fxDiagnostics.sampleRate,8000.,192000.)*2.;
+  m[QStringLiteral("padFxHalf")]=fxStart && std::isfinite(fxDelay) && std::llround(fxDelay*.5)<=std::llround(fxMax);
+  m[QStringLiteral("padFxWhole")]=fxStart && std::isfinite(fxDelay) && std::llround(fxDelay)<=std::llround(fxMax);
+
   int cueMask = 0;
   QVariantList cueList;
   cueList.reserve(8);
@@ -1852,6 +1887,27 @@ QVariantMap StudioBackend::deckMediaMeta(int deckIdx) const {
 }
 
 void StudioBackend::perform(const QVariantMap& cmd) {
+  // Pad FX is local-only; Off remains available through admission locks.
+  if(cmd.value(QStringLiteral("op")).toString()==QLatin1String("padFx")) {
+    if(linkClientRequested_ || link_.status().value("role")==QLatin1String("client"))return;
+    bool idOk=false,slotOk=false;
+    const int id=cmd.value("id").toInt(&idOk),k=cmd.value("k").toInt(&slotOk);
+    if(!idOk||!slotOk||id<0||id>=4||(k!=0&&k!=1&&k!=7))return;
+    const auto d=deckSnapshot(id);
+    if(k==7){submitControl({AudioControlOp::PadFx,id,7.,double(d.transportCueEpoch)});emit changed();return;}
+    const auto state=deckTransportState(id);
+    if(!state.value("padFxStart").toBool())return;
+    if(!state.value(k==0?"padFxHalf":"padFxWhole").toBool()){
+      emit problem(QStringLiteral("Beat echo delay exceeds two seconds at this tempo."));return;
+    }
+    const double bpm=deckMeta_[id].smart.bpm;
+    const double delay=48000.*60./(bpm*d.rate)*(k==0?.5:1.);
+    if(!std::isfinite(delay)||std::llround(delay)>std::llround(std::clamp(audioIo_.engineSnapshot().diagnostics.sampleRate,8000.,192000.)*2.)) {
+      emit problem(QStringLiteral("Beat echo delay exceeds two seconds at this tempo."));return;
+    }
+    submitControl({AudioControlOp::PadFx,id,double(k),double(d.transportCueEpoch),bpm,double(d.rate),true});
+    emit changed();return;
+  }
   if (controlsLocked_) {
     if (cmd.value(QStringLiteral("op")).toString()==QLatin1String("match"))
       emit problem(QStringLiteral("Sync is unavailable while controls are locked."));

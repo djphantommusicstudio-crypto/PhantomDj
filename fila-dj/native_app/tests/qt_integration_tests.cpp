@@ -2303,6 +2303,64 @@ private slots:
     QVERIFY2(warnings.isEmpty(),"Echo controls must not introduce QML warnings");
   }
 
+  void testBeatPadFxExistingControls() {
+    auto storage=std::make_unique<djfila::StudioBackend>();auto& studio=*storage;
+    QVERIFY(studio.loadDemoTracks());
+    studio.perform({{"id",0},{"op","loop"},{"k",4}});
+    QVERIFY(!studio.state(0).value("loop").toBool());
+    studio.perform({{"id",0},{"op","play"},{"value",1.}});
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"),&studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine,&QQmlApplicationEngine::warnings,this,[&](const QList<QQmlError>& w){warnings.append(w);});
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath("AppRoot.qml")));
+    QVERIFY(!engine.rootObjects().isEmpty());
+    auto* window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());QVERIFY(window);
+    window->setProperty("splashVisible",false);window->resize(1280,800);window->show();QTest::qWait(160);
+    auto find=[](auto&& self,QQuickItem* root,const QString& name)->QQuickItem* {
+      if(!root)return nullptr;if(root->objectName()==name)return root;
+      for(auto* child:root->childItems())if(auto* found=self(self,child,name))return found;
+      return nullptr;
+    };
+    auto item=[&](QString name){return find(find,window->contentItem(),name);};
+    auto* live=item("phantomOriginalLive");QVERIFY(live);
+    live->setProperty("touchMixer",false);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("padFxStart").toBool(),1500);
+    auto* mode=item("phantomPadModeBtn0");QVERIFY(mode);
+    const auto click=[&](QQuickItem* target){
+      if(!target||!target->isVisible()||!target->isEnabled())return false;
+      auto point=target->mapToScene(target->boundingRect().center()).toPoint();
+      if(!QRect(QPoint(),window->size()).contains(point))return false;
+      QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,point);return true;
+    };
+    for(int i=0;i<3;++i){QVERIFY(click(mode));QTest::qWait(20);}
+    auto* half=item("phantomDeck0FxPad0");auto* whole=item("phantomDeck0FxPad1");
+    auto* unsupported=item("phantomDeck0FxPad2");auto* off=item("phantomDeck0FxPad7");
+    QVERIFY(half&&whole&&unsupported&&off);QVERIFY(!unsupported->isEnabled());
+    QVERIFY(click(half));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),0,1000);
+    QVERIFY(click(whole));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),1,1000);
+    QCOMPARE(studio.state(1).value("fxSlot").toInt(),-1);
+    studio.setControlsLocked(true);QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),-1,1000);
+    QTRY_VERIFY_WITH_TIMEOUT(!half->isEnabled()&&off->isEnabled(),1000);
+    studio.setControlsLocked(false);
+    live->setProperty("touchMixer",true);
+    auto* touch=QTest::createTouchDevice();
+    for(const QSize& size:{QSize(390,844),QSize(844,390)}) {
+      window->resize(size);QTest::qWait(150);
+      QTRY_VERIFY_WITH_TIMEOUT(half->isEnabled()&&off->isEnabled(),1000);
+      auto touchPad=[&](QQuickItem* p){
+        auto point=p->mapToScene(p->boundingRect().center()).toPoint();
+        if(!QRect(QPoint(),window->size()).contains(point))return false;
+        QTest::touchEvent(window,touch).press(0,point,window);
+        QTest::touchEvent(window,touch).release(0,point,window);return true;
+      };
+      QVERIFY(touchPad(half));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),0,1000);
+      QVERIFY(touchPad(off));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),-1,1000);
+    }
+    QVERIFY2(warnings.isEmpty(),"Beat Pad FX introduced QML warnings");
+  }
+
   void testLocalTransportCueButtonAndLifecycle() {
     auto storage=std::make_unique<djfila::StudioBackend>();auto& studio=*storage;
     QVERIFY(studio.loadDemoTracks());
@@ -4105,7 +4163,7 @@ private slots:
     for (int tap = 0; tap < 3; ++tap) {
       QVERIFY(QMetaObject::invokeMethod(padModeBtn0, "click"));
     }
-    QTRY_VERIFY_WITH_TIMEOUT(fxBadge0->isVisible(), 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(!fxBadge0->isVisible(), 1000); // individual unsupported pads are labeled N/A
     auto* fxPad0 = findVisual(findVisual, live, QStringLiteral("phantomDeck0FxPad0"));
     QVERIFY(fxPad0 != nullptr);
     QCOMPARE(fxPad0->isEnabled(), false);

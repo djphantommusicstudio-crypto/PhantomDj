@@ -255,7 +255,7 @@ Item {
         readonly property var padModeNames: ["CUES", "LOOPS", "FX", "SMPL", "STEMS (N/A)"]
         readonly property var loopSizes: [1, 2, 4, 8, 16, 32, 0.5, 0.25]
         readonly property var samplerNames: ["Air Horn", "Sub Drop", "Siren", "Riser", "Scratch", "Clap", "Kick", "Hi-Hat"]
-        readonly property var fxNames: ["Echo 1/2", "Echo 1", "Dub 3/4", "LP Filter", "HP Filter", "Slip", "Reverse", "FX Off"]
+        readonly property var fxNames: ["Echo 1/2", "Echo 1", "Dub 3/4 N/A", "LP Filter N/A", "HP Filter N/A", "Slip N/A", "Reverse N/A", "FX Off"]
 
         color: "#111422"
         radius: 10
@@ -486,6 +486,8 @@ Item {
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
                         implicitHeight: pane.compact ? 30 : 34
+                        readonly property bool fxLit: pane.padMode === 2 && index < 2 && pane.info && pane.info.fxSlot === index
+                        enabled: pane.padMode !== 2 || (studio.linkState().role !== "client" && (index === 7 || (index < 2 && pane.info && (index === 0 ? pane.info.padFxHalf : pane.info.padFxWhole) && !studio.controlsLocked && !studio.safeMode)))
                         readonly property bool isSavedCue: pane.padMode === 0 && !!(pane.info && (pane.info.cueMask & (1 << index)))
                         readonly property bool hasSuggestedCue: pane.padMode === 0 && !isSavedCue && !!(pane.info && pane.info.suggestedCues && index < pane.info.suggestedCues.length)
 
@@ -496,7 +498,7 @@ Item {
 
                         background: Rectangle {
                             radius: 6
-                            color: isSavedCue ? Qt.darker(pane.accent, 1.8)
+                            color: isSavedCue || fxLit ? Qt.darker(pane.accent, 1.8)
                                  : (hasSuggestedCue ? "#1D1536" : "#141826")
                             border.width: isSavedCue || hasSuggestedCue ? 1.5 : 1
                             border.color: isSavedCue ? pane.accent : (hasSuggestedCue ? "#9B6DFF" : "#252B42")
@@ -522,11 +524,7 @@ Item {
                             } else if (pane.padMode === 1) {
                                 studio.perform({ id: pane.deckId, op: "loop", k: Math.max(1, Math.round(pane.loopSizes[index])) })
                             } else if (pane.padMode === 2) {
-                                if (index === 5) studio.perform({ id: pane.deckId, op: "slip", value: (pane.info && pane.info.slipMode) ? 0 : 1 })
-                                else if (index === 6) studio.perform({ id: pane.deckId, op: "reverse", value: (pane.info && pane.info.reverse) ? 0 : 1 })
-                                else if (index === 3) studio.perform({ id: pane.deckId, op: "filter", value: -0.55 })
-                                else if (index === 4) studio.perform({ id: pane.deckId, op: "filter", value: 0.55 })
-                                else if (index === 7) studio.perform({ id: pane.deckId, op: "filter", value: 0.0 })
+                                if (index < 2 || index === 7) studio.perform({ id: pane.deckId, op: "padFx", k: index })
                             } else if (pane.padMode === 3) {
                                 studio.triggerSampler(index)
                             }
