@@ -29,7 +29,7 @@ struct RealtimeDeckSnapshot {
   std::size_t count{};
   double playhead{},loopStart{},loopEnd{},transportCueFrame{};
   std::uint32_t transportCueEpoch{};
-  int fxSlot{-1};
+  int fxSlot{-1},fxPendingSlot{-1};
   float rate{1},bpm{120},peakMeter{},trim{1},filterPos{},fxSend{},volume{0.85f},eqLowDb{},eqMidDb{},eqHighDb{};
   bool stream{},playing{},reverse{},slipMode{},scratching{},loopEnabled{},keyLock{},pfl{},cuePreviewOnly{},isolatorMode{},transportCueDown{},transportCueHeld{};
   PlaybackAvailability decodeStatus{PlaybackAvailability::Ready};
@@ -388,7 +388,7 @@ public:
     for(std::size_t i=0;i<s.decks.size();++i) {
       const auto& d=e.deck(i);auto& o=s.decks[i];
       o.count=d.frames();o.playhead=d.playhead;o.loopStart=d.loopStart;o.loopEnd=d.loopEnd;
-      o.transportCueFrame=d.transportCueFrame;o.transportCueEpoch=d.transportCueEpoch;o.fxSlot=d.padEcho.slot();
+      o.transportCueFrame=d.transportCueFrame;o.transportCueEpoch=d.transportCueEpoch;o.fxSlot=d.padEcho.slot();o.fxPendingSlot=d.padEcho.pendingSlot();
       o.transportCueDown=d.transportCueDown;o.transportCueHeld=d.transportCueHeld;
       o.rate=d.rate;o.bpm=d.bpm;o.peakMeter=d.peakMeter;o.trim=d.trim.target();o.filterPos=d.filterPos;
       o.fxSend=d.fxSend;o.volume=d.volume.target();o.eqLowDb=d.eqLowDb;o.eqMidDb=d.eqMidDb;o.eqHighDb=d.eqHighDb;o.stream=d.stream!=nullptr;o.playing=d.playing;
@@ -412,7 +412,7 @@ public:
     switch(c.op) {
     case AudioControlOp::Crossfade:case AudioControlOp::MasterGain:case AudioControlOp::SplitCue:return true;
     case AudioControlOp::PadFx:
-      return c.deck>=0&&c.deck<int(AudioEngine::kMaxDecks)&&(c.a==0.||c.a==1.||c.a==7.)&&c.b>=0.&&c.b<=4294967295.&&std::floor(c.b)==c.b;
+      return c.deck>=0&&c.deck<int(AudioEngine::kMaxDecks)&&(c.a==0.||c.a==1.||c.a==2.||c.a==3.||c.a==4.||c.a==7.)&&c.b>=0.&&c.b<=4294967295.&&std::floor(c.b)==c.b;
     case AudioControlOp::CueDown:case AudioControlOp::CueUp:
       return c.deck>=0&&c.deck<int(AudioEngine::kMaxDecks)&&c.a>=0.0&&
         c.a<=4294967295.0&&std::floor(c.a)==c.a;

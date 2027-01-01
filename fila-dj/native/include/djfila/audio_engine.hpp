@@ -99,44 +99,86 @@ private:
 // Independent render-owned beat delay, bounded to two output seconds.
 class BeatPadEcho {
 public:
-  void prepare(double sampleRate) {
+  static std::size_t framesFor(int slot,double bpm,double rate,double sampleRate) noexcept {
+    if(slot<0||slot>4||!std::isfinite(bpm)||!std::isfinite(rate)||!std::isfinite(sampleRate)||
+       bpm<40.||bpm>260.||rate<.5||rate>2.)return 0;
+    // Media is 48 kHz source frames; rate advances source frames per output frame.
     const double sr=std::clamp(sampleRate,8000.,192000.);
-    const auto cap=std::size_t(std::llround(sr*2.));
+    const double beats=slot==0?.5:(slot==1?1.:(slot==2?.75:4.));
+    const auto frames=std::size_t(std::llround(48000.*60./(bpm*rate)*beats));
+    const auto bound=std::size_t(std::llround(sr*(slot<3?2.:16.)));
+    return frames>0&&frames<=bound?frames:0;
+  }
+  void prepare(double sampleRate) {
+    sampleRate_=std::clamp(sampleRate,8000.,192000.);
+    const auto cap=std::size_t(std::llround(sampleRate_*2.));
     left_.assign(cap,0.f);right_.assign(cap,0.f);
-    rampStep_=float(1./(sr*.012));reset();
+    rampStep_=float(1./(sampleRate_*.012));
+    // One-pole coefficients are calculated outside render, then interpolated
+    // over four beats. Sweep LP 12 kHz -> 400 Hz, HP 30 Hz -> 3.2 kHz.
+    auto a=[&](double hz){return float(1.-std::exp(-6.283185307179586*std::min(hz,sampleRate_*.45)/sampleRate_));};
+    dubAlpha_=a(1800.);lpStart_=a(12000.);lpEnd_=a(400.);hpStart_=a(30.);hpEnd_=a(3200.);
+    reset();
   }
-  void reset() noexcept { pos_=valid_=delay_=0;wet_=0.f;slot_=-1; }
+  void reset() noexcept { pos_=valid_=delay_=pendingFrames_=0;wet_=0.f;slot_=mode_=pendingSlot_=-1;filterL_=filterR_=0.f; }
   bool start(int slot,float bpm,float rate) noexcept {
-    if((slot!=0&&slot!=1)||!std::isfinite(bpm)||!std::isfinite(rate)||
-        bpm<40.f||bpm>260.f||rate<.5f||rate>2.f)return false;
-    // Deck media is normalized to 48 kHz and advances rate source frames
-    // per rendered frame; derive delay from that authoritative frame clock.
-    const auto delay=std::size_t(std::llround(48000.*60./(double(bpm)*rate)*(slot==0?.5:1.)));
-    if(!delay||delay>left_.size())return false;
-    if(slot_==slot&&delay_==delay)return true;
-    reset();delay_=delay;slot_=slot;return true;
+    const auto frames=framesFor(slot,bpm,rate,sampleRate_);
+    if(!frames||(slot<3&&frames>left_.size()))return false;
+    // Latest valid request wins. Repeating the current active slot is
+    // idempotent, including reversing a pending switch without losing history.
+    if(slot_==slot&&delay_==frames){pendingSlot_=-1;pendingFrames_=0;return true;}
+    if(pendingSlot_==slot&&pendingFrames_==frames)return true;
+    if(wet_<=0.f){install(slot,frames);return true;}
+    pendingSlot_=slot;pendingFrames_=frames;return true;
   }
-  void off() noexcept { slot_=-1; }
+  void off() noexcept { slot_=-1;pendingSlot_=-1;pendingFrames_=0;if(wet_<=0.f)reset(); }
   int slot() const noexcept{return slot_;}
-  bool active() const noexcept{return slot_>=0||wet_>0.f;}
+  int pendingSlot() const noexcept{return pendingSlot_;}
+  bool active() const noexcept{return slot_>=0||wet_>0.f||pendingSlot_>=0;}
   void process(float& l,float& r) noexcept {
     if(!active()||!delay_){reset();return;}
-    wet_+=std::clamp((slot_>=0?1.f:0.f)-wet_,-rampStep_,rampStep_);
-    if(slot_<0&&wet_<=0.f){reset();return;}
-    const float dl=valid_==delay_?left_[pos_]:0.f;
-    const float dr=valid_==delay_?right_[pos_]:0.f;
+    const bool fadeIn=slot_>=0&&pendingSlot_<0;
+    wet_+=std::clamp((fadeIn?1.f:0.f)-wet_,-rampStep_,rampStep_);
+    if(!fadeIn&&wet_<=0.f){
+      // At exact dry, invalidate old history then begin a fresh 12 ms fade-in
+      // on the next sample. No two-pad DSP, allocation or stale tail.
+      const int next=pendingSlot_;const auto frames=pendingFrames_;
+      if(next>=0)install(next,frames);else reset();
+      return;
+    }
     const float il=std::isfinite(l)?l:0.f,ir=std::isfinite(r)?r:0.f;
-    left_[pos_]=std::clamp(il+wet_*.3f*dl,-4.f,4.f);
-    right_[pos_]=std::clamp(ir+wet_*.3f*dr,-4.f,4.f);
+    if(mode_>=3) {
+      // Hold the endpoint until Off; blend the overlay back to exact dry.
+      const float phase=float(pos_)/float(delay_);
+      const float a=mode_==3?std::lerp(lpStart_,lpEnd_,phase):std::lerp(hpStart_,hpEnd_,phase);
+      filterL_+=a*(il-filterL_);filterR_+=a*(ir-filterR_);
+      const float fl=mode_==3?filterL_:il-filterL_,fr=mode_==3?filterR_:ir-filterR_;
+      l=std::lerp(il,fl,wet_);r=std::lerp(ir,fr,wet_);
+      if(fadeIn&&pos_<delay_)++pos_;
+      return;
+    }
+    float dl=valid_==delay_?left_[pos_]:0.f;
+    float dr=valid_==delay_?right_[pos_]:0.f;
+    if(mode_==2) {
+      // Distinct dub repeat: low-pass the delayed signal and feedback.
+      filterL_+=dubAlpha_*(dl-filterL_);filterR_+=dubAlpha_*(dr-filterR_);
+      dl=filterL_;dr=filterR_;
+    }
+    const float feedback=mode_==2?.4f:.3f;
+    left_[pos_]=std::clamp(il+wet_*feedback*dl,-4.f,4.f);
+    right_[pos_]=std::clamp(ir+wet_*feedback*dr,-4.f,4.f);
     if(++pos_==delay_)pos_=0;
     if(valid_<delay_)++valid_;
     l=il+.45f*wet_*dl;r=ir+.45f*wet_*dr;
   }
 private:
   std::vector<float> left_,right_;
-  std::size_t pos_{},valid_{},delay_{};
-  float wet_{},rampStep_{1.f};
-  int slot_{-1};
+  void install(int slot,std::size_t frames) noexcept {reset();delay_=frames;slot_=mode_=slot;}
+  std::size_t pos_{},valid_{},delay_{},pendingFrames_{};
+  double sampleRate_{48000.};
+  float wet_{},rampStep_{1.f},filterL_{},filterR_{};
+  float dubAlpha_{},lpStart_{},lpEnd_{},hpStart_{},hpEnd_{};
+  int slot_{-1},mode_{-1},pendingSlot_{-1};
 };
 
 struct DeckState {

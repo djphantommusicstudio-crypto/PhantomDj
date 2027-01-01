@@ -1616,7 +1616,7 @@ void testBeatPadEchoPrimitive() {
   assert(d.padEcho.slot()==-1&&d.fxSend==0.f&&d.playing);
   // Parallel effects must equal the independent wet deltas summed on
   // the dry signal, with no cross-fed repeats or non-finite samples.
-  auto parallel=[&](bool fixed,bool beat,bool turnFixedOff,bool turnPadOff) {
+  auto parallel=[&](bool fixed,bool beat,bool turnFixedOff,bool turnPadOff,int slot=1) {
     auto store=std::make_unique<AudioEngine>();auto& a=*store;
     a.prepare(48000,256);a.setHardwareCapabilities(caps);a.setCrossfader(0.f,CrossfaderCurve::Linear);a.setSplitCue(false,0.f);
     a.loadDeckBuffer(0,impulse,silence,120.f);auto& x=a.deck(0);x.pfl=true;x.trim.reset(1.f);x.volume.reset(1.f);
@@ -1624,7 +1624,7 @@ void testBeatPadEchoPrimitive() {
     auto c=[&](AudioControlCommand v){assert(p.submit(v));p.drain(a);};
     c({AudioControlOp::Play,0,0,0,0,0,true});
     if(fixed)c({AudioControlOp::Echo,0,1.});
-    if(beat)c({AudioControlOp::PadFx,0,1,double(x.transportCueEpoch),120.,1.,true});
+    if(beat)c({AudioControlOp::PadFx,0,double(slot),double(x.transportCueEpoch),120.,1.,true});
     std::vector<float> output;
     for(int block=0;block<260;++block){
       if(block==110&&turnFixedOff)c({AudioControlOp::Echo,0,0.});
@@ -1644,6 +1644,167 @@ void testBeatPadEchoPrimitive() {
     assert(std::abs(padOff[i]-fixedSignal[i])<.0001f);
     assert(std::abs(fixedOff[i]-beatSignal[i])<.0001f);
   }
+  for(int slot:{2,3,4}){
+    const auto only=parallel(false,true,false,false,slot);
+    const auto mix=parallel(true,true,false,false,slot);
+    const auto pOff=parallel(true,true,false,true,slot),fOff=parallel(true,true,true,false,slot);
+    for(std::size_t i=0;i<mix.size();++i)assert(std::abs(mix[i]-fixedSignal[i]-only[i]+drySignal[i])<.0001f);
+    for(std::size_t i=29000;i<mix.size();++i){
+      assert(std::abs(pOff[i]-fixedSignal[i])<.0001f);
+      assert(std::abs(fOff[i]-only[i])<.0001f);
+    }
+  }
+  // Distinct dub response, no pre-echo or stereo crosstalk. First
+  // filtered repeat at the exact three-quarter beat output-frame count.
+  for(double sr:{44100.,48000.,96000.})for(float bpm:{80.f,120.f,174.f})for(float rate:{.5f,1.f,1.5f}){
+    BeatPadEcho fx;fx.prepare(sr);
+    const auto delay=std::size_t(std::llround(48000.*60./(double(bpm)*rate)*.75));
+    if(delay>std::size_t(sr*2.)){assert(!fx.start(2,bpm,rate));continue;}
+    assert(fx.start(2,bpm,rate));
+    const float alpha=float(1.-std::exp(-6.283185307179586*1800./sr));
+    for(std::size_t i=0;i<2048+delay*2+64;++i){
+      float l=i==2048?.2f:0.f,r=0.f;fx.process(l,r);
+      assert(std::isfinite(l)&&r==0.f);
+      if(i<2048+delay&&i!=2048)assert(l==0.f);
+      if(i==2048+delay)assert(std::abs(l-.45f*.2f*alpha)<.0001f);
+      if(i==2048+delay+1)assert(l>0.f&&l<.45f*.2f*alpha);
+    }
+    fx.off();for(int i=0;i<2400;++i){float l=.25f,r=-.25f;fx.process(l,r);}
+    float l=.25f,r=-.25f;fx.process(l,r);assert(l==.25f&&r==-.25f&&!fx.active());
+  }
+  auto dubGain=[](double hz){
+    BeatPadEcho fx;fx.prepare(48000.);assert(fx.start(2,120.f,1.f));
+    double original=0.,repeat=0.;
+    for(int i=0;i<24000;++i){
+      float l=i>=2048&&i<4096?.2f*std::sin(6.283185307179586*hz*(i-2048)/48000.):0.f,r=0.f;
+      if(i>=2304&&i<3840)original+=l*l;
+      fx.process(l,r);
+      if(i>=20304&&i<21840)repeat+=l*l;
+    }
+    return std::sqrt(repeat/original);
+  };
+  const double dubLow=dubGain(200.),dubHigh=dubGain(8000.);
+  assert(dubLow>.4&&dubHigh<.15&&dubHigh<dubLow*.3);
+  std::cout<<"[DUB] repeat RMS ratio 200 Hz="<<dubLow<<" 8 kHz="<<dubHigh<<"\\n";
+  // Sweeps use four beats, hold the endpoint, and are true filters:
+  // LP removes high content; HP rejects low content, each restoring
+  // exact bypass without touching the deck's manual mixer controls.
+  for(double sr:{44100.,48000.,96000.})for(float rate:{.5f,1.f,1.5f})for(int slot:{3,4}){
+    BeatPadEcho fx;fx.prepare(sr);const auto frames=BeatPadEcho::framesFor(slot,120.,rate,sr);
+    assert(frames==std::size_t(std::llround(48000.*60./(120.*rate)*4.)));
+    assert(fx.start(slot,120.f,rate));
+    double early=0.,late=0.,held=0.;const auto count=std::size_t(sr*.05);
+    const double hz=slot==3?8000.:100.;
+    for(std::size_t i=0;i<frames+2*count;++i){
+      float l=.2f*std::sin(6.283185307179586*hz*i/sr),r=0.f;fx.process(l,r);
+      assert(std::isfinite(l)&&r==0.f);
+      if(i>=count&&i<2*count)early+=l*l;
+      if(i>=frames-count&&i<frames)late+=l*l;
+      if(i>=frames+count&&i<frames+2*count)held+=l*l;
+    }
+    assert(early>late*2.&&held<early*.15);
+    fx.off();for(int i=0;i<2400;++i){float l=.25f,r=-.25f;fx.process(l,r);}
+    float l=.25f,r=-.25f;fx.process(l,r);assert(l==.25f&&r==-.25f&&!fx.active());
+  }
+  // A steady input makes discontinuities observable independently of a
+  // tone's own slopes: starts and ordinary Off remain below 0.001/sample.
+  for(int slot:{3,4}){
+    BeatPadEcho fx;fx.prepare(48000.);assert(fx.start(slot,120.f,1.f));
+    float previous=.25f,maxStep=0.f;
+    for(int i=0;i<100000;++i){float l=.25f,r=-.25f;fx.process(l,r);maxStep=std::max(maxStep,std::abs(l-previous));previous=l;}
+    fx.off();
+    for(int i=0;i<580;++i){float l=.25f,r=-.25f;fx.process(l,r);maxStep=std::max(maxStep,std::abs(l-previous));previous=l;}
+    assert(maxStep<.001f&&previous==.25f&&!fx.active());
+    assert(fx.start(slot,120.f,1.f));fx.reset();float l=.25f,r=-.25f;fx.process(l,r);assert(l==.25f&&r==-.25f);
+  }
+  // Switching active pads must never erase a full-level sweep or delayed
+  // repeat. Fade the outgoing overlay to dry, then start the requested one.
+  for(double sr:{44100.,48000.,96000.})for(int from:{0,1,2,3,4})for(int to:{0,1,2,3,4}){
+    BeatPadEcho fx;fx.prepare(sr);assert(fx.start(from,120.f,1.f));
+    float prevL=.15f,prevR=-.1f;
+    const auto step=[&](){
+      float l=.15f,r=-.1f;fx.process(l,r);
+      const float delta=std::max(std::abs(l-prevL),std::abs(r-prevR));prevL=l;prevR=r;return delta;
+    };
+    // Settle both the four-beat sweep endpoint and feedback tails.
+    for(int i=0;i<400000;++i)step();
+    assert(fx.slot()==from&&fx.pendingSlot()==-1);
+    const auto outputBefore=prevL;
+    assert(fx.start(from,120.f,1.f));assert(fx.pendingSlot()==-1);
+    assert(step()<.001f&&std::abs(prevL-outputBefore)<.001f);
+    if(from==to)continue;
+    assert(fx.start(to,120.f,1.f));assert(fx.slot()==from&&fx.pendingSlot()==to);
+    const int ramp=int(std::ceil(sr*.012))+3;
+    float maxStep=0.f;
+    for(int i=0;i<ramp;++i){
+      // Repeated requests for the same pending pad do not restart the fade.
+      if(i%16==0)assert(fx.start(to,120.f,1.f));
+      maxStep=std::max(maxStep,step());
+    }
+    assert(fx.slot()==to&&fx.pendingSlot()==-1);
+    for(int i=0;i<ramp;++i)maxStep=std::max(maxStep,step());
+    assert(maxStep<.001f);
+    // Pending requests can be replaced, canceled by Off, or discarded by reset.
+    assert(fx.start(from,120.f,1.f));assert(fx.pendingSlot()==from);
+    const int latest=(from+1)%5;
+    assert(fx.start(latest,120.f,1.f));
+    if(latest==to)assert(fx.pendingSlot()==-1&&fx.slot()==to);
+    else assert(fx.pendingSlot()==latest&&fx.slot()==to);
+    fx.off();assert(fx.slot()==-1&&fx.pendingSlot()==-1);
+    for(int i=0;i<ramp;++i)maxStep=std::max(maxStep,step());
+    assert(maxStep<.001f&&!fx.active()&&prevL==.15f&&prevR==-.1f);
+    assert(fx.start(from,120.f,1.f));for(int i=0;i<ramp;++i)step();
+    assert(fx.start(to,120.f,1.f)&&fx.pendingSlot()==to);
+    fx.reset();
+    assert(fx.slot()==-1&&fx.pendingSlot()==-1&&!fx.active());
+    step();assert(prevL==.15f&&prevR==-.1f);
+  }
+  // A real rendered PFL path must expose old/pending slots coherently.
+  {
+    auto storage=std::make_unique<AudioEngine>();auto& a=*storage;
+    a.prepare(48000,256);a.setHardwareCapabilities(caps);a.setCrossfader(0.f,CrossfaderCurve::Linear);a.setSplitCue(false,0.f);
+    std::vector<float> dc(200000,.15f),sil(200000,0.f);a.loadDeckBuffer(0,dc,sil,120.f);auto& x=a.deck(0);
+    x.pfl=true;x.trim.reset(1.f);x.volume.reset(1.f);
+    RealtimeControlPlane p;
+    auto c=[&](AudioControlCommand v){assert(p.submit(v));p.drain(a);};
+    c({AudioControlOp::Play,0,0,0,0,0,true});
+    c({AudioControlOp::PadFx,0,4,double(x.transportCueEpoch),120.,1.,true});
+    float prev=0.f,maxStep=0.f;
+    auto render=[&](bool measure){
+      float l[256]{},r[256]{},h[256]{},q[256]{};EngineOutputs o{};o.masterL=l;o.masterR=r;o.headphoneL=h;o.headphoneR=q;
+      a.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,o,256);
+      for(int i=0;i<256;++i){assert(std::isfinite(h[i])&&std::abs(q[i])<.001f);if(measure)maxStep=std::max(maxStep,std::abs(h[i]-prev));prev=h[i];}
+    };
+    for(int i=0;i<400;++i)render(false);
+    c({AudioControlOp::PadFx,0,3,double(x.transportCueEpoch),120.,1.,true});
+    p.publish(a);RealtimeEngineSnapshot ss;assert(p.read(ss));
+    assert(ss.decks[0].fxSlot==4&&ss.decks[0].fxPendingSlot==3);
+    for(int i=0;i<6;++i)render(true);
+    p.publish(a);assert(p.read(ss));assert(ss.decks[0].fxSlot==3&&ss.decks[0].fxPendingSlot==-1&&maxStep<.001f);
+    c({AudioControlOp::PadFx,0,2,double(x.transportCueEpoch),120.,1.,true});
+    assert(x.padEcho.pendingSlot()==2);
+    a.setSafeMode(true);a.setSafeMode(false);render(false);
+    assert(x.padEcho.slot()==-1&&x.padEcho.pendingSlot()==-1);
+  }
+  std::cout<<"[PAD FX SWITCH] click-resistant old-to-dry/new ramp, latest request and Off/reset cancellation passed\n";
+  // Admission shares the exact duration function with the UI and rejects
+  // stale grid, stale epoch, and unsupported slots before render.
+  doCmd({AudioControlOp::Filter,0,-.25});doCmd({AudioControlOp::Echo,0,.5});
+  const auto currentEpoch=double(d.transportCueEpoch);
+  for(int slot:{2,3,4}){
+    doCmd({AudioControlOp::PadFx,0,double(slot),currentEpoch,120.,1.,false});assert(d.padEcho.slot()==-1);
+    doCmd({AudioControlOp::PadFx,0,double(slot),currentEpoch+1.,120.,1.,true});assert(d.padEcho.slot()==-1);
+    doCmd({AudioControlOp::PadFx,0,double(slot),currentEpoch,121.,1.,true});assert(d.padEcho.slot()==-1);
+    doCmd({AudioControlOp::PadFx,0,double(slot),currentEpoch,120.,1.2,true});assert(d.padEcho.slot()==-1);
+    doCmd({AudioControlOp::PadFx,0,double(slot),currentEpoch,120.,1.,true});assert(d.padEcho.slot()==slot);
+    doCmd({AudioControlOp::PadFx,0,7,currentEpoch});assert(d.padEcho.slot()==-1&&d.filterPos==-.25f&&d.fxSend==.5f);
+    doCmd({AudioControlOp::PadFx,0,double(slot),currentEpoch,120.,1.,true});assert(d.padEcho.slot()==slot);
+    e.setSafeMode(true);e.setSafeMode(false);e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+    assert(d.padEcho.slot()==-1&&d.filterPos==-.25f&&d.fxSend==.5f);
+    doCmd({AudioControlOp::PadFx,0,double(slot),currentEpoch,120.,1.,true});assert(d.padEcho.slot()==slot);
+    doCmd({AudioControlOp::PadFxReset,0});assert(d.padEcho.slot()==-1&&d.filterPos==-.25f&&d.fxSend==.5f);
+  }
+  std::cout<<"[PAD FX PHASE 2] dub timing, four-beat filter sweeps, parallel isolation, stale-grid refusal and manual mixer preservation passed\n";
   std::cout<<"[PAD FX] variable half/one-beat echo timing, bounded delay, independent send and admission passed\n";
 }
 int main(int argc,char** argv) {

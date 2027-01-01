@@ -1746,6 +1746,7 @@ QVariantMap StudioBackend::state(int deckIdx) const {
   m[QStringLiteral("cueMix")] = cueMix_;
   m[QStringLiteral("automix")] = automix_;
   m[QStringLiteral("fxSlot")] = d.fxSlot;
+  m[QStringLiteral("fxPendingSlot")] = d.fxPendingSlot;
   const auto fxDiagnostics=audioIo_.engineSnapshot().diagnostics;
   const bool fxStart=knownBpm && std::isfinite(d.rate) && d.rate>=.5f && d.rate<=2.f && d.playing && d.decodeStatus==PlaybackAvailability::Ready &&
       !d.cuePreviewOnly && !d.transportCueDown && !d.transportCueHeld &&
@@ -1756,10 +1757,8 @@ QVariantMap StudioBackend::state(int deckIdx) const {
       QGuiApplication::applicationState()!=Qt::ApplicationHidden &&
       std::abs(meta.smart.bpm-d.bpm)<=.01 && !fxDiagnostics.safeMode;
   m[QStringLiteral("padFxStart")]=fxStart;
-  const double fxDelay=fxStart?48000.*60./(meta.smart.bpm*d.rate):0.;
-  const double fxMax=std::clamp(fxDiagnostics.sampleRate,8000.,192000.)*2.;
-  m[QStringLiteral("padFxHalf")]=fxStart && std::isfinite(fxDelay) && std::llround(fxDelay*.5)<=std::llround(fxMax);
-  m[QStringLiteral("padFxWhole")]=fxStart && std::isfinite(fxDelay) && std::llround(fxDelay)<=std::llround(fxMax);
+  constexpr const char* fxKeys[]={"padFxHalf","padFxWhole","padFxDub","padFxLp","padFxHp"};
+  for(int slot=0;slot<5;++slot)m[QString::fromLatin1(fxKeys[slot])]=fxStart && BeatPadEcho::framesFor(slot,meta.smart.bpm,d.rate,fxDiagnostics.sampleRate)>0;
 
   int cueMask = 0;
   QVariantList cueList;
@@ -1829,6 +1828,7 @@ QVariantMap StudioBackend::deckTransportState(int deckIdx) const {
   m[QStringLiteral("cueMix")] = cueMix_;
   m[QStringLiteral("automix")] = automix_;
   m[QStringLiteral("fxSlot")] = d.fxSlot;
+  m[QStringLiteral("fxPendingSlot")] = d.fxPendingSlot;
   const auto fxDiagnostics=audioIo_.engineSnapshot().diagnostics;
   const bool fxStart=knownBpm && std::isfinite(d.rate) && d.rate>=.5f && d.rate<=2.f && d.playing && d.decodeStatus==PlaybackAvailability::Ready &&
       !d.cuePreviewOnly && !d.transportCueDown && !d.transportCueHeld &&
@@ -1839,10 +1839,8 @@ QVariantMap StudioBackend::deckTransportState(int deckIdx) const {
       QGuiApplication::applicationState()!=Qt::ApplicationHidden &&
       std::abs(meta.smart.bpm-d.bpm)<=.01 && !fxDiagnostics.safeMode;
   m[QStringLiteral("padFxStart")]=fxStart;
-  const double fxDelay=fxStart?48000.*60./(meta.smart.bpm*d.rate):0.;
-  const double fxMax=std::clamp(fxDiagnostics.sampleRate,8000.,192000.)*2.;
-  m[QStringLiteral("padFxHalf")]=fxStart && std::isfinite(fxDelay) && std::llround(fxDelay*.5)<=std::llround(fxMax);
-  m[QStringLiteral("padFxWhole")]=fxStart && std::isfinite(fxDelay) && std::llround(fxDelay)<=std::llround(fxMax);
+  constexpr const char* fxKeys[]={"padFxHalf","padFxWhole","padFxDub","padFxLp","padFxHp"};
+  for(int slot=0;slot<5;++slot)m[QString::fromLatin1(fxKeys[slot])]=fxStart && BeatPadEcho::framesFor(slot,meta.smart.bpm,d.rate,fxDiagnostics.sampleRate)>0;
 
   int cueMask = 0;
   QVariantList cueList;
@@ -1892,18 +1890,14 @@ void StudioBackend::perform(const QVariantMap& cmd) {
     if(linkClientRequested_ || link_.status().value("role")==QLatin1String("client"))return;
     bool idOk=false,slotOk=false;
     const int id=cmd.value("id").toInt(&idOk),k=cmd.value("k").toInt(&slotOk);
-    if(!idOk||!slotOk||id<0||id>=4||(k!=0&&k!=1&&k!=7))return;
+    if(!idOk||!slotOk||id<0||id>=4||((k<0||k>4)&&k!=7))return;
     const auto d=deckSnapshot(id);
     if(k==7){submitControl({AudioControlOp::PadFx,id,7.,double(d.transportCueEpoch)});emit changed();return;}
     const auto state=deckTransportState(id);
     if(!state.value("padFxStart").toBool())return;
-    if(!state.value(k==0?"padFxHalf":"padFxWhole").toBool()){
-      emit problem(QStringLiteral("Beat echo delay exceeds two seconds at this tempo."));return;
-    }
     const double bpm=deckMeta_[id].smart.bpm;
-    const double delay=48000.*60./(bpm*d.rate)*(k==0?.5:1.);
-    if(!std::isfinite(delay)||std::llround(delay)>std::llround(std::clamp(audioIo_.engineSnapshot().diagnostics.sampleRate,8000.,192000.)*2.)) {
-      emit problem(QStringLiteral("Beat echo delay exceeds two seconds at this tempo."));return;
+    if(!BeatPadEcho::framesFor(k,bpm,d.rate,audioIo_.engineSnapshot().diagnostics.sampleRate)) {
+      emit problem(QStringLiteral("Pad effect duration outside its supported range at this tempo."));return;
     }
     submitControl({AudioControlOp::PadFx,id,double(k),double(d.transportCueEpoch),bpm,double(d.rate),true});
     emit changed();return;

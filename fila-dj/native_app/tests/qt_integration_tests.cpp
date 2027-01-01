@@ -2336,10 +2336,16 @@ private slots:
     };
     for(int i=0;i<3;++i){QVERIFY(click(mode));QTest::qWait(20);}
     auto* half=item("phantomDeck0FxPad0");auto* whole=item("phantomDeck0FxPad1");
-    auto* unsupported=item("phantomDeck0FxPad2");auto* off=item("phantomDeck0FxPad7");
-    QVERIFY(half&&whole&&unsupported&&off);QVERIFY(!unsupported->isEnabled());
+    auto* dub=item("phantomDeck0FxPad2");auto* lp=item("phantomDeck0FxPad3");auto* hp=item("phantomDeck0FxPad4");
+    auto* unsupported=item("phantomDeck0FxPad5");auto* off=item("phantomDeck0FxPad7");
+    QVERIFY(half&&whole&&dub&&lp&&hp&&unsupported&&off);QVERIFY(!unsupported->isEnabled());
     QVERIFY(click(half));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),0,1000);
     QVERIFY(click(whole));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),1,1000);
+    const auto manualFilter=studio.state(0).value("filter").toDouble();
+    QVERIFY(click(dub));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),2,1000);
+    QVERIFY(click(lp));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),3,1000);
+    QVERIFY(click(hp));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),4,1000);
+    QCOMPARE(studio.state(0).value("filter").toDouble(),manualFilter);
     QCOMPARE(studio.state(1).value("fxSlot").toInt(),-1);
     studio.setControlsLocked(true);QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),-1,1000);
     QTRY_VERIFY_WITH_TIMEOUT(!half->isEnabled()&&off->isEnabled(),1000);
@@ -2356,6 +2362,10 @@ private slots:
         QTest::touchEvent(window,touch).release(0,point,window);return true;
       };
       QVERIFY(touchPad(half));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),0,1000);
+      QVERIFY(touchPad(dub));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),2,1000);
+      QVERIFY(touchPad(lp));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),3,1000);
+      QVERIFY(touchPad(hp));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),4,1000);
+      QCOMPARE(studio.state(0).value("filter").toDouble(),manualFilter);
       QVERIFY(touchPad(off));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),-1,1000);
     }
     QVERIFY2(warnings.isEmpty(),"Beat Pad FX introduced QML warnings");
