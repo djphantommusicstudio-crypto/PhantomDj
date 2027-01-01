@@ -1474,7 +1474,14 @@ private slots:
     window->resize(1200,780);
     QTest::qWait(100);
     QVERIFY(QMetaObject::invokeMethod(window,"toggleMusicLibrary"));
-    QTRY_VERIFY_WITH_TIMEOUT(dock->isVisible(),1500);
+    qInfo() << "Dock requested" << window->size() << window->property("desktopLibraryOpen")
+            << window->property("canDockLibrary") << dock->isVisible() << dock->width() << dock->height();
+    (void)window->grabWindow();
+    QTRY_VERIFY_WITH_TIMEOUT(dock->isVisible() && dock->height()>=100,1500);
+    QTest::qWait(80);
+    (void)window->grabWindow();
+    qInfo() << "Dock settled" << dock->width() << dock->height() << dock->mapToScene(QPointF())
+            << dock->parentItem()->height();
     QVERIFY(studio.state(0).value("playing").toBool());
 
     // Equal playhead movement must invalidate the phase seam, not XOR to zero.
@@ -1489,6 +1496,9 @@ private slots:
     QVERIFY(scopeB && overviewA && overviewB && marker);
     // At desktop size both decks share the same time axis, one fixed playhead
     // and an eight-pixel comparison seam. Per-deck overviews remain horizontal.
+    qInfo() << "Docked wave geometry" << live->width() << live->height()
+            << scope->width() << scope->height() << seam->width() << seam->height()
+            << marker->width() << marker->height() << live->property("verticalWaveforms");
     QTRY_VERIFY_WITH_TIMEOUT(live->property("verticalWaveforms").toBool(),1000);
     QVERIFY(scope->property("vertical").toBool() && scopeB->property("vertical").toBool());
     QVERIFY(!overviewA->property("vertical").toBool() && !overviewB->property("vertical").toBool());
@@ -2300,15 +2310,15 @@ private slots:
     }
     QTemporaryDir dir;QVERIFY(dir.isValid());
     constexpr int rate=48000,frames=rate*2;
-    const auto write=[&](int kind) {
-      const QString path=dir.filePath(QStringLiteral("band-%1.wav").arg(kind));QFile f(path);
+    const auto write=[&](int kind,int frameCount,const QString& name) {
+      const QString path=dir.filePath(name);QFile f(path);
       if(!f.open(QIODevice::WriteOnly))return QString();
       QDataStream s(&f);s.setByteOrder(QDataStream::LittleEndian);
-      s.writeRawData("RIFF",4);s<<quint32(36+frames*4);s.writeRawData("WAVEfmt ",8);
+      s.writeRawData("RIFF",4);s<<quint32(36+frameCount*4);s.writeRawData("WAVEfmt ",8);
       s<<quint32(16)<<quint16(1)<<quint16(2)<<quint32(rate)<<quint32(rate*4)<<quint16(4)<<quint16(16);
-      s.writeRawData("data",4);s<<quint32(frames*4);
-      QByteArray bytes(frames*4,0);
-      for(int i=0;i<frames;++i){const auto v=generate(rate,i,kind);
+      s.writeRawData("data",4);s<<quint32(frameCount*4);
+      QByteArray bytes(frameCount*4,0);
+      for(int i=0;i<frameCount;++i){const auto v=generate(rate,i,kind);
         for(int c=0;c<2;++c)qToLittleEndian(qint16(std::lround(std::clamp(v[c],-1.f,1.f)*32767.f)),bytes.data()+4*i+2*c);}
       return f.write(bytes)==bytes.size()?path:QString();
     };
@@ -2322,7 +2332,7 @@ private slots:
     };
     std::atomic_bool cancel{false};
     for(int kind=0;kind<8;++kind) {
-      const QString path=write(kind);QVERIFY(!path.isEmpty());
+      const QString path=write(kind,frames,QStringLiteral("band-%1.wav").arg(kind));QVERIFY(!path.isEmpty());
       djfila::Media media(path);QVERIFY(media.prepare());assertWave(media.waveform(),kind);
       const auto full=djfila::Overview::compute(path,frames,cancel);
       QCOMPARE(full.detail.size(),qsizetype(frames/480));assertWave(full.detail,kind);
@@ -2335,6 +2345,27 @@ private slots:
       QVERIFY(shortRead.detail.isEmpty());QVERIFY(shortRead.small.isEmpty());
       QCOMPARE(djfila::Overview::compute(path,frames,cancel).detail,full.detail);
     }
+    // Exercise actual Media::fill's length correction independently of the
+    // backend's codec-specific duration/priming policy. The valid long WAV
+    // decodes normally; only the synthetic declared metadata is overstated.
+    const size_t actual=10*rate,declared=actual+960;
+    const QString axisFixture=write(0,int(actual),QStringLiteral("axis-correction.wav"));
+    QVERIFY(!axisFixture.isEmpty());
+    djfila::Media axisMedia(axisFixture);QVERIFY(axisMedia.prepare());
+    QCOMPARE(axisMedia.frames(),actual);
+    // No streaming worker has started, so this friend-only setup cannot race.
+    axisMedia.length.store(declared);
+    axisMedia.waveFrameCount_=declared;
+    axisMedia.wave=QString(qsizetype(declared/480),QChar(48));
+    qInfo()<<"Deterministic Media EOF axis before"<<axisMedia.frames()<<axisMedia.waveFrameCount();
+    QCOMPARE(axisMedia.fill(1),djfila::PlaybackAvailability::Ready);
+    qInfo()<<"Deterministic Media EOF axis after"<<axisMedia.frames()<<axisMedia.waveFrameCount();
+    QCOMPARE(axisMedia.frames(),actual);
+    QCOMPARE(axisMedia.waveFrameCount(),declared);
+    const auto correctedWave=axisMedia.waveform();
+    QCOMPARE(correctedWave.size(),qsizetype(declared/480));
+    QVERIFY(((correctedWave.at(qsizetype(djfila::Media::chunk/480+10)).unicode()-48)&15)>0);
+    QCOMPARE(correctedWave.right(2),QStringLiteral("00"));
     // A bounded clean-EOF discrepancy is accepted, with absent tail markers,
     // coverage stored atomically and exact original coordinate on cache hits.
     const QString shortPadding=dir.filePath("band-0.wav");
@@ -2368,12 +2399,12 @@ private slots:
       djfila::Media source(path);QVERIFY(source.prepare());
       const auto requested=source.waveFrameCount();
       const auto corrected=source.frames();
+      qInfo()<<"Compressed Media prepare"<<encoding.first()<<"declared"<<requested<<"decoded"<<corrected;
       QVERIFY(requested>0 && corrected>0);
-      if(encoding.first().endsWith(".mp3"))QVERIFY(corrected<requested);
+      // Some decoder versions normalize duration up front; others preserve
+      // or remove priming/padding. All must retain the original wave axis.
       const auto wave=djfila::Overview::compute(path,requested,cancel);
       qInfo()<<"Compressed waveform coverage"<<encoding.first()<<requested<<corrected<<wave.coveredFrames;
-      // prepare() already sees the short two-second clip's clean EOF. The
-      // transport length changes, but the provisional wave axis stays fixed.
       QCOMPARE(source.waveFrameCount(),requested);
       QCOMPARE(source.waveform().size(),qsizetype(std::clamp<size_t>(requested/480,1,65536)));
       QVERIFY(!wave.detail.isEmpty());QVERIFY(wave.coveredFrames>0&&wave.coveredFrames<=requested);
@@ -2393,9 +2424,11 @@ private slots:
     const QString cancelled=dir.filePath("cancelled.wav");
     QVERIFY(QFile::copy(dir.filePath("band-0.wav"),cancelled));
     cancel=true;
-    QVERIFY(djfila::Overview::compute(cancelled,frames,cancel).detail.isEmpty());
+    const auto interrupted=djfila::Overview::compute(cancelled,frames,cancel);
+    QVERIFY(interrupted.detail.isEmpty());QVERIFY(interrupted.cancelled);
     cancel=false;
-    QVERIFY(djfila::Overview::compute(dir.filePath("missing.wav"),frames,cancel).detail.isEmpty());
+    const auto failed=djfila::Overview::compute(dir.filePath("missing.wav"),frames,cancel);
+    QVERIFY(failed.detail.isEmpty());QVERIFY(!failed.cancelled);
   }
 
   void testStereoAntiphaseWaveformAndCacheV3() {
@@ -3694,7 +3727,17 @@ private slots:
     const qint64 stampA0 = stamp(0), stampB0 = stamp(1);
     QVERIFY(stampA0 > 0 && stampB0 > 0);
     QTRY_VERIFY_WITH_TIMEOUT(stamp(0) > stampA0 && stamp(1) > stampB0, 1800);
+    QVERIFY(studio.deckTransportState(0).value("waveProvisional").toBool());
+    QVERIFY(studio.deckTransportState(1).value("waveProvisional").toBool());
     studio.setConcertMode(false);
+    // Both real loads were intentionally skipped by the performance guard.
+    // A resumed guard must finish them without reloading or replacing tracks.
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.deckTransportState(0).value("waveProvisional").toBool() &&
+                             !studio.deckTransportState(1).value("waveProvisional").toBool(),20000);
+    QVERIFY(!studio.deckMediaMeta(0).value("smallWave").toString().isEmpty());
+    QVERIFY(!studio.deckMediaMeta(1).value("smallWave").toString().isEmpty());
+    QVERIFY(studio.deckMediaMeta(0).value("name").toString().contains("Delta"));
+    QVERIFY(studio.deckMediaMeta(1).value("name").toString().contains("Epsilon"));
 
     if (!warnings.isEmpty()) {
       for (const auto& w : warnings) qWarning() << "PerfAudit QML warning:" << w.toString();
@@ -3950,10 +3993,27 @@ private slots:
     QVERIFY(QMetaObject::invokeMethod(nudgeBtn, "click"));
     QTRY_VERIFY_WITH_TIMEOUT(studio.deckTransportState(0).value(QStringLiteral("beatFrame")).toLongLong() != beatBefore, 1000);
     QTRY_VERIFY_WITH_TIMEOUT(smartPanel->property("recommendationsFetchCount").toInt() > recsBeforeNudge, 2000);
-    QTRY_VERIFY_WITH_TIMEOUT(!studio.deckTransportState(0).value("waveProvisional").toBool() &&
-                             !studio.deckTransportState(1).value("waveProvisional").toBool() &&
-                             !studio.deckTransportState(0).value("bpmPending").toBool() &&
-                             !studio.deckTransportState(1).value("bpmPending").toBool(), 10000);
+    auto waveformSettled=[&] {
+      const auto a=studio.deckTransportState(0),b=studio.deckTransportState(1);
+      return !a.value("waveProvisional").toBool() && !b.value("waveProvisional").toBool() &&
+             !a.value("bpmPending").toBool() && !b.value("bpmPending").toBool();
+    };
+    QElapsedTimer settleWatch;settleWatch.start();
+    bool printedSettleDiagnostic=false;
+    auto settleWithDiagnostic=[&] {
+      const bool settled=waveformSettled();
+      if(!settled && settleWatch.elapsed()>9000 && !printedSettleDiagnostic) {
+        printedSettleDiagnostic=true;
+        qInfo()<<"[RELEASE-BENCH] overview settlement"
+               <<"paused"<<studio.pauseIndex_.load()
+               <<"cooldown"<<studio.cooldownTicks_
+               <<"wave A/B"<<studio.deckMeta_[0].overviewPending<<studio.deckMeta_[0].overviewDone
+               <<studio.deckMeta_[1].overviewPending<<studio.deckMeta_[1].overviewDone
+               <<"bpm A/B"<<studio.deckTransportState(0).value("bpmPending")<<studio.deckTransportState(1).value("bpmPending");
+      }
+      return settled;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(settleWithDiagnostic(), 10000);
     QTRY_VERIFY_WITH_TIMEOUT(!smartPanel->property("recommendationRefreshPending").toBool(), 2000);
     const int settledRecs = smartPanel->property("recommendationsFetchCount").toInt();
     const int settledMeta = smartPanel->property("mediaMetaFetchCount").toInt();

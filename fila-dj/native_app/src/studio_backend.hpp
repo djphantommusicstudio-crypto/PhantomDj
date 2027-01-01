@@ -393,6 +393,8 @@ private:
     QVariantMap profile;
     std::array<double, 8> cues{-1, -1, -1, -1, -1, -1, -1, -1};
     SmartAnalysisResult smart;
+    bool overviewPending{},overviewDone{};
+    unsigned overviewGeneration{};
     bool tempoRefinementPending{},tempoRefinementDone{};
     unsigned tempoRefinementCursor{};
     unsigned tempoGeneration{};
@@ -447,6 +449,7 @@ private:
   std::uint64_t pendingControlRecovery_{};
   QTimer* tempoChangedTimer_{}; // GUI-thread trailing notification, never delays audio commands.
   void saveCues(int,const RealtimeDeckSnapshot* stateOverride=nullptr);
+  void maybeScheduleOverview(int id);
   void maybeScheduleTempoRefinement(int id);
   bool submitControl(const AudioControlCommand& cmd);
   bool submitManualControl(const AudioControlCommand& cmd);

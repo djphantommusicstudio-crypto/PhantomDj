@@ -346,7 +346,10 @@ StudioBackend::StudioBackend(QObject* parent)
     else if (cooldownTicks_>0) --cooldownTicks_;
     lastPressure_=pressure;
     pauseIndex_=platformBackground_ || concertMode_ || cooldownTicks_>0 || recorder_.active();
-    if (!pauseIndex_) for (int id=0;id<4;++id) maybeScheduleTempoRefinement(id);
+    if (!pauseIndex_) for (int id=0;id<4;++id) {
+      maybeScheduleOverview(id);
+      maybeScheduleTempoRefinement(id);
+    }
   });
   protection->start(250);
   // Default mixer values: 0=crossfade(0.5), 1=master(0.8), 2+4*d={vol,low,mid,high}
@@ -1044,41 +1047,10 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
       meta.cover.clear();
       ++meta.mediaRevision;
       maybeScheduleTempoRefinement(id);
-      if (!pauseIndex_) indexer_.start([this,path,catalogPath,src,id,gen,frames=src->frames()] {
-        if (gen != generation_[id].load()) return;
-        auto wave=Overview::compute(path,frames,pauseIndex_);
-        if (gen != generation_[id].load()) return;
-        // The waveform retains the declared time coordinate; exclude any
-        // clean-EOF padding tail from section/silence inference.
-        if(wave.coveredFrames && frames) {
-          const auto coveredBins=qsizetype((uint64_t(wave.coveredFrames)*size_t(wave.detail.size())+frames-1)/frames);
-          wave.profile=trackProfile(wave.detail.left(coveredBins),wave.coveredFrames/48000.);
-          wave.profile["coveredFrames"]=qulonglong(wave.coveredFrames);
-        }
-        QMetaObject::invokeMethod(this,[this,catalogPath,id,gen,wave,frames] {
-          if (generation_[id]!=gen) return;
-          auto& meta=deckMeta_[id];
-          meta.waveSummary=wave.detail;
-          meta.waveFrameCount=wave.detail.isEmpty()?0:frames;
-          meta.smallWave=wave.small;
-          meta.cover=wave.cover;
-          meta.profile=wave.profile;
-          ++meta.mediaRevision;
-          emit analysisReady(id);
-          if (!wave.cover.isEmpty()) {
-            for (auto& row:library_) {
-              auto map=row.toMap();
-              if (map["path"]!=catalogPath) continue;
-              map["cover"]=wave.cover;
-              row=map;
-              saveEntry(map);
-              emit catalogChanged();
-              break;
-            }
-          }
-          emit changed();
-        },Qt::QueuedConnection);
-      });
+      meta.overviewPending=false;
+      meta.overviewDone=false;
+      meta.overviewGeneration=gen;
+      maybeScheduleOverview(id);
       emit catalogChanged();
       if (mixLoading_==id) mixLoading_=-1;
       recoveryLoaded(id,gen,true);
@@ -1087,6 +1059,57 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
     },Qt::QueuedConnection);
   });
   return true;
+}
+
+void StudioBackend::maybeScheduleOverview(int id) {
+  if (id<0 || id>=4 || pauseIndex_) return;
+  auto& meta=deckMeta_[id];
+  const auto src=sources_[id];
+  const unsigned gen=generation_[id].load();
+  if(!src || meta.overviewGeneration!=gen || meta.path.isEmpty() ||
+     meta.overviewPending || meta.overviewDone)return;
+  const auto path=src->path;
+  const auto catalogPath=meta.path;
+  meta.overviewPending=true;
+  indexer_.start([this,path,catalogPath,src,id,gen,frames=src->frames()] {
+    if (gen != generation_[id].load()) return;
+    auto wave=Overview::compute(path,frames,pauseIndex_);
+    if (gen != generation_[id].load()) return;
+    // The waveform retains the declared time coordinate; exclude any
+    // clean-EOF padding tail from section/silence inference.
+    if(wave.coveredFrames && frames) {
+      const auto coveredBins=qsizetype((uint64_t(wave.coveredFrames)*size_t(wave.detail.size())+frames-1)/frames);
+      wave.profile=trackProfile(wave.detail.left(coveredBins),wave.coveredFrames/48000.);
+      wave.profile["coveredFrames"]=qulonglong(wave.coveredFrames);
+    }
+    QMetaObject::invokeMethod(this,[this,catalogPath,id,gen,wave,frames] {
+      if (generation_[id]!=gen) return;
+      auto& meta=deckMeta_[id];
+      if(meta.overviewGeneration!=gen || meta.path!=catalogPath)return;
+      meta.overviewPending=false;
+      if(wave.cancelled)return; // guard resume will reschedule exactly once
+      meta.overviewDone=true; // terminal failure stays provisional, no retry loop
+      meta.waveSummary=wave.detail;
+      meta.waveFrameCount=wave.detail.isEmpty()?0:frames;
+      meta.smallWave=wave.small;
+      meta.cover=wave.cover;
+      meta.profile=wave.profile;
+      ++meta.mediaRevision;
+      emit analysisReady(id);
+      if (!wave.cover.isEmpty()) {
+        for (auto& row:library_) {
+          auto map=row.toMap();
+          if (map["path"]!=catalogPath) continue;
+          map["cover"]=wave.cover;
+          row=map;
+          saveEntry(map);
+          emit catalogChanged();
+          break;
+        }
+      }
+      emit changed();
+    },Qt::QueuedConnection);
+  });
 }
 
 void StudioBackend::maybeScheduleTempoRefinement(int id) {

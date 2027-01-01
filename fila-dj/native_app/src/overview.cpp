@@ -47,7 +47,8 @@ void save(const QString& file,const QByteArray& content) {
 
 Overview Overview::compute(const QString& path,size_t frames,const std::atomic_bool& cancel) {
   Overview result;
-  if (cancel || frames<2) return result;
+  auto interrupted=[&] { if (!cancel.load()) return false; result.cancelled=true; return true; };
+  if (interrupted() || frames<2) return result;
   QFileInfo fi(path);
   auto key=path.toUtf8()+'\0'+QByteArray::number(fi.size())+'-'+QByteArray::number(fi.lastModified().toMSecsSinceEpoch());
   auto hash=QCryptographicHash::hash(key,QCryptographicHash::Sha256).toHex();
@@ -67,7 +68,7 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
     const auto declared=header.size()==2?header[0].toULongLong(&declaredOk):0;
     const auto covered=header.size()==2?header[1].toULongLong(&coveredOk):0;
     const auto bytes=prior.read(bins+1);
-    if(!cancel && declaredOk && coveredOk && declared==frames && covered<=frames &&
+    if(!interrupted() && declaredOk && coveredOk && declared==frames && covered<=frames &&
         acceptableCoverage(frames,size_t(covered)) && bytes.size()==qint64(bins)) {
       const size_t coveredBins=size_t((uint64_t(covered)*bins+frames-1)/frames);
       bool valid=true;
@@ -79,9 +80,10 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
         result.small=reduce(result.detail);return result;}
     }
   }
+  if (result.cancelled || interrupted()) return result;
   prior.close(); // allow atomic replacement of a stale v3 file on Windows
   auto publish=[&](QString detail,size_t covered) {
-    if(cancel || !acceptableCoverage(frames,covered))return;
+    if(interrupted() || !acceptableCoverage(frames,covered))return;
     const size_t coveredBins=size_t((uint64_t(covered)*bins+frames-1)/frames);
     for(size_t i=coveredBins;i<bins;++i)detail[qsizetype(i)]=QChar(32);
     result.coveredFrames=covered;
@@ -101,7 +103,8 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
   auto finishBin=[&] {if(activeBin>=0)detail[activeBin]=QChar(48+bandBin.encoded());bandBin.clearBin();};
   size_t framePos = 0;
   bool invalid=false, cleanEof=false;
-  while (!cancel && framePos < frames) {
+  while (framePos < frames) {
+    if(interrupted())return result;
     const int got = dec.read(qint64(framePos), buf.data(), 4096);
     if (got <= 0) {cleanEof=got==0;break;}
     for (int i = 0; i < got && framePos < frames; ++i, ++framePos) {
@@ -115,7 +118,7 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
   }
   // A small clean EOF discrepancy can be normal compressed priming/padding.
   // Errors, cancellation and a material missing interval stay provisional.
-  if (!cancel && !invalid && (framePos==frames || cleanEof)) {
+  if (!interrupted() && !invalid && (framePos==frames || cleanEof)) {
     finishBin();publish(detail,framePos);
   }
 #endif
@@ -139,7 +142,7 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
       }
     }
   }
-  if (cancel) return result;
+  if (interrupted()) return result;
   QProcess proc;
   proc.setStandardErrorFile(QProcess::nullDevice());
   // Decode stereo at 12 kHz so opposite-phase stereo channels do not cancel to silence.
@@ -153,7 +156,7 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
   bool invalid=false;
   QByteArray residual;
   while (proc.state()!=QProcess::NotRunning || proc.bytesAvailable()) {
-    if (cancel) { proc.kill(); proc.waitForFinished(); return result; }
+    if (interrupted()) { proc.kill(); proc.waitForFinished(); return result; }
     if (!proc.bytesAvailable()) proc.waitForReadyRead(100);
     residual.append(proc.read(65536));
     qsizetype pos=0;
@@ -170,7 +173,7 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
     }
     residual.remove(0,pos);
   }
-  if (!cancel && !invalid && residual.isEmpty() && proc.exitCode()==0 && proc.exitStatus()==QProcess::NormalExit) {
+  if (!interrupted() && !invalid && residual.isEmpty() && proc.exitCode()==0 && proc.exitStatus()==QProcess::NormalExit) {
     finishBin();
     // FFmpeg 12 kHz is on the same 48 kHz timeline (up to 3-frame rounding).
     // Extra decoded padding is deliberately outside the requested geometry.

@@ -8,6 +8,8 @@
 #include "local_decoder.hpp"
 #endif
 
+class DjFilaQtIntegrationTests;
+
 namespace djfila {
 class Media final : public PlaybackSource {
  public:
@@ -34,6 +36,7 @@ class Media final : public PlaybackSource {
   size_t waveFrameCount() const noexcept {return waveFrameCount_;}
   QString waveform() const { std::lock_guard lock(waveMutex); return wave; }
  private:
+  friend class ::DjFilaQtIntegrationTests; // deterministic synthetic decoder metadata fixture only
   mutable std::mutex waveMutex;
   QString wave;
   size_t waveFrameCount_{}; // assigned once by prepare before publication
@@ -65,4 +68,5 @@ class Media final : public PlaybackSource {
   ~Media();
 };
 }
+
 
