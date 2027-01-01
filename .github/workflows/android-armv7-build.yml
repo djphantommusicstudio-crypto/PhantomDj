@@ -182,7 +182,7 @@ jobs:
           root.set(ns + "versionName", os.environ["PHANTOM_ANDROID_VERSION_NAME"])
           tree.write(p, encoding="utf-8", xml_declaration=True)
           PYSTAMP
-          (cd "$ANDROID_BUILD_DIR" && ./gradlew assembleRelease --no-daemon)
+          (cd "$ANDROID_BUILD_DIR" && sed -i 's/\r$//' gradlew && chmod u+x gradlew && ./gradlew assembleRelease --no-daemon)
 
           RAW_APK="$(find "$ANDROID_BUILD_DIR" -type f -path "*/outputs/apk/*/*.apk" | head -n 1)"
           test -n "$RAW_APK"
