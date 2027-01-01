@@ -886,7 +886,7 @@ private slots:
     QVERIFY(dir.isValid());
     // Actual file/decoder/SmartEngine/StudioBackend loading, including
     // 44.1 kHz source normalization to the 48 kHz transport clock.
-    auto writeFile=[&](const QString& name,int seconds,double bpm,double intro,bool dense=false)->QString {
+    auto writeFile=[&](const QString& name,int seconds,double bpm,double intro,int rhythm=0)->QString {
       const auto path=dir.filePath(name);
       QFile file(path);
       if (!file.open(QIODevice::WriteOnly)) return {};
@@ -903,7 +903,8 @@ private slots:
         const double t=double(i)/rate;
         if (!(bpm>0.) || t<intro) continue;
         const double phase=std::fmod(t-intro+.137,60./bpm);
-        const double sample=dense ? .26*std::sin(6.283185307179586*392*t)+.18*std::sin(6.283185307179586*523.25*t)+.13*std::sin(6.283185307179586*659.25*t)+.12*std::exp(-phase*32)*std::sin(6.283185307179586*65*phase)
+        const double sample=rhythm==2 ? .38*std::sin(6.283185307179586*110*t)+.08*std::exp(-phase*45)*std::sin(6.283185307179586*2200*phase)
+            : rhythm==1 ? .26*std::sin(6.283185307179586*392*t)+.18*std::sin(6.283185307179586*523.25*t)+.13*std::sin(6.283185307179586*659.25*t)+.12*std::exp(-phase*32)*std::sin(6.283185307179586*65*phase)
             : 18000./32767.*std::exp(-phase*30)*std::sin(6.283185307179586*60*phase);
         const qint16 v=qint16(std::lround(32767.*sample));
         qToLittleEndian(v,pcm.data()+4*i);qToLittleEndian(v,pcm.data()+4*i+2);
@@ -1100,8 +1101,10 @@ private slots:
     QCOMPARE(label.toString(),QStringLiteral("BPM not analyzed"));
 
     // Exercise the actual load/refinement/display path with no cache row.
-    // The fresh fixture carries rhythm only in a later window.
-    auto cacheMissing=writeFile("cache-missing128.wav",30,128.,11.);
+    // The fresh fixture carries upper percussion beneath a sustained bass
+    // only in a later window. Neither the v5 broadband nor bass envelope
+    // establishes its actual rhythm.
+    auto cacheMissing=writeFile("cache-missing-upper128.wav",30,128.,11.,2);
     QVERIFY(!cacheMissing.isEmpty());
     // The preceding playing Sync gestures may have triggered the real 5s
     // pressure cooldown. Start from an explicitly queued state, not a race
@@ -1193,6 +1196,7 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("bpmKnown").toBool(),20000);
     logTempoState(QStringLiteral("measured tempo applied"));
     QVERIFY(std::abs(studio.state(0).value("bpm").toDouble()-128.)<1.);
+    QVERIFY(!studio.state(0).value("gridConfirmed").toBool());
     QTRY_VERIFY_WITH_TIMEOUT(bpmA->property("text").toString().endsWith(" BPM"),2000);
     // Both BPMs are now available to the separate Sync command tests.
     QVERIFY(studio.state(1).value("bpmKnown").toBool());

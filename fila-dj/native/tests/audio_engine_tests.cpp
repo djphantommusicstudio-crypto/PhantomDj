@@ -540,7 +540,7 @@ void testSmartEngineStability() {
     SmartEngine migrated(legacyPath);
     auto old=migrated.analyzeSync(pulse,pulse,sr,"legacy","Legacy","preview8-legacy",false,180.);
     assert(!old.fromCache && old.manualOverride && old.bpm==126. && old.beatOffsetSec==.02);
-    assert(old.durationSec==180. && old.camelot=="8A" && old.cacheVersion==5);
+    assert(old.durationSec==180. && old.camelot=="8A" && old.cacheVersion==6);
     auto old4=migrated.analyzeSync(pulse,pulse,sr,"legacy4","Legacy4","preview8-legacy4",false,180.);
     assert(!old4.fromCache && old4.manualOverride && old4.bpm==127.);
     auto unknown=migrated.analyzeSync(pulse,pulse,sr,"oldUnknown","OldUnknown","preview8-oldUnknown",false,180.);
@@ -656,6 +656,109 @@ void testOpeningTempoRefinement() {
   auto denseAnalysis=smart.analyzeSync(dense,dense,sr,"dense","Dense track","preview8-dense",false,20.);
   assert(hasKnownTempo(denseAnalysis) && std::abs(denseAnalysis.bpm-128.)<1. && !denseAnalysis.manualOverride);
   std::cout<<"[PASS] Tempo octave resistance, real 120, unknown intro, cached refinement and manual precedence\n";
+}
+
+
+void testUpperPercussionTempo() {
+  constexpr double sr=48000.;
+  // Original synthetic percussion under a sustained low/mid-frequency bed:
+  // v5 rejects both broadband and bass envelopes, even for clear onsets.
+  auto fixture=[](double bpm,double amp,int bed,int kind,int variant=0) {
+    std::vector<float> x(8*48000);
+    std::mt19937 rng(20+variant);
+    const std::array<double,10> irregular{.13,.39,.98,1.21,2.82,3.55,4.11,5.78,6.02,7.65};
+    for(size_t i=0;i<x.size();++i) {
+      const double t=i/sr, per=60./bpm, p=std::fmod(t+.137,per), off=std::fmod(t+.137+per*.5,per);
+      const double backing=bed==0?.38*std::sin(kTwoPi*55*t):bed==1?.38*std::sin(kTwoPi*110*t):
+        bed==2?.38*std::sin(kTwoPi*110*t)+.26*std::sin(kTwoPi*220*t):
+        bed==3?.32*std::sin(kTwoPi*392*t)+.26*std::sin(kTwoPi*523.25*t)+.18*std::sin(kTwoPi*659.25*t):
+        bed==4?.38*std::sin(kTwoPi*220*t):bed==5?.38*std::sin(kTwoPi*440*t):.38*std::sin(kTwoPi*191*t);
+      const double hz=2200+variant*600;
+      const auto pulse=[&](double age,double freq,double level,int decay=45) {
+        return level*std::exp(-age*decay)*std::sin(kTwoPi*freq*age);
+      };
+      double hit=0.;
+      if(kind==0) hit=pulse(p,hz,amp);
+      if(kind==1) hit=.05*std::sin(kTwoPi*hz*t);
+      if(kind==2) hit=.025*(1+std::sin(kTwoPi*t/per))*std::sin(kTwoPi*hz*t);
+      if(kind==3) hit=.025*(std::sin(kTwoPi*hz*t)+std::sin(kTwoPi*(hz+1./per)*t));
+      if(kind==4) for(double start:irregular) {
+        const double age=t-start;if(age>=0 && age<.15)hit+=pulse(age,hz,.06);
+      }
+      if(kind==5) for(double start:{.3,2.9,7.4}) {
+        const double age=t-start;if(age>=0 && age<.15)hit+=pulse(age,hz,.07);
+      }
+      if(kind==6) hit=.05*(float(rng()>>8)/16777215.f-.5f);
+      if(kind==7) hit=pulse(p,hz,.06)+pulse(off,hz*1.7,.02,70);
+      if(kind==8) hit=pulse(p,hz,.06)*(int((t+.137)/per)%4==0?1.:.65);
+      if(kind==9) hit=pulse(t<4?p:std::fmod(t-4.,60./(bpm+23)),hz,.06);
+      if(kind==10) hit=pulse(p,hz,.05)+pulse(off,hz,.04);
+      x[i]=float(backing+hit);
+    }
+    return x;
+  };
+  for(int bed=0;bed<7;++bed)for(double bpm:{75.,105.,128.,174.})
+    for(double amp:{.04,.08,.12}) {
+      const auto x=fixture(bpm,amp,bed,0);
+      const auto estimate=SmartEngine::estimateTempo(x,x,sr);
+      assert(std::abs(estimate.bpm-bpm)<1. && estimate.confidence>=.55 && estimate.confidence<=.68);
+      assert(estimate.beatOffsetSec>=0. && estimate.beatOffsetSec<60./estimate.bpm);
+    }
+  for(int bed=0;bed<7;++bed) {
+    const auto x=fixture(128.,0.,bed,0);
+    assert(SmartEngine::estimateTempo(x,x,sr).bpm==0.);
+  }
+  for(double bpm:{65.,92.,105.,128.,174.})for(int variant=0;variant<3;++variant) {
+    for(int kind:{1,2,3,4,5,6,9}) {
+      const auto x=fixture(bpm,0.,1,kind,variant);
+      const auto estimate=SmartEngine::estimateTempo(x,x,sr);
+      assert(estimate.bpm==0. && estimate.confidence==0.);
+    }
+    for(int kind:{7,8}) {
+      const auto x=fixture(bpm,0.,1,kind,variant);
+      const auto estimate=SmartEngine::estimateTempo(x,x,sr);
+      assert(std::abs(estimate.bpm-bpm)<1. && estimate.confidence>=.55);
+    }
+    const auto x=fixture(bpm,0.,1,10,variant);
+    const auto estimate=SmartEngine::estimateTempo(x,x,sr);
+    // Near-equal offbeats can be genuinely ambiguous. Do not claim a
+    // half/double tempo just to reduce the number of unknown tracks.
+    assert(estimate.bpm==0. || (std::abs(estimate.bpm-bpm)<1. && estimate.confidence<=.68));
+  }
+  auto upper=fixture(128.,.08,1,0);
+  std::vector<float> anti=upper;for(auto& x:anti)x=-x;
+  const auto estimate=SmartEngine::estimateTempo(upper,anti,sr,8.);
+  assert(std::abs(estimate.bpm-128.)<1. && estimate.beatOffsetSec>=0. && estimate.beatOffsetSec<60./estimate.bpm);
+  // Upgrade only unresolved v5 automatic rows, retain existing known and
+  // manual values, and continue to expose retained profiles to Smart Sense.
+  const auto path=(std::filesystem::temp_directory_path()/("phantom-upper-tempo-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".sqlite")).string();
+  {
+    SmartEngine old(path);
+    std::vector<float> silent(upper.size(),0.f);
+    old.analyzeSync(silent,silent,sr,"upper","Unresolved","preview8-upper",false,30.);
+    old.analyzeSync(upper,upper,sr,"known","Known","preview8-known",false,30.);
+    old.analyzeSync(upper,upper,sr,"manual","Manual","preview8-manual",false,30.);
+    old.applyManualOverride("manual",123.,"8A",.04);
+  }
+  sqlite3* db=nullptr;
+  assert(sqlite3_open(path.c_str(),&db)==SQLITE_OK);
+  assert(sqlite3_exec(db,"UPDATE smart_analysis SET cache_version=5; UPDATE smart_analysis SET bpm=108,bpm_conf=0.70 WHERE track_id='known';",nullptr,nullptr,nullptr)==SQLITE_OK);
+  assert(sqlite3_close(db)==SQLITE_OK);
+  {
+    SmartEngine newer(path);
+    auto known=newer.analyzeSync(upper,upper,sr,"known","Known","preview8-known",false,30.);
+    assert(known.fromCache && known.cacheVersion==5 && known.bpm==108.);
+    auto manual=newer.analyzeSync(upper,upper,sr,"manual","Manual","preview8-manual",false,30.);
+    assert(manual.fromCache && manual.manualOverride && manual.bpm==123. && manual.beatOffsetSec==.04);
+    auto now=newer.analyzeSync(upper,upper,sr,"upper","Unresolved","preview8-upper",false,30.);
+    assert(!now.fromCache && now.cacheVersion==6 && hasKnownTempo(now) && std::abs(now.bpm-128.)<1. && !now.manualOverride);
+    const auto cached=newer.listCachedTracks();
+    assert(cached.size()==3);
+    auto again=newer.analyzeSync(upper,upper,sr,"upper","Unresolved","preview8-upper",false,30.);
+    assert(again.fromCache && again.cacheVersion==6 && again.bpm==now.bpm);
+  }
+  std::filesystem::remove(path);
+  std::cout<<"[BPM] upper-band percussion recovery, uncertain rhythm refusal, v5 cache continuity passed\n";
 }
 
 void testReverseBoundaries() {
@@ -2076,7 +2179,7 @@ int main(int argc,char** argv) {
   testSingleDeckTransition();
   testAutomateControlPolicy();
   if(argc==2 && std::string_view(argv[1])=="--stability-only") {
-    testRecordingLifecycleAdmission();testSmartEngineStability();testOpeningTempoRefinement();testRealtimeControlOwnership();testTempoCoalescingAndOrdering();testPluginFaultQuarantine();
+    testRecordingLifecycleAdmission();testSmartEngineStability();testOpeningTempoRefinement();testUpperPercussionTempo();testRealtimeControlOwnership();testTempoCoalescingAndOrdering();testPluginFaultQuarantine();
     testMalformedPcmGuard();testReverseBoundaries();testDecoderRecovery();
     std::cout<<"PHANTOM focused stability regressions passed.\n";return 0;
   }
@@ -2093,6 +2196,7 @@ int main(int argc,char** argv) {
   testNativeSmartEngine();
   testSmartEngineStability();
   testOpeningTempoRefinement();
+  testUpperPercussionTempo();
   testRealtimeControlOwnership();
   testTempoCoalescingAndOrdering();
   testPluginFaultQuarantine();
