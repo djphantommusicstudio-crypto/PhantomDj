@@ -12,7 +12,7 @@ namespace djfila {
 
 namespace {
 
-constexpr int kSmartCacheVersion = 5;
+constexpr int kSmartCacheVersion = 6;
 
 const std::array<const char*, 12> kNoteNames = {
   "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
@@ -37,7 +37,7 @@ bool parseCamelotCode(const std::string& s, int& num, char& letter) {
   return num >= 1 && num <= 12;
 }
 
-double detectBpmEnvelope(const float* mono, std::size_t n, double sr, double& beatOffsetOut, double& confidenceOut) {
+double detectBpmEnvelope(const float* mono, std::size_t n, double sr, double& beatOffsetOut, double& confidenceOut, bool strictUpperAttacks=false) {
   beatOffsetOut = confidenceOut = 0.0;
   if (n < static_cast<std::size_t>(sr * 1.5)) return 0.0;
   const std::size_t hop = std::max<std::size_t>(64, static_cast<std::size_t>(std::round(sr * 0.0125)));
@@ -73,7 +73,7 @@ double detectBpmEnvelope(const float* mono, std::size_t n, double sr, double& be
     onset[f] = std::max(0.0f, energy[f] - energy[f - 1]);
     if (onset[f] > maxOnset) maxOnset = onset[f];
   }
-  if (maxOnset < std::max(1e-4f,0.075f * *std::max_element(energy.begin(),energy.end()))) return 0.0;
+  if (maxOnset < std::max(1e-4f,(strictUpperAttacks?.12f:.075f) * *std::max_element(energy.begin(),energy.end()))) return 0.0;
 
   // Spread an onset across adjacent analysis hops before correlation. At
   // 12.5 ms resolution e.g. 128 BPM is 37.5 hops: the unsmoothed integer
@@ -123,8 +123,6 @@ double detectBpmEnvelope(const float* mono, std::size_t n, double sr, double& be
       bestLag=lag;bestScore=sc;break;
     }
   }
-  confidenceOut = std::clamp(bestScore, 0.0, 1.0);
-
   double fracLag = static_cast<double>(bestLag);
   if (bestLag > minLag && bestLag < maxLag) {
     const double s0 = ac(bestLag - 1), s1 = bestScore, s2 = ac(bestLag + 1);
@@ -136,6 +134,40 @@ double detectBpmEnvelope(const float* mono, std::size_t n, double sr, double& be
   const double periodSec = (fracLag * static_cast<double>(hop)) / sr;
   const double bpm = periodSec > 0.0 ? std::round((60.0 / periodSec) * 100.0) / 100.0 : 0.0;
 
+  if (strictUpperAttacks) {
+    // Neither a search-boundary shoulder nor sporadic correlated pulses
+    // establish a beat. Require repeated distinct attacks across the grid.
+    if ((bestLag==minLag && bestScore<ac(bestLag-1)) ||
+        (bestLag==maxLag && bestLag+1<nFrames && bestScore<ac(bestLag+1))) return 0.;
+    const auto peak=std::max_element(rawOnset.begin(),rawOnset.end());
+    const double phase=double(peak-rawOnset.begin());
+    const double radius=fracLag*.20;
+    std::array<std::vector<double>,2> parity;
+    int count=0,present=0;
+    for (int beat=int(std::ceil((radius-phase)/fracLag)); phase+beat*fracLag+radius<double(nFrames-1); ++beat) {
+      const auto center=phase+beat*fracLag;
+      const auto lo=std::size_t(std::ceil(center-radius));
+      const auto hi=std::size_t(std::floor(center+radius));
+      const double level=std::accumulate(rawOnset.begin()+lo,rawOnset.begin()+hi+1,0.);
+      ++count;
+      if (level>=.20f*(*peak)) {++present;parity[std::abs(beat)%2].push_back(level);}
+    }
+    if (present<6 || present*4<count*3) return 0.;
+    // Distinct alternating attack strengths may indicate half tempo.
+    // Summed attack energy avoids false alternation from hop quantization.
+    // An ambiguous high-band-only candidate is safer left unknown.
+    if (bpm>=120. && parity[0].size()>=3 && parity[1].size()>=3) {
+      std::array<double,2> median{},spread{};
+      for(int p=0;p<2;++p) {
+        auto& levels=parity[p];std::sort(levels.begin(),levels.end());
+        median[p]=levels[levels.size()/2];
+        spread[p]=(levels[levels.size()*4/5]-levels[levels.size()/5])/median[p];
+      }
+      const double ratio=std::min(median[0],median[1])/std::max(median[0],median[1]);
+      if (ratio<.85 && spread[0]<.25 && spread[1]<.25) return 0.;
+    }
+  }
+  confidenceOut = std::clamp(bestScore, 0.0, 1.0);
   if (bpm > 0.0) {
     const double beatSec = 60.0 / bpm;
     // Use unsmoothed RMS edges for phase; the overlapping correlation
@@ -174,6 +206,25 @@ double detectBpmSlice(const float* mono,std::size_t n,double sr,double& offset,d
   // a strong periodic rhythm, and never label it as a confirmed beat grid.
   if(bass>0. && bassConfidence>=0.55) {
     offset=bassOffset;confidence=std::min(0.72,bassConfidence);return bass;
+  }
+  // Both previous envelopes are inconclusive. Isolate upper percussion
+  // beneath louder sustained bass/chords, reusing the analysis scratch buffer.
+  // Stronger attack/repetition/ambiguity guards are exclusive to this fallback.
+  if(sr>=12000.) {
+    BiquadFilter upper1,upper2;
+    upper1.setParams(BiquadFilter::Type::HighPass,sr,1400.f,.707f);
+    upper2.setParams(BiquadFilter::Type::HighPass,sr,1400.f,.707f);
+    for(std::size_t i=0;i<n;++i)band[i]=upper2.process(upper1.process(mono[i]));
+    // Discard filter startup ringing; restore the actual slice-relative phase.
+    const auto skip=std::size_t(sr*.05);
+    if(n>skip) {
+      double upperOffset=0.,upperConfidence=0.;
+      const double upper=detectBpmEnvelope(band.data()+skip,n-skip,sr,upperOffset,upperConfidence,true);
+      if(upper>0. && upperConfidence>=.70) {
+        offset=std::fmod(double(skip)/sr+upperOffset,60./upper);
+        confidence=std::min(.68,upperConfidence);return upper;
+      }
+    }
   }
   offset=confidence=0.;
   return 0.;
@@ -322,7 +373,16 @@ bool SmartEngine::loadCached(const std::string& trackId, const std::string& sign
     const int ver = sqlite3_column_int(st, 2);
     const char* sigPtr = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
     const std::string cachedSig = sigPtr ? sigPtr : "";
-    if ((ver == kSmartCacheVersion || (allowLegacyManual && (ver == 2 || ver == 3 || ver == 4) && sqlite3_column_int(st,3)!=0)) &&
+    // Version 6 only adds a fallback for unresolved tempos; a valid v5
+    // estimate keeps exactly the same meaning and need not be reanalyzed.
+    // Unknown v5 automatic profiles must be measured again. Manual overrides
+    // (including key-only adjustments) retain the existing migration path.
+    const bool manual=sqlite3_column_int(st,3)!=0;
+    const double cachedBpm=sqlite3_column_double(st,5),cachedConfidence=sqlite3_column_double(st,20);
+    const bool v5Known=ver==5 && std::isfinite(cachedBpm) && cachedBpm>=40. && cachedBpm<=260. &&
+        (manual || (std::isfinite(cachedConfidence) && cachedConfidence>=.38));
+    if ((ver == kSmartCacheVersion || v5Known ||
+         (allowLegacyManual && (ver == 2 || ver == 3 || ver == 4 || ver == 5) && manual)) &&
         (signature.empty() || cachedSig == signature)) {
       out = SmartAnalysisResult{};
       out.trackId = trackId;
@@ -406,7 +466,7 @@ SmartAnalysisResult SmartEngine::analyzeSync(
     bool force, double sourceDurationSec) {
   SmartAnalysisResult res, legacy;
   if (!trackId.empty() && loadCached(trackId, signature, legacy,true) &&
-      legacy.cacheVersion==kSmartCacheVersion && !force) return legacy;
+      (legacy.cacheVersion==kSmartCacheVersion || (legacy.cacheVersion==5 && hasKnownTempo(legacy))) && !force) return legacy;
   if (!std::isfinite(sampleRate) || sampleRate<4000 || sampleRate>384000) return res;
 
   const std::size_t n = L.size();
@@ -662,7 +722,7 @@ std::vector<SmartAnalysisResult> SmartEngine::listCachedTracks() {
   std::lock_guard<std::mutex> lk(dbMutex_);
   if (!db_) return out;
   sqlite3_stmt* st = nullptr;
-  if (sqlite3_prepare_v2(db_, "SELECT track_id, name, bpm, camelot, energy, lufs,signature,bpm_conf,key_conf FROM smart_analysis WHERE cache_version=?;", -1, &st, nullptr) != SQLITE_OK) {
+  if (sqlite3_prepare_v2(db_, "SELECT track_id, name, bpm, camelot, energy, lufs,signature,bpm_conf,key_conf FROM smart_analysis WHERE cache_version=? OR (cache_version=5 AND bpm BETWEEN 40 AND 260 AND (manual_override!=0 OR bpm_conf>=0.38));", -1, &st, nullptr) != SQLITE_OK) {
     return out;
   }
   sqlite3_bind_int(st,1,kSmartCacheVersion);
