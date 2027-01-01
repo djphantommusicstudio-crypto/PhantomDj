@@ -252,15 +252,20 @@ endif()
 if(ANDROID)
   set(PHANTOM_ANDROID_VERSION_CODE "${PHANTOM_BUILD_NUMBER}" CACHE STRING "Android package version code")
   set(PHANTOM_ANDROID_VERSION_NAME "${PHANTOM_BUILD_ID}" CACHE STRING "Android package version name")
+  # Keep the existing ARM64 default; opt into ARM32 only with the matching NDK/Qt kit.
+  set(PHANTOM_ANDROID_SELECTED_ABI "arm64-v8a")
+  if(ANDROID_ABI STREQUAL "armeabi-v7a")
+    set(PHANTOM_ANDROID_SELECTED_ABI "armeabi-v7a")
+  endif()
   set_target_properties(djfila_studio PROPERTIES
     QT_ANDROID_PACKAGE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/android"
     QT_ANDROID_MIN_SDK_VERSION 28
     QT_ANDROID_TARGET_SDK_VERSION 35
-    QT_ANDROID_ABIS "arm64-v8a"
+    QT_ANDROID_ABIS "${PHANTOM_ANDROID_SELECTED_ABI}"
     QT_ANDROID_VERSION_CODE "${PHANTOM_ANDROID_VERSION_CODE}"
     QT_ANDROID_VERSION_NAME "${PHANTOM_ANDROID_VERSION_NAME}"
   )
-  # Bundle cross-compiled Android arm64-v8a shared libraries (never host Linux libs)
+  # Bundle cross-compiled shared libraries for the selected Android ABI (never host Linux libs)
   set(PHANTOM_ANDROID_EXTRA_LIBS "")
   if(DEFINED PHANTOM_ANDROID_DEPS_DIR AND EXISTS "${PHANTOM_ANDROID_DEPS_DIR}/lib")
     file(GLOB _android_so_libs "${PHANTOM_ANDROID_DEPS_DIR}/lib/*.so")

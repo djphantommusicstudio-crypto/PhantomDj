@@ -1,0 +1,326 @@
+name: PHANTOM Android 32-bit APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [android-armv7-compatibility]
+    paths:
+      - "fila-dj/native/**"
+      - "fila-dj/native_app/**"
+      - "fila-dj/ui/**"
+      - "fila-dj/vcpkg.json"
+      - "fila-dj/scripts/stage-android-package.py"
+      - "fila-dj/scripts/verify-android-package.py"
+      - "fila-dj/scripts/verify-release-packaging.py"
+      - ".github/workflows/android-armv7-build.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Build PHANTOM Android armeabi-v7a APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Verify bounded ANR trace privacy
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          javac --release 11 -d "$out" fila-dj/native_app/android/src/org/filadj/studio/PhantomAnrTrace.java fila-dj/native_app/tests/PhantomAnrTraceTest.java
+          java -cp "$out" org.filadj.studio.PhantomAnrTraceTest
+
+      - name: Verify release packaging invariants
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 fila-dj/scripts/verify-release-packaging.py --self-test
+          python3 fila-dj/scripts/verify-release-packaging.py --repo-root . --check-static
+
+      - name: Use GitHub-hosted Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          test -d "$ANDROID_SDK"
+          SDKMANAGER="$(find "$ANDROID_SDK/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)"
+          test -x "$SDKMANAGER"
+          echo "ANDROID_HOME=$ANDROID_SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK" >> "$GITHUB_ENV"
+          echo "$ANDROID_SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          "$SDKMANAGER" --version
+      - name: Install Android platform and build tools
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager             "platform-tools"             "platforms;android-35"             "build-tools;34.0.0"             "ndk;26.1.10909125"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/26.1.10909125" >> "$GITHUB_ENV"
+
+      - name: Install Qt 6.8.3 host and Android kits
+        shell: bash
+        run: |
+          python3 -m pip install --upgrade aqtinstall
+          python3 -m aqt install-qt linux desktop 6.8.3 linux_gcc_64             --outputdir "$RUNNER_TEMP/Qt"             -m qtmultimedia
+          python3 -m aqt install-qt linux android 6.8.3 android_armv7             --outputdir "$RUNNER_TEMP/Qt"             -m qtmultimedia
+          echo "QT6_HOST_DIR=$RUNNER_TEMP/Qt/6.8.3/gcc_64" >> "$GITHUB_ENV"
+          echo "QT6_ANDROID_ARMV7_DIR=$RUNNER_TEMP/Qt/6.8.3/android_armv7" >> "$GITHUB_ENV"
+
+      - name: Build armeabi-v7a native dependencies
+        shell: bash
+        working-directory: fila-dj
+        run: |
+          git clone --depth 1 https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          export VCPKG_ROOT="$RUNNER_TEMP/vcpkg"
+          export VCPKG_CHAINLOAD_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake"
+          export VCPKG_CMAKE_SYSTEM_NAME=Android
+          export VCPKG_CMAKE_SYSTEM_VERSION=28
+          export VCPKG_TARGET_ARCHITECTURE=arm
+          "$VCPKG_ROOT/vcpkg" install             --triplet arm-android             --x-manifest-root "$GITHUB_WORKSPACE/fila-dj"
+          echo "VCPKG_ROOT=$VCPKG_ROOT" >> "$GITHUB_ENV"
+
+      - name: Set APK build identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Separate ARM32 compatibility build-code series; reruns keep the same identity.
+          PHANTOM_BUILD_NUMBER=$((10000 + GITHUB_RUN_NUMBER))
+          PHANTOM_VERSION="$(python3 -c 'import re,pathlib; print(re.search(r"project\(djfila_studio VERSION ([0-9.]+)",pathlib.Path("fila-dj/native_app/CMakeLists.txt").read_text()).group(1))')"
+          PHANTOM_SOURCE_COMMIT="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]')"
+          PHANTOM_SHORT_COMMIT="${PHANTOM_SOURCE_COMMIT:0:12}"
+          PHANTOM_BUILD_ID="${PHANTOM_VERSION}+${PHANTOM_BUILD_NUMBER}.g${PHANTOM_SHORT_COMMIT}"
+          {
+            echo "PHANTOM_VERSION=${PHANTOM_VERSION}"
+            echo "PHANTOM_BUILD_NUMBER=${PHANTOM_BUILD_NUMBER}"
+            echo "PHANTOM_SOURCE_COMMIT=${PHANTOM_SOURCE_COMMIT}"
+            echo "PHANTOM_SHORT_COMMIT=${PHANTOM_SHORT_COMMIT}"
+            echo "PHANTOM_BUILD_ID=${PHANTOM_BUILD_ID}"
+            echo "PHANTOM_ANDROID_VERSION_CODE=${PHANTOM_BUILD_NUMBER}"
+            echo "PHANTOM_ANDROID_VERSION_NAME=${PHANTOM_BUILD_ID}"
+          } >> "$GITHUB_ENV"
+          echo "Android build identity: ${PHANTOM_BUILD_ID} (versionCode=${PHANTOM_BUILD_NUMBER}, commit=${PHANTOM_SOURCE_COMMIT})"
+
+      - name: Configure and build PHANTOM APK
+        shell: bash
+        working-directory: fila-dj
+        run: |
+          set -euo pipefail
+          DEPS_DIR="$GITHUB_WORKSPACE/fila-dj/vcpkg_installed/arm-android"
+          BUILD_DIR="$GITHUB_WORKSPACE/fila-dj/build/native_app_android_armv7"
+          test -d "$DEPS_DIR"
+          test -x "$QT6_ANDROID_ARMV7_DIR/bin/qt-cmake"
+          test -f "$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake"
+
+          "$QT6_ANDROID_ARMV7_DIR/bin/qt-cmake"             -S "$GITHUB_WORKSPACE/fila-dj/native_app"             -B "$BUILD_DIR"             -G Ninja             -DCMAKE_BUILD_TYPE=Release             -DQT_HOST_PATH="$QT6_HOST_DIR"             -DANDROID_NDK="$ANDROID_NDK_ROOT"             -DANDROID_SDK_ROOT="$ANDROID_HOME"             -DANDROID_ABI=armeabi-v7a             -DANDROID_PLATFORM=android-28             -DCMAKE_PREFIX_PATH="$QT6_ANDROID_ARMV7_DIR;$DEPS_DIR"             -DCMAKE_FIND_ROOT_PATH="$DEPS_DIR"             -DOPENSSL_ROOT_DIR="$DEPS_DIR"             -DPHANTOM_ANDROID_DEPS_DIR="$DEPS_DIR"             -DDJFILA_LIBAV=ON             -DPHANTOM_BUILD_NUMBER="$PHANTOM_BUILD_NUMBER"             -DPHANTOM_SOURCE_COMMIT="$PHANTOM_SOURCE_COMMIT"             -DPHANTOM_ANDROID_VERSION_CODE="$PHANTOM_ANDROID_VERSION_CODE"             -DPHANTOM_ANDROID_VERSION_NAME="$PHANTOM_ANDROID_VERSION_NAME"
+
+          cmake --build "$BUILD_DIR" --target djfila_studio --parallel 2
+
+          ANDROID_BUILD_DIR="$BUILD_DIR/android-build"
+          DEPLOY_SETTINGS="$BUILD_DIR/android-djfila_studio-deployment-settings.json"
+          test -f "$DEPLOY_SETTINGS"
+          MODULE_SO="$(find "$BUILD_DIR" -type f -name "libdjfila_studio_armeabi-v7a.so" | head -n 1)"
+          test -n "$MODULE_SO"
+          mkdir -p "$ANDROID_BUILD_DIR/libs/armeabi-v7a"
+          cp "$MODULE_SO" "$ANDROID_BUILD_DIR/libs/armeabi-v7a/libdjfila_studio_armeabi-v7a.so"
+          "$QT6_HOST_DIR/bin/androiddeployqt" \
+            --input "$DEPLOY_SETTINGS" \
+            --output "$ANDROID_BUILD_DIR" \
+            --apk "$ANDROID_BUILD_DIR/djfila_studio.apk" \
+            --depfile "$ANDROID_BUILD_DIR/djfila_studio.d" \
+            --builddir "$BUILD_DIR" \
+            --release \
+            --aux-mode
+          # Qt 6.8 auxiliary deployment skips the project Android sources.
+          python3 "$GITHUB_WORKSPACE/fila-dj/scripts/stage-android-package.py" "$GITHUB_WORKSPACE/fila-dj/native_app/android" "$ANDROID_BUILD_DIR"
+          cat >> "$ANDROID_BUILD_DIR/gradle.properties" <<EOF
+          qtGradlePluginType=com.android.application
+          qtAndroidDir=$QT6_ANDROID_ARMV7_DIR/src/android/java
+          qt5AndroidDir=$QT6_ANDROID_ARMV7_DIR/src/android/java
+          androidPackageName=org.filadj.studio
+          androidCompileSdkVersion=android-35
+          androidBuildToolsVersion=34.0.0
+          qtMinSdkVersion=28
+          qtTargetSdkVersion=35
+          androidNdkVersion=26.1.10909125
+          qtTargetAbiList=armeabi-v7a
+          legacyPackaging=true
+          buildDir=build
+          EOF
+          sed -i "/android.bundle.enableUncompressedNativeLibs/d" "$ANDROID_BUILD_DIR/build.gradle"
+          # Ensure both versionCode and versionName in the staged manifest match the exact build identity.
+          ANDROID_MANIFEST_PATH="$ANDROID_BUILD_DIR/AndroidManifest.xml" python3 - <<'PYSTAMP'
+          import os, pathlib, xml.etree.ElementTree as ET
+          ns = "{http://schemas.android.com/apk/res/android}"
+          ET.register_namespace("android", ns[1:-1])
+          p = pathlib.Path(os.environ["ANDROID_MANIFEST_PATH"])
+          tree = ET.parse(p)
+          root = tree.getroot()
+          root.set(ns + "versionCode", os.environ["PHANTOM_ANDROID_VERSION_CODE"])
+          root.set(ns + "versionName", os.environ["PHANTOM_ANDROID_VERSION_NAME"])
+          tree.write(p, encoding="utf-8", xml_declaration=True)
+          PYSTAMP
+          (cd "$ANDROID_BUILD_DIR" && ./gradlew assembleRelease --no-daemon)
+
+          RAW_APK="$(find "$ANDROID_BUILD_DIR" -type f -path "*/outputs/apk/*/*.apk" | head -n 1)"
+          test -n "$RAW_APK"
+          mkdir -p "$GITHUB_WORKSPACE/fila-dj/dist/android-armv7"
+          echo "RAW_APK=$RAW_APK" >> "$GITHUB_ENV"
+
+      - name: Sign and verify test APK
+        shell: bash
+        env:
+          PHANTOM_KEYSTORE_B64: ${{ secrets.PHANTOM_ANDROID_KEYSTORE_B64 }}
+          PHANTOM_STORE_PASS: ${{ secrets.PHANTOM_ANDROID_STORE_PASSWORD }}
+          PHANTOM_KEY_PASS: ${{ secrets.PHANTOM_ANDROID_KEY_PASSWORD }}
+          PHANTOM_KEY_ALIAS: ${{ secrets.PHANTOM_ANDROID_KEY_ALIAS }}
+          PHANTOM_REQUIRE_PERSISTENT_SIGNING: ${{ vars.PHANTOM_REQUIRE_PERSISTENT_SIGNING }}
+        run: |
+          set -euo pipefail
+          umask 077
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          OUT="$GITHUB_WORKSPACE/fila-dj/dist/android-armv7"
+          KEYSTORE="$RUNNER_TEMP/phantom-dev.jks"
+          ALIGNED="$RUNNER_TEMP/phantom-aligned.apk"
+          APK="$OUT/PHANTOM-${PHANTOM_VERSION}-${PHANTOM_ANDROID_VERSION_CODE}-armeabi-v7a.apk"
+          trap 'rm -f "$KEYSTORE" "$ALIGNED"' EXIT
+
+          if [[ -n "$PHANTOM_KEYSTORE_B64" ]]; then
+            : "${PHANTOM_STORE_PASS:?Persistent signing requires store password}"
+            : "${PHANTOM_KEY_PASS:?Persistent signing requires key password}"
+            : "${PHANTOM_KEY_ALIAS:?Persistent signing requires key alias}"
+            printf '%s' "$PHANTOM_KEYSTORE_B64" | base64 --decode > "$KEYSTORE"
+            SIGNING_MODE=persistent-test-key
+          else
+            # No secrets are committed. An ephemeral certificate cannot replace another installed build.
+            if [[ -n "$PHANTOM_STORE_PASS$PHANTOM_KEY_PASS$PHANTOM_KEY_ALIAS" ]]; then
+              echo "Incomplete PHANTOM signing secret configuration" >&2; exit 1
+            fi
+            if [[ "${PHANTOM_REQUIRE_PERSISTENT_SIGNING:-}" == "true" ]]; then
+              echo "ERROR: PHANTOM_REQUIRE_PERSISTENT_SIGNING=true but PHANTOM_ANDROID_KEYSTORE_B64 secret is unset." >&2
+              exit 1
+            fi
+            PHANTOM_STORE_PASS="$(openssl rand -hex 24)"
+            PHANTOM_KEY_PASS="$PHANTOM_STORE_PASS"
+            PHANTOM_KEY_ALIAS=phantom-dev
+            keytool -genkeypair -keystore "$KEYSTORE" -alias "$PHANTOM_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -storepass "$PHANTOM_STORE_PASS" -keypass "$PHANTOM_KEY_PASS" -dname "CN=PHANTOM Ephemeral Test, O=PHANTOM, C=US"
+            SIGNING_MODE=fresh-install-only
+            echo "::warning::No persistent PHANTOM test signer configured. This APK is fresh-install-only and cannot update an existing install in place."
+          fi
+          export PHANTOM_STORE_PASS PHANTOM_KEY_PASS
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED"
+          "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$PHANTOM_KEY_ALIAS" --ks-pass env:PHANTOM_STORE_PASS --key-pass env:PHANTOM_KEY_PASS --out "$APK" "$ALIGNED"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK" | tee "$OUT/signer.txt"
+          grep -Fx "Verifies" "$OUT/signer.txt"
+          grep -Fx "Number of signers: 1" "$OUT/signer.txt"
+          "$BUILD_TOOLS/aapt2" dump badging "$APK" > "$OUT/badging.txt"
+          grep -E "package: name='org\.filadj\.studio' versionCode='${PHANTOM_ANDROID_VERSION_CODE}'" "$OUT/badging.txt"
+          grep -F "versionName='${PHANTOM_ANDROID_VERSION_NAME}'" "$OUT/badging.txt"
+          grep -Fx "sdkVersion:'28'" "$OUT/badging.txt"
+          grep -Fx "targetSdkVersion:'35'" "$OUT/badging.txt"
+          grep -E "native-code:.*armeabi-v7a" "$OUT/badging.txt"
+          grep -F "application-label:'PHANTOM'" "$OUT/badging.txt"
+          python3 "$GITHUB_WORKSPACE/fila-dj/scripts/verify-android-package.py" "$APK"
+          "$BUILD_TOOLS/aapt2" dump xmltree --file AndroidManifest.xml "$APK" > "$OUT/manifest.txt"
+          grep -F "org.filadj.studio.fileprovider" "$OUT/manifest.txt"
+          grep -F "android.app.lib_name" "$OUT/manifest.txt"
+          grep -F "android.permission.REQUEST_INSTALL_PACKAGES" "$OUT/manifest.txt"
+          grep -F "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" "$OUT/manifest.txt"
+          grep -F "org.filadj.studio.PlaybackService" "$OUT/manifest.txt"
+          grep -F "android.app.background_running" "$OUT/manifest.txt"
+          grep -F "android:allowBackup" "$OUT/manifest.txt"
+          unzip -l "$APK" | grep 'lib/armeabi-v7a/'
+          (cd "$OUT" && sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256")
+          (cd "$OUT" && sha256sum -c "$(basename "$APK").sha256")
+          export APK SIGNING_MODE OUT
+          python3 - <<'PYMETA'
+          import hashlib, json, os, pathlib, re
+          apk = pathlib.Path(os.environ['APK'])
+          signer_text = (pathlib.Path(os.environ['OUT']) / 'signer.txt').read_text(encoding='utf-8')
+          if not re.search(r'^Number of signers:\s*1$', signer_text, re.MULTILINE):
+              raise SystemExit('Expected exactly 1 APK signer in apksigner output')
+          cert_match = re.search(r'Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})', signer_text)
+          if not cert_match:
+              raise SystemExit('Could not parse Signer #1 certificate SHA-256 digest from apksigner output')
+          def scheme(label):
+              m = re.search(rf'Verified using {label} scheme .*?:\s*(true|false)', signer_text)
+              return bool(m and m.group(1) == 'true')
+          schemes = {'v1': scheme('v1'), 'v2': scheme('v2'), 'v3': scheme('v3')}
+          # minSdkVersion is 28: apksigner verify validates v3 (superseding v2) or v2; reject v1-only or all-false.
+          if not (schemes['v2'] or schemes['v3']):
+              raise SystemExit('APK Signature Scheme v2 or v3 verification is required for minSdk 28 / targetSdk 35')
+          signing_mode = os.environ['SIGNING_MODE']
+          data = {
+              'name': 'PHANTOM',
+              'platform': 'android-armeabi-v7a',
+              'packageId': 'org.filadj.studio',
+              'minSdkVersion': 28,
+              'targetSdkVersion': 35,
+              'version': os.environ['PHANTOM_VERSION'],
+              'buildNumber': int(os.environ['PHANTOM_BUILD_NUMBER']),
+              'buildId': os.environ['PHANTOM_BUILD_ID'],
+              'versionCode': int(os.environ['PHANTOM_ANDROID_VERSION_CODE']),
+              'versionName': os.environ['PHANTOM_ANDROID_VERSION_NAME'],
+              'sourceCommit': os.environ['PHANTOM_SOURCE_COMMIT'],
+              'shortCommit': os.environ['PHANTOM_SHORT_COMMIT'],
+              'refName': os.environ.get('GITHUB_REF_NAME', 'unknown'),
+              'runId': os.environ['GITHUB_RUN_ID'],
+              'signingMode': signing_mode,
+              'inPlaceUpgradeEligible': signing_mode == 'persistent-test-key',
+              'signerCount': 1,
+              'signerCertSha256': cert_match.group(1).lower(),
+              'apkSignatureSchemes': schemes,
+              'automatedChecks': 'passed',
+              'file': apk.name,
+              'bytes': apk.stat().st_size,
+              'sha256': hashlib.sha256(apk.read_bytes()).hexdigest(),
+              'hardwareVerified': False,
+          }
+          (apk.parent / 'PHANTOM-Android-build.json').write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+          PYMETA
+          python3 "$GITHUB_WORKSPACE/fila-dj/scripts/verify-release-packaging.py" \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --verify-android-dist "$OUT" \
+            --expect-android-abi armeabi-v7a \
+            --expect-commit "$PHANTOM_SOURCE_COMMIT" \
+            --expect-build-number "$PHANTOM_BUILD_NUMBER"
+
+      - name: Upload Android APK artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PHANTOM-Android-armeabi-v7a
+          path: |
+            fila-dj/dist/android-armv7/PHANTOM-*-armeabi-v7a.apk
+            fila-dj/dist/android-armv7/PHANTOM-*-armeabi-v7a.apk.sha256
+            fila-dj/dist/android-armv7/PHANTOM-Android-build.json
+            fila-dj/dist/android-armv7/signer.txt
+            fila-dj/dist/android-armv7/badging.txt
+            fila-dj/dist/android-armv7/manifest.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload diagnostic-only artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PHANTOM-Android-ARM32-FAILED-DIAGNOSTICS
+          path: |
+            fila-dj/dist/android-armv7/PHANTOM-Android-build.json
+            fila-dj/dist/android-armv7/signer.txt
+            fila-dj/dist/android-armv7/badging.txt
+            fila-dj/dist/android-armv7/manifest.txt
+          if-no-files-found: ignore
+          retention-days: 7
+

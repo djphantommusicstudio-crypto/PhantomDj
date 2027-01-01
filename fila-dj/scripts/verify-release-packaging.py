@@ -298,13 +298,16 @@ def verify_android_dist(
     expected_version: str,
     expected_commit: str | None = None,
     expected_build_number: int | None = None,
+    expected_abi: str = "arm64-v8a",
 ) -> dict:
     meta_path = dist_dir / "PHANTOM-Android-build.json"
     if not meta_path.is_file():
         raise PackagingError(f"Missing Android metadata file: {meta_path}")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
 
-    if meta.get("platform") != "android-arm64-v8a":
+    if expected_abi not in ("arm64-v8a", "armeabi-v7a"):
+        raise PackagingError(f"Unsupported expected Android ABI: {expected_abi}")
+    if meta.get("platform") != f"android-{expected_abi}":
         raise PackagingError(f"Unexpected Android platform field: {meta.get('platform')!r}")
     if meta.get("packageId") != EXPECTED_ANDROID_PKG:
         raise PackagingError(f"Android packageId mismatch: {meta.get('packageId')!r}")
@@ -415,6 +418,24 @@ def verify_android_dist(
         raise PackagingError("Android badging.txt does not match metadata packageId/versionCode/versionName")
     if "sdkVersion:'28'" not in badging or "targetSdkVersion:'35'" not in badging:
         raise PackagingError("Android badging.txt missing expected sdkVersion:'28' / targetSdkVersion:'35'")
+    if expected_abi == "armeabi-v7a":
+        native_lines = [line for line in badging.splitlines() if line.startswith("native-code:")]
+        if len(native_lines) != 1 or native_lines[0].split() != ["native-code:", "'armeabi-v7a'"]:
+            raise PackagingError("ARM32 badging must declare only armeabi-v7a")
+        if not apk_name.endswith("-armeabi-v7a.apk"):
+            raise PackagingError("ARM32 APK filename must identify its ABI")
+        with zipfile.ZipFile(apk_path) as apk:
+            libraries = [n for n in apk.namelist() if n.startswith("lib/") and n.endswith(".so")]
+            if not libraries or "lib/armeabi-v7a/libdjfila_studio_armeabi-v7a.so" not in libraries:
+                raise PackagingError("ARM32 app native module not found")
+            for name in libraries:
+                if not name.startswith("lib/armeabi-v7a/"):
+                    raise PackagingError(f"Unexpected APK native ABI: {name}")
+                with apk.open(name) as lib:
+                    header = lib.read(20)
+                # ELFCLASS32, ELFDATA2LSB, EM_ARM (40)
+                if len(header) != 20 or header[:6] != b"\x7fELF\x01\x01" or int.from_bytes(header[18:20], "little") != 40:
+                    raise PackagingError(f"Not a 32-bit ARM ELF binary: {name}")
     return meta
 
 
@@ -635,6 +656,36 @@ def run_self_test() -> None:
         _assert_raises(lambda: verify_android_dist(adir, ver, commit, build_num), "targetSdkVersion:'35'")
         (adir / "badging.txt").write_text(valid_badging, encoding="utf-8")
 
+        # Dedicated compatibility package: prove opt-in ABI checks without weakening ARM64 defaults.
+        arm_dir = root / "android-armv7"
+        arm_dir.mkdir()
+        arm_name = f"PHANTOM-{ver}-{build_num}-armeabi-v7a.apk"
+        arm_apk = arm_dir / arm_name
+        arm_module = "lib/armeabi-v7a/libdjfila_studio_armeabi-v7a.so"
+        elf32 = bytearray(52)
+        elf32[:6] = b"\x7fELF\x01\x01"
+        elf32[18:20] = (40).to_bytes(2, "little")
+        def arm_fixture(entries):
+            with zipfile.ZipFile(arm_apk, "w") as z:
+                for name, data in entries:
+                    z.writestr(name, data)
+            digest = sha256_file(arm_apk)
+            (arm_dir / f"{arm_name}.sha256").write_text(f"{digest}  {arm_name}\n", encoding="ascii")
+            meta = dict(base_and_meta, platform="android-armeabi-v7a", file=arm_name,
+                        bytes=arm_apk.stat().st_size, sha256=digest)
+            (arm_dir / "PHANTOM-Android-build.json").write_text(json.dumps(meta), encoding="utf-8")
+        (arm_dir / "signer.txt").write_text(valid_signer, encoding="utf-8")
+        (arm_dir / "badging.txt").write_text(valid_badging + "native-code: 'armeabi-v7a'\n", encoding="utf-8")
+        (arm_dir / "manifest.txt").write_text("android:allowBackup\n", encoding="utf-8")
+        arm_fixture([(arm_module, elf32)])
+        verify_android_dist(arm_dir, ver, commit, build_num, "armeabi-v7a")
+        _assert_raises(lambda: verify_android_dist(arm_dir, ver, commit, build_num), "Unexpected Android platform")
+        arm_fixture([(arm_module, elf32), ("lib/arm64-v8a/libforeign.so", elf32)])
+        _assert_raises(lambda: verify_android_dist(arm_dir, ver, commit, build_num, "armeabi-v7a"), "Unexpected APK native ABI")
+        elf32[4] = 2
+        arm_fixture([(arm_module, elf32)])
+        _assert_raises(lambda: verify_android_dist(arm_dir, ver, commit, build_num, "armeabi-v7a"), "Not a 32-bit ARM ELF")
+
     print("PASS: verify-release-packaging self-test (all positive and negative cases verified).")
 
 
@@ -645,6 +696,7 @@ def main() -> int:
     parser.add_argument("--check-static", action="store_true", help="Verify static repo, installer, and workflow invariants.")
     parser.add_argument("--verify-windows-dist", type=pathlib.Path, help="Verify Windows dist directory.")
     parser.add_argument("--verify-android-dist", type=pathlib.Path, help="Verify Android dist directory.")
+    parser.add_argument("--expect-android-abi", choices=("arm64-v8a", "armeabi-v7a"), default="arm64-v8a")
     parser.add_argument("--expect-commit", type=str, default=None)
     parser.add_argument("--expect-build-number", type=int, default=None)
     parser.add_argument("--require-installer", action="store_true")
@@ -680,6 +732,7 @@ def main() -> int:
                 expected_version=ver,
                 expected_commit=args.expect_commit,
                 expected_build_number=args.expect_build_number,
+                expected_abi=args.expect_android_abi,
             )
             print(
                 f"PASS: Android dist verified ({meta['buildId']}, signingMode={meta['signingMode']}, "
