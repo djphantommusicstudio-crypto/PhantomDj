@@ -230,6 +230,13 @@ struct DeckState {
   float rate{1.0f};
   float scratchVelocity{0.0f};
   bool scratching{false};
+  // Physical controller scratch ownership and transient, render-owned nudge.
+  // A nudge never overwrites the persistent tempo or Sync/BPM state.
+  bool controllerScratching{};
+  float controllerNudge{};
+  std::size_t controllerNudgeRemaining{};
+  std::size_t controllerNudgeFadeFrames{};
+  void clearControllerNudge() noexcept {controllerNudge=0.f;controllerNudgeRemaining=controllerNudgeFadeFrames=0;}
   SmoothedParam trim{1.0f};
   SmoothedParam volume{0.85f};
   float eqLowDb{0.0f};
@@ -330,6 +337,7 @@ public:
   AudioEngine();
 
   void prepare(double sampleRate, std::size_t maxBlockSize);
+  double sampleRate() const noexcept { return sampleRate_; }
   void setHardwareCapabilities(const HardwareCapabilities& caps);
   const HardwareCapabilities& hardwareCapabilities() const noexcept { return caps_; }
   void setPerformanceProfile(PerformanceProfile profile);

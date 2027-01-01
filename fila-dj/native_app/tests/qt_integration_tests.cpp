@@ -2753,6 +2753,40 @@ private slots:
     QVERIFY(std::abs(studio.value(0)) < 1e-3);
     studio.injectMidiMessage(0xB0,0x18,127,"VCI 300 DJ Controller");
     QVERIFY(std::abs(studio.value(0)-1.) < 1e-3);
+
+    // Exercise physical VCI-300 messages through the same Qt backend used
+    // for WinMM, rather than mapping either half to the generic encoder.
+    const auto originalRate=studio.state(0).value("speed").toDouble();
+    studio.injectMidiMessage(0xb0,0x1c,0,"VCI 300 DJ Controller");
+    studio.injectMidiMessage(0xb0,0x3c,0,"VCI 300 DJ Controller");
+    studio.injectMidiMessage(0x90,0x53,127,"VCI 300 DJ Controller");
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("scratching").toBool(),1000);
+    studio.injectMidiMessage(0xb0,0x1c,0,"VCI 300 DJ Controller");
+    studio.injectMidiMessage(0xb0,0x3c,2,"VCI 300 DJ Controller");
+    QTest::qWait(70); // stationary held finger freezes rather than auto-releases
+    QVERIFY(studio.state(0).value("scratching").toBool());
+    studio.audioIo().beginDeckChange();
+    const auto frozenVelocity=studio.audioEngine().deck(0).scratchVelocity;
+    studio.audioIo().endDeckChange();
+    QVERIFY(std::abs(frozenVelocity)<1e-6f);
+    studio.injectMidiMessage(0x80,0x53,64,"VCI 300 DJ Controller");
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0).value("scratching").toBool(),1000);
+    QVERIFY(studio.state(0).value("playing").toBool());
+    QVERIFY(std::abs(studio.state(0).value("speed").toDouble()-originalRate)<.001);
+    studio.injectMidiMessage(0xb0,0x1c,0,"VCI 300 DJ Controller");
+    studio.injectMidiMessage(0xb0,0x3c,4,"VCI 300 DJ Controller"); // rim nudge
+    QVERIFY(!studio.state(0).value("scratching").toBool());
+    QVERIFY(std::abs(studio.state(0).value("speed").toDouble()-originalRate)<.001);
+    studio.injectMidiMessage(0xb0,0x0d,0,"VCI 300 DJ Controller");
+    studio.injectMidiMessage(0xb0,0x2d,0,"VCI 300 DJ Controller");
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("speed").toDouble()-1.06)<.001,1000);
+    studio.injectMidiMessage(0xb0,0x0d,64,"VCI 300 DJ Controller");
+    studio.injectMidiMessage(0xb0,0x2d,0,"VCI 300 DJ Controller");
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("speed").toDouble()-1.0)<.001,1000);
+    studio.injectMidiMessage(0x90,0x54,127,"VCI 300 DJ Controller");
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(1).value("scratching").toBool(),1000);
+    studio.disconnectMidi(); // even a stationary top touch must release
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.state(1).value("scratching").toBool(),1000);
     studio.clearMidiMappings();
     QCOMPARE(studio.importMidiProfile(before),2);
   }
