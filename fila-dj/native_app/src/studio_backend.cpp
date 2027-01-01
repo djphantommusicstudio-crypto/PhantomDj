@@ -593,7 +593,7 @@ void StudioBackend::stopOutput(const QString& reason) {
     auto& d=engine_.deck(i);
     d.playing=false;
     d.transportCueDown=false;d.transportCueHeld=false;
-    d.echo.reset();d.padEcho.reset();d.cancelBackJump();d.backJumpGain=1.f;++d.transportRevision;
+    d.echo.reset();d.padEcho.reset();d.cancelBackJump();d.clearHalfSpeed();d.backJumpGain=1.f;++d.transportRevision;
     engine_.setDeckScratch(i,false,0.f);
   }
   if (recorder_.active()) stopMultitrackRecording();
@@ -1707,7 +1707,9 @@ QVariantMap StudioBackend::state(int deckIdx) const {
   m[QStringLiteral("count")] = static_cast<qint64>(d.frames());
   m[QStringLiteral("frame")] = static_cast<qint64>(d.playhead);
   m[QStringLiteral("rate")] = 48000;
-  m[QStringLiteral("speed")] = static_cast<double>(d.rate);
+  m[QStringLiteral("speed")] = static_cast<double>(d.effectiveRate);
+  m[QStringLiteral("baseSpeed")] = static_cast<double>(d.rate);
+  m[QStringLiteral("halfSpeedBusy")] = d.halfSpeedBusy();
   const bool knownBpm=d.frames()>0 && hasKnownTempo(meta.smart);
   m[QStringLiteral("bpm")] = knownBpm ? meta.smart.bpm : 0.;
   m[QStringLiteral("beatFrame")] = knownBpm ? static_cast<qint64>(meta.smart.beatOffsetSec * 48000.0) : qint64(0);
@@ -1763,7 +1765,8 @@ QVariantMap StudioBackend::state(int deckIdx) const {
   constexpr const char* fxKeys[]={"padFxHalf","padFxWhole","padFxDub","padFxLp","padFxHp"};
   for(int slot=0;slot<5;++slot)m[QString::fromLatin1(fxKeys[slot])]=fxStart && BeatPadEcho::framesFor(slot,meta.smart.bpm,d.rate,fxDiagnostics.sampleRate)>0;
   const auto backDistance=AudioEngine::backJumpFrames(meta.smart.bpm);
-  m[QStringLiteral("padFxBack")]=fxStart && !d.backJumpPending && backDistance>0. && d.playhead>=backDistance;
+  m[QStringLiteral("padFxHalfSpeed")]=fxStart && d.rate>=1.f && !d.keyLock && !d.backJumpPending;
+  m[QStringLiteral("padFxBack")]=fxStart && !d.halfSpeedBusy() && !d.backJumpPending && backDistance>0. && d.playhead>=backDistance;
 
   int cueMask = 0;
   QVariantList cueList;
@@ -1799,7 +1802,9 @@ QVariantMap StudioBackend::deckTransportState(int deckIdx) const {
   m[QStringLiteral("count")] = static_cast<qint64>(d.frames());
   m[QStringLiteral("frame")] = static_cast<qint64>(d.playhead);
   m[QStringLiteral("rate")] = 48000;
-  m[QStringLiteral("speed")] = static_cast<double>(d.rate);
+  m[QStringLiteral("speed")] = static_cast<double>(d.effectiveRate);
+  m[QStringLiteral("baseSpeed")] = static_cast<double>(d.rate);
+  m[QStringLiteral("halfSpeedBusy")] = d.halfSpeedBusy();
   m[QStringLiteral("bpm")] = knownBpm ? meta.smart.bpm : 0.;
   m[QStringLiteral("beatFrame")] = knownBpm ? static_cast<qint64>(meta.smart.beatOffsetSec * 48000.0) : qint64(0);
   m[QStringLiteral("bpmPending")] = meta.tempoRefinementPending;
@@ -1850,7 +1855,8 @@ QVariantMap StudioBackend::deckTransportState(int deckIdx) const {
   constexpr const char* fxKeys[]={"padFxHalf","padFxWhole","padFxDub","padFxLp","padFxHp"};
   for(int slot=0;slot<5;++slot)m[QString::fromLatin1(fxKeys[slot])]=fxStart && BeatPadEcho::framesFor(slot,meta.smart.bpm,d.rate,fxDiagnostics.sampleRate)>0;
   const auto backDistance=AudioEngine::backJumpFrames(meta.smart.bpm);
-  m[QStringLiteral("padFxBack")]=fxStart && !d.backJumpPending && backDistance>0. && d.playhead>=backDistance;
+  m[QStringLiteral("padFxHalfSpeed")]=fxStart && d.rate>=1.f && !d.keyLock && !d.backJumpPending;
+  m[QStringLiteral("padFxBack")]=fxStart && !d.halfSpeedBusy() && !d.backJumpPending && backDistance>0. && d.playhead>=backDistance;
 
   int cueMask = 0;
   QVariantList cueList;
@@ -1900,12 +1906,18 @@ void StudioBackend::perform(const QVariantMap& cmd) {
     if(linkClientRequested_ || link_.status().value("role")==QLatin1String("client"))return;
     bool idOk=false,slotOk=false;
     const int id=cmd.value("id").toInt(&idOk),k=cmd.value("k").toInt(&slotOk);
-    if(!idOk||!slotOk||id<0||id>=4||((k<0||k>4)&&k!=6&&k!=7))return;
+    if(!idOk||!slotOk||id<0||id>=4||(k<0||k>7))return;
     const auto d=deckSnapshot(id);
     if(k==7){submitControl({AudioControlOp::PadFx,id,7.,double(d.transportCueEpoch)});emit changed();return;}
     const auto state=deckTransportState(id);
     if(!state.value("padFxStart").toBool())return;
     const double bpm=deckMeta_[id].smart.bpm;
+    if(k==5) {
+      if(!state.value("padFxHalfSpeed").toBool()){emit problem(QStringLiteral("Half Speed requires Key Lock off, known BPM and base speed at least 1×."));return;}
+      AudioControlCommand half{AudioControlOp::PadFx,id,5.,double(d.transportCueEpoch),bpm,double(d.rate),true};
+      half.transportRevision=d.transportRevision;
+      submitControl(half);emit changed();return;
+    }
     if(k==6) {
       if(!state.value("padFxBack").toBool())return;
       AudioControlCommand jump{AudioControlOp::PadFx,id,6.,double(d.transportCueEpoch),bpm,double(d.rate),true};
@@ -2017,13 +2029,14 @@ void StudioBackend::perform(const QVariantMap& cmd) {
     if (!d.frames() || d.cuePreviewOnly || (safeMode() && v>0.)) return;
     submitManualControl({AudioControlOp::Echo,id,v});
   }
-  else if(op=="keyLock")submitManualControl({AudioControlOp::KeyLock,id,0,0,0,0,v>=0.5});
+  else if(op=="keyLock"){if(v>=0.5 && d.halfSpeedBusy()){emit problem(QStringLiteral("Use FX Off before Key Lock."));return;}submitManualControl({AudioControlOp::KeyLock,id,0,0,0,0,v>=0.5});}
   else if(op=="slip")submitManualControl({AudioControlOp::Slip,id,0,0,0,0,v>=0.5});
   else if(op=="reverse")submitManualControl({AudioControlOp::Reverse,id,0,0,0,0,v>=0.5});
   else if(op=="pfl")submitManualControl({AudioControlOp::Pfl,id,0,0,0,0,v>=0.5});
   else if(op=="match") {
     const int partner=id^1;
     const auto p=deckSnapshot(partner);
+    if(d.halfSpeedBusy() || p.halfSpeedBusy()){emit problem(QStringLiteral("Use FX Off on both decks before Sync."));return;}
     for (const int deck:{id,partner}) {
       const auto current=deck==id?d:p;
       if (!current.frames()) {
@@ -2116,7 +2129,8 @@ QVariantMap StudioBackend::buildLinkDelta() const {
       {"id", i},
       {"frame", static_cast<qint64>(d.playhead)},
       {"count", static_cast<qint64>(d.frames())},
-      {"speed", static_cast<double>(d.rate)},
+      {"speed", static_cast<double>(d.effectiveRate)}, {"baseSpeed", static_cast<double>(d.rate)}, {"halfSpeedBusy",d.halfSpeedBusy()},
+      {"fxSlot",d.fxSlot},{"fxPendingSlot",d.fxPendingSlot},{"backJumpPending",d.backJumpPending},{"backJumpSerial",d.backJumpSerial},{"backJumpResult",d.backJumpResult},
       {"bpm", knownBpm ? meta.smart.bpm : 0.},
       {"bpmKnown",knownBpm},{"bpmPending",meta.tempoRefinementPending},
       {"bpmState",deckTempoState(i,d.frames())},
@@ -2832,8 +2846,9 @@ QVariantMap StudioBackend::deckSyncState(int deckIdx) const {
   if (d.frames() == 0 || p.frames() == 0 || d.bpm < 20.0f || p.bpm < 20.0f ||
       !hasKnownTempo(deckMeta_[deckIdx].smart) || !hasKnownTempo(deckMeta_[partner].smart)) return m;
 
-  const double effD = static_cast<double>(d.bpm) * d.rate;
-  const double effP = static_cast<double>(p.bpm) * p.rate;
+  if(d.halfSpeedBusy() || p.halfSpeedBusy())return m;
+  const double effD = static_cast<double>(d.bpm) * d.effectiveRate;
+  const double effP = static_cast<double>(p.bpm) * p.effectiveRate;
   const double bpmDelta = std::abs(effD - effP);
   m["bpmDelta"] = bpmDelta;
   if (bpmDelta > 0.15) return m;

@@ -219,6 +219,14 @@ struct DeckState {
   double loopStart{0.0};
   double loopEnd{0.0};
   float bpm{120.0f};
+  // Vinyl Half Spd is an independent render-owned factor; the user's
+  // tempo remains authoritative and no saved tempo is ever restored.
+  float halfFactor{1.f};
+  bool halfTarget{};
+  int halfExitPad{-1};
+  bool halfSpeedBusy() const noexcept {return halfTarget || halfFactor<1.f;}
+  float effectiveRate() const noexcept {return rate*halfFactor;}
+  void clearHalfSpeed() noexcept {halfTarget=false;halfFactor=1.f;halfExitPad=-1;}
   float rate{1.0f};
   float scratchVelocity{0.0f};
   bool scratching{false};

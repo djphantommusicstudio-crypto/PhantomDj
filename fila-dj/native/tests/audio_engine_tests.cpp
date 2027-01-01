@@ -1876,7 +1876,48 @@ void testBackTwoBeatPad() {
   assert(!d.backJumpPending&&d.backJumpResult==4&&d.backJumpSerial==0&&d.playhead==132048.&&d.backJumpGain==1.f);
   std::cout<<"[BACK 2B] exact fractional two-beat movement, PFL/master fade, stale-command rejection and streaming refusal passed\\n";
 }
+void testVinylHalfSpeedPad() {
+  using namespace djfila;
+  for(float base:{.75f,1.f,1.25f,2.f}){
+    auto store=std::make_unique<AudioEngine>();auto& e=*store;
+    e.prepare(48000,256);HardwareCapabilities caps;caps.physicalOutputChannels=4;e.setHardwareCapabilities(caps);
+    e.setCrossfader(0.,CrossfaderCurve::Linear);e.setSplitCue(false,0.);
+    std::vector<float> input(300000),silence(input.size());
+    for(std::size_t i=0;i<input.size();++i)input[i]=.12f*std::sin(2.*3.141592653589793*440.*i/48000.);
+    e.loadDeckBuffer(0,input,silence,120.f);auto& d=e.deck(0);
+    e.loadDeckBuffer(1,input,silence,120.f);
+    d.playing=true;d.rate=base;d.pfl=true;d.volume.reset(1.f);d.trim.reset(1.f);
+    RealtimeControlPlane p;auto c=[&](AudioControlCommand req){assert(p.submit(req));p.drain(e);};
+    auto request=[&](bool known=true){AudioControlCommand req{AudioControlOp::PadFx,0,5.,double(d.transportCueEpoch),120.,double(d.rate),known};req.transportRevision=d.transportRevision;return req;};
+    float prev=0.f,maxStep=0.f;int crossings=0;float peak=0.f;
+    auto render=[&](int blocks,bool measure=false){for(int j=0;j<blocks;++j){float l[256]{},r[256]{},h[256]{},q[256]{};EngineOutputs o{};o.masterL=l;o.masterR=r;o.headphoneL=h;o.headphoneR=q;
+      e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,o,256);
+      for(int i=0;i<256;++i){assert(std::isfinite(l[i])&&std::isfinite(h[i])&&std::abs(q[i])<.001f);
+        if(measure){maxStep=std::max(maxStep,std::abs(h[i]-prev));if(prev<=0.f&&h[i]>0.f)++crossings;peak=std::max(peak,std::abs(h[i]));}prev=h[i];}
+    }};
+    render(10);c(request(false));assert(!d.halfSpeedBusy());d.keyLock=true;c(request());assert(!d.halfSpeedBusy());d.keyLock=false;
+    c(request());if(base<1.f){assert(!d.halfSpeedBusy());continue;}
+    assert(d.halfSpeedBusy()&&d.halfFactor==1.f);
+    p.publish(e);RealtimeEngineSnapshot ss;assert(p.read(ss));assert(ss.decks[0].fxPendingSlot==5&&ss.decks[0].effectiveRate==base);
+    assert(RealtimeControlPlane::planMatch(d,e.deck(1),0.,0.).failure==RealtimeControlPlane::MatchFailure::UnsafeTransport);
+    assert(!e.startDeckTransition(0,4.,-1.));
+    render(8,true);assert(d.halfFactor==.5f&&d.rate==base&&maxStep<.04f);
+    p.publish(e);assert(p.read(ss));assert(ss.decks[0].fxSlot==5&&ss.decks[0].fxPendingSlot==-1&&ss.decks[0].effectiveRate==base*.5f);
+    const auto before=d.playhead;crossings=0;render(100,true);
+    assert(std::abs(d.playhead-before-25600.*base*.5)<.001);
+    assert(std::abs(crossings-440.*base*.5*25600./48000.)<2.&&peak>.03f);
+    c({AudioControlOp::KeyLock,0,0,0,0,0,true});assert(!d.keyLock&&d.halfSpeedBusy());
+    c({AudioControlOp::PadFx,0,7.,double(d.transportCueEpoch)});render(8,true);assert(!d.halfSpeedBusy()&&d.rate==base&&maxStep<.04f);
+    c(request());render(8);c({AudioControlOp::PadFx,0,3.,double(d.transportCueEpoch),120.,double(d.rate),true});
+    render(8);assert(!d.halfSpeedBusy()&&d.padEcho.slot()==3);
+    c(request());render(10);assert(d.halfFactor==.5f);
+    c({AudioControlOp::Rate,0,1.1});assert(!d.halfSpeedBusy()&&std::abs(d.rate-1.1f)<.0001);
+    c(request());render(8);e.setSafeMode(true);e.setSafeMode(false);render(1);assert(!d.halfSpeedBusy());
+  }
+  std::cout<<"[HALF SPD] base tempo preserved, pitch-down timing and ramp, safety and refusal passed\n";
+}
 int main(int argc,char** argv) {
+  testVinylHalfSpeedPad();
   testBackTwoBeatPad();
   testBeatPadEchoPrimitive();
   testDeckEchoSignalAndIsolation();

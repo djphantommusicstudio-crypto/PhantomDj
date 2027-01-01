@@ -2337,8 +2337,8 @@ private slots:
     for(int i=0;i<3;++i){QVERIFY(click(mode));QTest::qWait(20);}
     auto* half=item("phantomDeck0FxPad0");auto* whole=item("phantomDeck0FxPad1");
     auto* dub=item("phantomDeck0FxPad2");auto* lp=item("phantomDeck0FxPad3");auto* hp=item("phantomDeck0FxPad4");
-    auto* unsupported=item("phantomDeck0FxPad5");auto* back=item("phantomDeck0FxPad6");auto* off=item("phantomDeck0FxPad7");
-    QVERIFY(half&&whole&&dub&&lp&&hp&&unsupported&&back&&off);QVERIFY(!unsupported->isEnabled()&&!back->isEnabled());
+    auto* halfSpeed=item("phantomDeck0FxPad5");auto* back=item("phantomDeck0FxPad6");auto* off=item("phantomDeck0FxPad7");
+    QVERIFY(half&&whole&&dub&&lp&&hp&&halfSpeed&&back&&off);QVERIFY(!back->isEnabled());
     QVERIFY(click(half));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),0,1000);
     QVERIFY(click(whole));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),1,1000);
     const auto manualFilter=studio.state(0).value("filter").toDouble();
@@ -2374,6 +2374,34 @@ private slots:
     auto serial=studio.state(0).value("backJumpSerial").toUInt();
     for(const QSize& size:{QSize(1280,800),QSize(390,844),QSize(844,390)}){
       window->resize(size);live->setProperty("touchMixer",size.width()<1000);QTest::qWait(150);
+      studio.perform({{"id",0},{"op","keyLock"},{"value",1.}});
+      QVERIFY(pull());
+      QVERIFY(!studio.state(0).value("padFxHalfSpeed").toBool());
+      studio.perform({{"id",0},{"op","keyLock"},{"value",0.}});
+      studio.perform({{"id",0},{"op","tempo"},{"value",.75}});
+      QVERIFY(pull());QVERIFY(!studio.state(0).value("padFxHalfSpeed").toBool());
+      studio.perform({{"id",0},{"op","tempo"},{"value",1.25}});
+      QVERIFY(pull());QTRY_VERIFY_WITH_TIMEOUT(halfSpeed->isEnabled(),1000);
+      auto tap=[&](QQuickItem* pad){
+        if(size.width()>=1000)return click(pad);
+        auto point=pad->mapToScene(pad->boundingRect().center()).toPoint();
+        if(!QRect(QPoint(),window->size()).contains(point))return false;
+        QTest::touchEvent(window,touch).press(0,point,window);QTest::touchEvent(window,touch).release(0,point,window);return true;
+      };
+      QVERIFY(tap(halfSpeed));
+      QVERIFY(pull());
+      QCOMPARE(studio.state(0).value("fxPendingSlot").toInt(),5);
+      for(int i=0;i<8;++i)QVERIFY(pull());
+      QCOMPARE(studio.state(0).value("fxSlot").toInt(),5);
+      QCOMPARE(studio.state(0).value("baseSpeed").toDouble(),1.25);
+      QCOMPARE(studio.state(0).value("speed").toDouble(),.625);
+      const auto halfBefore=studio.state(0).value("frame").toDouble();
+      QVERIFY(pull());
+      QVERIFY(std::abs(studio.state(0).value("frame").toDouble()-halfBefore-160.)<2.);
+      QVERIFY(tap(off));for(int i=0;i<8;++i)QVERIFY(pull());
+      QCOMPARE(studio.state(0).value("speed").toDouble(),1.25);
+      QCOMPARE(studio.state(0).value("fxSlot").toInt(),-1);
+      studio.perform({{"id",0},{"op","tempo"},{"value",1.}});
       studio.perform({{"id",0},{"op","seek"},{"value",.7}});
       QVERIFY(pull());QTRY_VERIFY_WITH_TIMEOUT(back->isEnabled(),1000);
       const double before=studio.state(0).value("frame").toDouble();

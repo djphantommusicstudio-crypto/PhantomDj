@@ -28,6 +28,7 @@ bool StudioBackend::startDeckTransition() {
     return reject("Automate requires unlocked local DJ Mode, with private preview closed.");
   const auto s=audioIo_.engineSnapshot();
   const auto& a=s.decks[0];const auto& b=s.decks[1];
+  if(a.halfSpeedBusy() || b.halfSpeedBusy())return reject("Use FX Off on both decks before Automate.");
   if ((!a.playing && !b.playing) || !a.frames() || !b.frames() || s.decks[2].playing || s.decks[3].playing)
     return reject("Load both decks A and B, and start one before Automate.");
   const int from=(a.playing && b.playing)?(s.crossfade<=0.5f?0:1):(a.playing?0:1);
@@ -70,6 +71,7 @@ bool StudioBackend::startPlaylistMix(const QVariantList& rows) {
     return false;
   };
   if (concertMode_ || controlsLocked_) return reject("Enable Automix in unlocked DJ Mode.");
+  if(deckSnapshot(0).halfSpeedBusy() || deckSnapshot(1).halfSpeedBusy())return reject("Use FX Off on both decks before Automix.");
   const bool playingA=deckSnapshot(0).playing,playingB=deckSnapshot(1).playing;
   if (playingA==playingB || deckSnapshot(2).playing || deckSnapshot(3).playing)
     return reject("Start one deck on A or B and pause the other decks.");
@@ -142,6 +144,7 @@ void StudioBackend::tickAutomix() {
   const auto snap=audioIo_.engineSnapshot();
   const auto& outgoing=snap.decks[mixDeck_];
   const auto& incoming=snap.decks[next];
+  if(outgoing.halfSpeedBusy() || incoming.halfSpeedBusy()){endAutomix("Use FX Off before Automix.");return;}
   if(outgoing.decodeStatus==PlaybackAvailability::Failed || incoming.decodeStatus==PlaybackAvailability::Failed) {
     endAutomix("Automix paused: a deck could not be decoded.");return;
   }
