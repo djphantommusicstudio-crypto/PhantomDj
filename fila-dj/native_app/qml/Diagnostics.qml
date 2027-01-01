@@ -132,6 +132,9 @@ ScrollView {
                 anchors.fill: parent; anchors.margins: 10
                 color: root.tok("textPrimary", "#F1F3F7"); font.family: "monospace"; wrapMode: Text.Wrap
                 text: "Sample Rate: " + root.diag.sampleRate + " Hz  |  Buffer: " + root.diag.bufferSize + " frames" +
+                      "\nDevice output: " + (root.diag.outputSampleRate || 0) + " Hz  |  " + (root.diag.outputBufferFrames || 0) + " frames (" + Number(root.diag.outputBufferMs || 0).toFixed(1) + " ms)" +
+                      "\nRefill delays: " + (root.diag.lateRefills || 0) + "  |  Max gap: " + (Number(root.diag.maxRefillGapMicros || 0)/1000).toFixed(1) + " ms" +
+                      "  |  Sink underruns: " + (root.diag.sinkUnderruns || 0) +
                       "\nBlock Budget: " + Number(root.diag.estimatedLatencyMs).toFixed(2) + " ms  |  Last Process: " + Number(root.diag.lastProcessMs).toFixed(3) + " ms" +
                       "\nDSP CPU Load: " + Number(root.diag.dspLoadPercent).toFixed(2) + "%  |  Peak Block: " + Number(root.diag.peakProcessMs).toFixed(3) + " ms" +
                       "\nLate callbacks: " + root.diag.callbackMisses + "  |  Skipped for edits: " + root.diag.editConflicts +

@@ -23,6 +23,14 @@ inline int outputTransportFrames(int requestedEngineFrames,int deviceRate,bool a
   return static_cast<int>((static_cast<long long>(engineFrames)*std::clamp(deviceRate,8000,384000)+47999)/48000);
 }
 
+// Qt 6.8 WASAPI pulls on a timer and requests only the amount the source
+// advertises. Reserve at least ~21 ms of transport headroom, independently
+// of the bounded DSP block. Android and other platforms retain their policy.
+inline int windowsOutputTransportFrames(int requestedEngineFrames,int deviceRate) noexcept {
+  const int engineFrames=std::clamp(requestedEngineFrames,1024,2048);
+  return static_cast<int>((static_cast<long long>(engineFrames)*std::clamp(deviceRate,8000,384000)+47999)/48000);
+}
+
 enum class MobileOutputKind { Earpiece, Speaker, External, Other };
 
 inline MobileOutputKind mobileOutputKind(std::string description) {

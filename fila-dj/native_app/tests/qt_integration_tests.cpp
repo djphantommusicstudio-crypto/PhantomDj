@@ -485,9 +485,55 @@ private slots:
       QVERIFY(std::abs(positiveCrossings-997)<3);
       QCOMPARE(io.editConflicts.load(),quint64(0));
       io.stopStream();
-      // Original Windows single-block pull policy remains the same.
+      // Legacy non-transport mode still returns one bounded DSP block.
       io.startStream(256,2,48000,DevicePcm::Int16);
       QCOMPARE(io.read(1024*4).size(),256*4);
+    }
+  }
+
+  void testWindowsTransportFillsAvailableWasapiFrames() {
+    using namespace djfila;
+    QCOMPARE(windowsOutputTransportFrames(128,48000),1024);
+    QCOMPARE(windowsOutputTransportFrames(256,48000),1024);
+    QCOMPARE(windowsOutputTransportFrames(256,44100),941);
+    QCOMPARE(windowsOutputTransportFrames(2048,48000),2048);
+    for (const int rate : {44100,48000}) for (const int selected : {256,2048}) {
+      auto engine=std::make_unique<AudioEngine>();
+      engine->prepare(48000,AudioOutputAdapter::kMaxBlock);
+      std::vector<float> tone(65000),zero(tone.size(),0.f);
+      for(size_t i=0;i<tone.size();++i)
+        tone[i]=0.15f*std::sin(6.283185307179586*997*i/48000.0);
+      engine->loadDeckBuffer(0,tone,zero,120);
+      engine->deck(0).playing=true;
+      EngineAudioIoDevice io(engine.get(),nullptr,nullptr);
+      const int packet=windowsOutputTransportFrames(selected,rate);
+      io.startStream(selected,2,rate,DevicePcm::Int16,packet);
+      QCOMPARE(io.bytesAvailable(),qint64(packet)*4);
+      // Qt 6.8 WASAPI reads min(bytesFree, bytesAvailable) once per timer
+      // cycle. Model variable free buffer space rather than fixed DSP blocks.
+      constexpr int freeFrames[]={2048,333,768,31,1536,4096};
+      int last=0,crossings=0,step=0;
+      for(int produced=0;produced<rate;) {
+        const int free=std::min(freeFrames[step++%6],rate-produced);
+        const qint64 request=std::min(qint64(free)*4,io.bytesAvailable());
+        QCOMPARE(request,qint64(std::min(free,packet))*4);
+        const auto bytes=io.read(request);
+        QCOMPARE(qint64(bytes.size()),request);
+        for(int i=0;i<bytes.size()/4;++i) {
+          qint16 l{},r{};
+          std::memcpy(&l,bytes.constData()+i*4,2);
+          std::memcpy(&r,bytes.constData()+i*4+2,2);
+          QCOMPARE(r,qint16(0));
+          if(last<0 && l>=0) ++crossings;
+          last=l;
+        }
+        produced+=int(bytes.size()/4);
+      }
+      QCOMPARE(io.refillFrames.load(),quint64(rate));
+      QCOMPARE(io.editConflicts.load(),quint64(0));
+      QVERIFY(std::abs(engine->deck(0).playhead-48000.0)<40.0);
+      QVERIFY(std::abs(crossings-997)<3);
+      io.stopStream();
     }
   }
 

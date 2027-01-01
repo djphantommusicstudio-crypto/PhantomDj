@@ -150,17 +150,22 @@ qint64 EngineAudioIoDevice::readData(char* data, qint64 maxlen) {
   // A QIODevice short read is not automatically topped up. Qt Android's
   // OpenSL ES sink enqueues exactly the returned byte count; previously a
   // 1024-frame request received only 256 frames. Fill its requested packet
-  // in bounded DSP sub-blocks via the adapter. Desktop behavior is unchanged.
+  // in bounded DSP sub-blocks via the adapter. Windows WASAPI likewise
+  // needs full refills of its timer-driven transport queue.
   const std::size_t n = std::min(maxFrames,transportFrames_ ? kMaxTransportFrames : std::size_t(blockFrames_));
   const auto bytes = static_cast<qint64>(n*outputAdapter_.frameBytes());
   const auto started=std::chrono::steady_clock::now();
   if (transportFrames_) {
-    // Android's two-packet queue can hide one scheduling delay. Measure the
-    // refill cadence independently of DSP execution time: a slow GUI/OS event
-    // loop will otherwise look like cheap DSP even when the sink starves.
+    // Measure transport cadence independently of DSP execution time:
+    // a slow GUI/OS event loop can starve the sink even with cheap DSP.
     if (lastRefillFrames_) {
       const auto gap=std::chrono::duration_cast<std::chrono::microseconds>(started-lastRefill_).count();
+#ifdef Q_OS_WIN
+      // WASAPI may pull only the newly freed fraction of its output queue.
+      const auto expected=std::max(lastRefillFrames_,std::size_t(transportFrames_))*1000000ULL/outputAdapter_.rate();
+#else
       const auto expected=lastRefillFrames_*1000000ULL/outputAdapter_.rate();
+#endif
       if (gap>0) {
         const auto micros=static_cast<std::uint64_t>(gap);
         if (micros>maxRefillGapMicros.load(std::memory_order_relaxed))
@@ -1410,11 +1415,17 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
   phantomStartupTrace("backend: constructing audio sink");
   audioSink_=std::make_unique<StudioAudioSink>(device,fmt);
   phantomStartupTrace("backend: audio sink constructed");
+#ifdef Q_OS_WIN
+  const auto deviceFrames=windowsOutputTransportFrames(activeBufferSize_,fmt.sampleRate());
+  const bool fullTransport=true;
+#else
   const bool mobile=PlatformAudioSession::isAndroidPlatform();
   const auto deviceFrames=outputTransportFrames(activeBufferSize_,fmt.sampleRate(),mobile);
+  const bool fullTransport=mobile;
+#endif
   audioSink_->setBufferSize(deviceFrames*fmt.bytesPerFrame());
   audioIo_.startStream(activeBufferSize_,channels,fmt.sampleRate(),devicePcm(fmt.sampleFormat()),
-                       mobile ? deviceFrames : 0);
+                       fullTransport ? deviceFrames : 0);
   audioIo_.setSplitCueOutput(splitCue_);
   if (sameRoute) for (int i=0;i<(channels+1)/2;++i) audioIo_.setPair(i,buses[i],levels[i]);
 
@@ -3088,6 +3099,10 @@ QVariantMap StudioBackend::diagnosticsMap() const {
   m[QStringLiteral("outputSampleRate")] = audioSink_ ? audioSink_->format().sampleRate() : 0;
   m[QStringLiteral("outputSampleFormat")] = audioSink_ ? int(audioSink_->format().sampleFormat()) : 0;
   m[QStringLiteral("outputBufferBytes")] = audioSink_ ? audioSink_->bufferSize() : 0;
+  m[QStringLiteral("outputBufferFrames")] = audioSink_ && audioSink_->format().bytesPerFrame()>0
+      ? qlonglong(audioSink_->bufferSize()/audioSink_->format().bytesPerFrame()) : 0LL;
+  m[QStringLiteral("outputBufferMs")] = audioSink_ && audioSink_->format().bytesPerFrame()>0 && audioSink_->format().sampleRate()>0
+      ? 1000.0*audioSink_->bufferSize()/audioSink_->format().bytesPerFrame()/audioSink_->format().sampleRate() : 0.;
   return m;
 }
 
