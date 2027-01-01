@@ -2251,7 +2251,7 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0).value("transportCueHeld").toBool(),1000);
     QTest::touchEvent(window,touch).press(0,point,window);
     QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("transportCueHeld").toBool(),1000);
-    QTouchEvent cancelled(QEvent::TouchCancel,touch,Qt::NoModifier,{});
+    QTouchEvent cancelled(QEvent::TouchCancel,touch,Qt::NoModifier,QList<QEventPoint>{});
     QCoreApplication::sendEvent(window,&cancelled);
     QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0).value("transportCueHeld").toBool(),1000);
     QTest::touchEvent(window,touch).release(0,point,window);
