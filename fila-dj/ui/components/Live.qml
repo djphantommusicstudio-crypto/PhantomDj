@@ -464,6 +464,7 @@ Rectangle {
     }
 
     component Scope: Canvas {
+        id: scope
         required property var dataNow
         required property var mediaNow
         required property int deckId
@@ -473,6 +474,12 @@ Rectangle {
         readonly property real amplitudeDepth: vertical ? width : height
         property int paintCount: 0
         property int paintRequestCount: 0
+        readonly property bool desktopMotionBudget: !liveView.phone && !liveView.touchMixer
+        property string lastRequestedStaticKey: ""
+        property double lastPaintRequestMs: 0
+        property string overviewColumnKey: ""
+        property var overviewColumns: []
+        property int overviewBuildCount: 0
         // Static waveform samples come from deckMedia (updated only on load/analysis),
         // preventing 66 Hz JS string churn on 30 ms transport ticks.
         readonly property string waveSamples: mediaNow ? String((overview && mediaNow.smallWave) || mediaNow.wave || "") : ""
@@ -505,14 +512,44 @@ Rectangle {
                     t.loop, t.start, t.end, String(t.cues || ""), liveView.zoom, overview,
                     vertical, waveFrameCount, logicalWaveBins, Number(mediaNow && mediaNow.mediaRev || 0), liveView.th.activeId].join("|")
         }
+        readonly property string staticRenderKey: {
+            const t = dataNow || ({})
+            return [t.count,t.rate,t.speed,t.bpm,t.beatFrame,t.loop,t.start,t.end,
+                    t.playing,t.scratching,String(t.cues || ""),liveView.zoom,overview,
+                    vertical,waveFrameCount,logicalWaveBins,Number(mediaNow && mediaNow.mediaRev || 0),liveView.th.activeId].join("|")
+        }
+        Timer { id: motionPaintTimer; repeat: false; onTriggered: scope.safeRequestPaint() }
         function safeRequestPaint() {
+            if (motionPaintTimer && motionPaintTimer.running) motionPaintTimer.stop()
             if (liveView.visible && !liveView.coveredByOverlay && visible && available && width >= 1 && height >= 1 && liveView.appForeground) {
+                lastRequestedStaticKey = staticRenderKey
+                lastPaintRequestMs = Date.now()
                 paintRequestCount++
                 requestPaint()
             }
         }
-        onRenderKeyChanged: safeRequestPaint()
-        onWaveSamplesChanged: safeRequestPaint()
+        // The desktop sink and Canvas share a GUI event loop. Coalesce only
+        // routine playing motion; geometry, content and gestures stay immediate.
+        function scheduleMotionPaint() {
+            if (!desktopMotionBudget || overview || !dataNow || !dataNow.playing ||
+                dataNow.scratching || lastRequestedStaticKey !== staticRenderKey) {
+                safeRequestPaint(); return
+            }
+            if (!liveView.visible || liveView.coveredByOverlay || !visible || !available || !liveView.appForeground) return
+            const remaining = 50 - (Date.now() - lastPaintRequestMs)
+            if (remaining <= 0 || remaining > 50) { safeRequestPaint(); return }
+            if (motionPaintTimer && !motionPaintTimer.running) {
+                motionPaintTimer.interval = Math.ceil(remaining)
+                motionPaintTimer.start()
+            }
+        }
+        onRenderKeyChanged: scheduleMotionPaint()
+        onStaticRenderKeyChanged: if (lastRequestedStaticKey !== staticRenderKey) safeRequestPaint()
+        onWaveSamplesChanged: {
+            overviewColumnKey = ""
+            overviewColumns = []
+            safeRequestPaint()
+        }
         onVisibleChanged: if(visible) safeRequestPaint()
         onAvailableChanged: if(available) safeRequestPaint()
         onWidthChanged: safeRequestPaint()
@@ -588,7 +625,23 @@ Rectangle {
             const playX = overview ? px(t.frame) : (len * 0.5)
             const maxBarH = Math.max(2, depth - 4)
             const cols = Math.ceil(len)
+            // The full-track overview's spectral geometry/color never depends
+            // on the playhead. Cache the exact columns, not a lower-res image.
+            const cacheOverview = overview && desktopMotionBudget
+            const colKey = cacheOverview ? [t.count,len,depth,waveFrameCount,logicalWaveBins,
+                Number(mediaNow && mediaNow.mediaRev || 0),th.activeId,palR.join(","),palG.join(","),palB.join(",")].join("|") : ""
+            const cachedOverview = cacheOverview && overviewColumnKey === colKey
+            const cachedColumns = cachedOverview ? overviewColumns : null
+            const newOverview = cacheOverview && !cachedOverview ? new Array(cols) : null
             for(let x = 0; x < cols; x++){
+                if (cachedOverview) {
+                    const col = cachedColumns[x]
+                    if (!col) continue
+                    c.globalAlpha = x < playX ? 0.38 : 0.95
+                    c.fillStyle = col[1]
+                    rect(x,(depth-col[0])*0.5,1,col[0])
+                    continue
+                }
                 const sourceStart = start + x * span / len
                 const sourceEnd = sourceStart + span / len
                 if(sourceStart >= t.count) break
@@ -635,7 +688,9 @@ Rectangle {
                 const h = Math.max(1.5, maxAmp * maxBarH)
                 const past = x < playX
                 c.globalAlpha = overview ? (past ? 0.38 : 0.95) : (past ? 0.76 : 0.98)
-                c.fillStyle = "rgb(" + r + "," + g + "," + bl + ")"
+                const columnColor = "rgb(" + r + "," + g + "," + bl + ")"
+                if (newOverview) newOverview[x] = [h,columnColor]
+                c.fillStyle = columnColor
                 rect(x, (depth - h) * 0.5, 1, h)
                 if(!overview && maxAmp > 0.18){
                     const coreH = Math.max(1, h * (0.32 + 0.18 * (e2 / Math.max(0.01, eSum))))
@@ -643,6 +698,11 @@ Rectangle {
                     c.fillStyle = coreCol
                     rect(x, (depth - coreH) * 0.5, 1, coreH)
                 }
+            }
+            if (newOverview) {
+                overviewColumns = newOverview
+                overviewColumnKey = colKey
+                overviewBuildCount++
             }
             c.globalAlpha = 1.0
 
@@ -742,6 +802,16 @@ Rectangle {
                 anchors.fill: parent
                 property int paintCount: 0
                 property int paintRequestCount: 0
+                property string lastRequestedStaticKey: ""
+                property double lastPaintRequestMs: 0
+                readonly property string staticRenderKey: {
+                    const a = liveView.deckSnapshots[0] || liveView.emptyTrack
+                    const b = liveView.deckSnapshots[1] || liveView.emptyTrack
+                    return [a.count,a.rate,a.speed,a.bpm,a.beatFrame,a.syncState,a.gridConfirmed,a.playing,a.scratching,
+                            b.count,b.rate,b.speed,b.bpm,b.beatFrame,b.syncState,b.gridConfirmed,b.playing,b.scratching,
+                            liveView.zoom,waveArena.vertical,liveView.th.activeId].join("|")
+                }
+                Timer { id: seamMotionTimer; repeat: false; onTriggered: phaseSeam.safeRequestPaint() }
                 readonly property string paintKey: {
                     const a = liveView.deckSnapshots[0] || liveView.emptyTrack
                     const b = liveView.deckSnapshots[1] || liveView.emptyTrack
@@ -763,12 +833,31 @@ Rectangle {
                             liveView.zoom, waveArena.vertical, liveView.th.activeId].join("|")
                 }
                 function safeRequestPaint() {
+                    if (seamMotionTimer && seamMotionTimer.running) seamMotionTimer.stop()
                     if (liveView.visible && !liveView.coveredByOverlay && visible && available && width >= 1 && height >= 1 && liveView.appForeground) {
+                        lastRequestedStaticKey = staticRenderKey
+                        lastPaintRequestMs = Date.now()
                         paintRequestCount++
                         requestPaint()
                     }
                 }
-                onRenderKeyChanged: safeRequestPaint()
+                function scheduleMotionPaint() {
+                    const a = liveView.deckSnapshots[0] || liveView.emptyTrack
+                    const b = liveView.deckSnapshots[1] || liveView.emptyTrack
+                    if (liveView.phone || liveView.touchMixer || (!a.playing && !b.playing) ||
+                        a.scratching || b.scratching || lastRequestedStaticKey !== staticRenderKey) {
+                        safeRequestPaint(); return
+                    }
+                    if (!liveView.visible || liveView.coveredByOverlay || !visible || !available || !liveView.appForeground) return
+                    const remaining = 50 - (Date.now() - lastPaintRequestMs)
+                    if (remaining <= 0 || remaining > 50) { safeRequestPaint(); return }
+                    if (seamMotionTimer && !seamMotionTimer.running) {
+                        seamMotionTimer.interval = Math.ceil(remaining)
+                        seamMotionTimer.start()
+                    }
+                }
+                onRenderKeyChanged: scheduleMotionPaint()
+                onStaticRenderKeyChanged: if (lastRequestedStaticKey !== staticRenderKey) safeRequestPaint()
                 onWidthChanged: safeRequestPaint()
                 onHeightChanged: safeRequestPaint()
                 onVisibleChanged: if(visible) safeRequestPaint()

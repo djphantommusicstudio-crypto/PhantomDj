@@ -3915,13 +3915,28 @@ private slots:
     // Wait for initial render and snapshot settle.
     QTest::qWait(120);
     const bool canvasReady = waveA->property("available").toBool();
+    auto* waveB = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomWaveB"));
+    auto* expanded = window->findChild<QObject*>(QStringLiteral("phantomExpandedPlatter"));
+    QVERIFY(waveB && expanded);
+    if (canvasReady) {
+      QTRY_VERIFY_WITH_TIMEOUT(overview0->property("overviewBuildCount").toInt() > 0, 1000);
+    }
+    const int overviewBuildBefore = overview0->property("overviewBuildCount").toInt();
+    const int waveBReqBefore = waveB->property("paintRequestCount").toInt();
+    const auto aStatic = waveA->property("staticRenderKey").toString();
+    const auto bStatic = waveB->property("staticRenderKey").toString();
+    const auto seamStatic = phaseSeam->property("staticRenderKey").toString();
     const int metaFetchesBefore = live->property("mediaMetaFetchCount").toInt();
     const int waveReqBefore = waveA->property("paintRequestCount").toInt();
     const int seamReqBefore = phaseSeam->property("paintRequestCount").toInt();
     const int overviewReqBefore = overview0->property("paintRequestCount").toInt();
 
-    // Steady dual-deck streaming (330 ms ~= 11 UI ticks): zero metadata/wave refetches!
+    // Steady dual-deck streaming: no static spectral rebuild; limit routine
+    // desktop Canvas motion work while the transport and audio still advance.
+    QElapsedTimer motionWindow;
+    motionWindow.start();
     QTest::qWait(330);
+    const auto motionCap = (motionWindow.elapsed()+49)/50+1;
     const int metaFetchesAfter = live->property("mediaMetaFetchCount").toInt();
     const int waveReqUncovered = waveA->property("paintRequestCount").toInt() - waveReqBefore;
     const int seamReqUncovered = phaseSeam->property("paintRequestCount").toInt() - seamReqBefore;
@@ -3931,12 +3946,44 @@ private slots:
     if (canvasReady) {
       QVERIFY(waveReqUncovered > 0);
       QVERIFY(seamReqUncovered > 0);
+      QCOMPARE(overview0->property("overviewBuildCount").toInt(),overviewBuildBefore);
+      if (aStatic==waveA->property("staticRenderKey").toString()) QVERIFY(waveReqUncovered<=motionCap);
+      if (bStatic==waveB->property("staticRenderKey").toString())
+        QVERIFY(waveB->property("paintRequestCount").toInt()-waveBReqBefore<=motionCap);
+      if (seamStatic==phaseSeam->property("staticRenderKey").toString()) QVERIFY(seamReqUncovered<=motionCap);
     }
+    qInfo() << "[WINDOWS-WAVE] motion request cap" << motionCap
+            << "overview spectral rebuild delta" << overview0->property("overviewBuildCount").toInt()-overviewBuildBefore;
     qInfo() << "[PERF-METRIC] Steady 330ms dual-deck playback: canvasReady =" << canvasReady
             << "mediaMetaFetchDelta =" << (metaFetchesAfter - metaFetchesBefore)
             << "waveAReqDelta =" << waveReqUncovered
             << "overview0ReqDelta =" << overviewReqUncovered
             << "seamReqDelta =" << seamReqUncovered;
+
+    // Reproduce the reported physical Windows big-platter -> main view switch.
+    QVERIFY(live->setProperty("big",1));
+    QVERIFY(QMetaObject::invokeMethod(expanded,"open"));
+    QTRY_VERIFY_WITH_TIMEOUT(live->property("coveredByOverlay").toBool(),1000);
+    const auto aFrameBefore=studio.deckTransportState(0).value("frame").toLongLong();
+    const auto bFrameBefore=studio.deckTransportState(1).value("frame").toLongLong();
+    const std::array<QQuickItem*,4> hiddenScopes={waveA,waveB,phaseSeam,overview0};
+    std::array<int,4> hiddenRequests{},hiddenPaints{};
+    for(size_t i=0;i<hiddenScopes.size();++i) {
+      hiddenRequests[i]=hiddenScopes[i]->property("paintRequestCount").toInt();
+      hiddenPaints[i]=hiddenScopes[i]->property("paintCount").toInt();
+    }
+    QTest::qWait(180);
+    for(size_t i=0;i<hiddenScopes.size();++i) {
+      QCOMPARE(hiddenScopes[i]->property("paintRequestCount").toInt(),hiddenRequests[i]);
+      QCOMPARE(hiddenScopes[i]->property("paintCount").toInt(),hiddenPaints[i]);
+    }
+    QVERIFY(studio.deckTransportState(0).value("playing").toBool());
+    QVERIFY(studio.deckTransportState(1).value("playing").toBool());
+    QVERIFY(studio.deckTransportState(0).value("frame").toLongLong()>aFrameBefore);
+    QVERIFY(studio.deckTransportState(1).value("frame").toLongLong()>bFrameBefore);
+    QVERIFY(QMetaObject::invokeMethod(expanded,"close"));
+    QTRY_VERIFY_WITH_TIMEOUT(!live->property("coveredByOverlay").toBool(),1000);
+    if(canvasReady) QTRY_VERIFY_WITH_TIMEOUT(waveA->property("paintRequestCount").toInt()>hiddenRequests[0],1000);
 
     // 2. D-PERF2: Overlay Canvas paint guard (Settings modal from AppRoot & Live library popup).
     QVERIFY(QMetaObject::invokeMethod(settingsDialog, "open"));
