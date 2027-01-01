@@ -50,6 +50,7 @@ void AudioEngine::prepare(double sampleRate, std::size_t maxBlockSize) {
     decks_[i].keyShifter.reset();
     decks_[i].echo.prepare(sampleRate_);
     decks_[i].padEcho.prepare(sampleRate_);
+    decks_[i].cancelBackJump();decks_[i].backJumpGain=1.f;++decks_[i].transportRevision;
     setDeckEq(i, 0.0f, 0.0f, 0.0f, false);
     setDeckFilter(i, 0.0f);
   }
@@ -97,7 +98,7 @@ void AudioEngine::loadDeckBuffer(std::size_t deckIdx, const std::vector<float>& 
   // audition forward into the newly installed source.
   if (d.transportCueHeld) d.playing=false;
   d.transportCueFrame=0.0;
-  ++d.transportCueEpoch;
+  ++d.transportCueEpoch;++d.transportRevision;d.cancelBackJump();d.backJumpGain=1.f;d.backJumpResult=0;
   d.transportCueDown=false; d.transportCueHeld=false;
   d.stream = nullptr;
   d.decodeStatus.store(PlaybackAvailability::Ready);
@@ -110,6 +111,23 @@ void AudioEngine::loadDeckBuffer(std::size_t deckIdx, const std::vector<float>& 
   d.loopEnabled = false;
   d.keyShifter.reset();
   d.echo.reset();d.padEcho.reset();
+}
+
+// Shared source-frame seek semantics. Ordinary transport keeps its existing
+// clamp, decoder retry and pitch/echo discontinuity handling.
+void AudioEngine::seekDeckFrame(DeckState& d,double frame) noexcept {
+  d.playhead=std::clamp(frame,0.,double(d.frames()?d.frames()-1:0));
+  d.starvedFrames=0;
+  if(d.stream && d.decodeStatus.load()==PlaybackAvailability::Failed)d.stream->retry();
+  d.decodeStatus.store(PlaybackAvailability::Ready,std::memory_order_relaxed);
+  if(d.keyLock)d.keyShifter.reset();
+  d.echo.reset();
+}
+bool AudioEngine::backJumpDestinationReady(const DeckState& d,double target) noexcept {
+  if(!std::isfinite(target)||target<0.||!d.frames()||target>=double(d.frames()-1))return false;
+  if(!d.stream)return true;
+  const auto frame=std::size_t(target);
+  return d.stream->cachedForSeek(frame);
 }
 
 void AudioEngine::setDeckEq(std::size_t idx, float lowDb, float midDb, float highDb, bool isolator) {
@@ -159,7 +177,7 @@ void AudioEngine::setDeckLoop(std::size_t idx, double startSample, double endSam
 
 void AudioEngine::setDeckScratch(std::size_t idx, bool active, float velocity) {
   auto& d = decks_.at(idx);
-  if (active!=d.scratching){d.echo.reset();d.padEcho.reset();}
+  if (active!=d.scratching){d.echo.reset();d.padEcho.reset();d.cancelBackJump();++d.transportRevision;}
   if (active && !d.scratching) {
     d.slipHead = d.playhead;
   } else if (!active && d.scratching && d.slipMode) {
@@ -436,9 +454,9 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
   auto& d = decks_[idx];
   const std::size_t len = d.frames();
   const auto resetGeneration=echoResetGeneration_.load(std::memory_order_acquire);
-  if(d.echoResetGeneration!=resetGeneration){d.echoResetGeneration=resetGeneration;d.echo.reset();d.padEcho.reset();}
+  if(d.echoResetGeneration!=resetGeneration){d.echoResetGeneration=resetGeneration;d.echo.reset();d.padEcho.reset();d.cancelBackJump();++d.transportRevision;}
   if (!len || (!d.playing && !d.scratching)) {
-    d.echo.reset();d.padEcho.reset();
+    d.echo.reset();d.padEcho.reset();d.cancelBackJump();d.backJumpGain=1.f;
     d.starvedFrames=0;
     if (!len && d.playing) { d.playing=false; d.scratching=false; d.decodeStatus.store(PlaybackAvailability::EndOfStream); }
     if (d.transportCueHeld && !d.playing) {
@@ -484,7 +502,7 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
     float sL, sR;
     if (d.stream) {
       if (!d.stream->sample(i0, frac, sL, sR)) {
-        d.echo.reset();d.padEcho.reset();
+        d.echo.reset();d.padEcho.reset();d.cancelBackJump();
         if(transitionStatus_==DeckTransitionStatus::Running && idx==std::size_t(transitionOutgoing_^1))
           transitionRecoveryRemaining_=64;
         auto availability=d.stream->availability(i0);
@@ -563,6 +581,26 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
       sL+=beatL-echoDryL;sR+=beatR-echoDryR;
     } else d.padEcho.reset();
 
+    // A one-shot Back2b fades both audible and PFL paths down before
+    // relocating. Ordinary seeks are unchanged when this gain is unity.
+    if(d.backJumpPending && (safeMode_.load(std::memory_order_relaxed) ||
+        echoResetGeneration_.load(std::memory_order_acquire)!=d.echoResetGeneration ||
+        !d.playing || d.scratching || d.reverse || d.slipMode || d.loopEnabled ||
+        d.transportCueDown || d.transportCueHeld || d.cuePreviewOnly ||
+        transitionStatus_==DeckTransitionStatus::Running))d.cancelBackJump();
+    if(d.backJumpPending || d.backJumpGain<1.f){
+      const float jumpStep=float(1./std::max(1.,sampleRate_*.012));
+      d.backJumpGain=std::clamp(d.backJumpGain+(d.backJumpPending?-jumpStep:jumpStep),0.f,1.f);
+      sL*=d.backJumpGain;sR*=d.backJumpGain;
+      if(d.backJumpPending && d.backJumpGain<=0.f){
+        const double target=d.playhead-d.backJumpDistance;
+        d.backJumpPending=false;
+        if(backJumpDestinationReady(d,target)){
+          seekDeckFrame(d,target);d.padEcho.reset();++d.transportRevision;++d.backJumpSerial;d.backJumpResult=2;
+        } else d.backJumpResult=4; // Leave old transport untouched, fade back in.
+      }
+    }
+
     // True Pre-Fader Listen (PFL) & hard master-isolated transition preview.
     if (d.pfl || d.cuePreviewOnly) {
       pflL[i] += sL;
@@ -590,7 +628,7 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
     d.playhead=std::clamp(d.transportCueFrame,0.,double(len?len-1:0));
     if (d.keyLock) d.keyShifter.reset();
   }
-  if(!d.playing && !d.scratching){d.echo.reset();d.padEcho.reset();}
+  if(!d.playing && !d.scratching){d.echo.reset();d.padEcho.reset();d.cancelBackJump();d.backJumpGain=1.f;}
   d.peakMeter = pk;
 }
 

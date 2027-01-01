@@ -593,7 +593,7 @@ void StudioBackend::stopOutput(const QString& reason) {
     auto& d=engine_.deck(i);
     d.playing=false;
     d.transportCueDown=false;d.transportCueHeld=false;
-    d.echo.reset();d.padEcho.reset();
+    d.echo.reset();d.padEcho.reset();d.cancelBackJump();d.backJumpGain=1.f;++d.transportRevision;
     engine_.setDeckScratch(i,false,0.f);
   }
   if (recorder_.active()) stopMultitrackRecording();
@@ -1747,6 +1747,9 @@ QVariantMap StudioBackend::state(int deckIdx) const {
   m[QStringLiteral("automix")] = automix_;
   m[QStringLiteral("fxSlot")] = d.fxSlot;
   m[QStringLiteral("fxPendingSlot")] = d.fxPendingSlot;
+  m[QStringLiteral("backJumpPending")]=d.backJumpPending;
+  m[QStringLiteral("backJumpSerial")]=d.backJumpSerial;
+  m[QStringLiteral("backJumpResult")]=d.backJumpResult;
   const auto fxDiagnostics=audioIo_.engineSnapshot().diagnostics;
   const bool fxStart=knownBpm && std::isfinite(d.rate) && d.rate>=.5f && d.rate<=2.f && d.playing && d.decodeStatus==PlaybackAvailability::Ready &&
       !d.cuePreviewOnly && !d.transportCueDown && !d.transportCueHeld &&
@@ -1759,6 +1762,8 @@ QVariantMap StudioBackend::state(int deckIdx) const {
   m[QStringLiteral("padFxStart")]=fxStart;
   constexpr const char* fxKeys[]={"padFxHalf","padFxWhole","padFxDub","padFxLp","padFxHp"};
   for(int slot=0;slot<5;++slot)m[QString::fromLatin1(fxKeys[slot])]=fxStart && BeatPadEcho::framesFor(slot,meta.smart.bpm,d.rate,fxDiagnostics.sampleRate)>0;
+  const auto backDistance=AudioEngine::backJumpFrames(meta.smart.bpm);
+  m[QStringLiteral("padFxBack")]=fxStart && !d.backJumpPending && backDistance>0. && d.playhead>=backDistance;
 
   int cueMask = 0;
   QVariantList cueList;
@@ -1829,6 +1834,9 @@ QVariantMap StudioBackend::deckTransportState(int deckIdx) const {
   m[QStringLiteral("automix")] = automix_;
   m[QStringLiteral("fxSlot")] = d.fxSlot;
   m[QStringLiteral("fxPendingSlot")] = d.fxPendingSlot;
+  m[QStringLiteral("backJumpPending")]=d.backJumpPending;
+  m[QStringLiteral("backJumpSerial")]=d.backJumpSerial;
+  m[QStringLiteral("backJumpResult")]=d.backJumpResult;
   const auto fxDiagnostics=audioIo_.engineSnapshot().diagnostics;
   const bool fxStart=knownBpm && std::isfinite(d.rate) && d.rate>=.5f && d.rate<=2.f && d.playing && d.decodeStatus==PlaybackAvailability::Ready &&
       !d.cuePreviewOnly && !d.transportCueDown && !d.transportCueHeld &&
@@ -1841,6 +1849,8 @@ QVariantMap StudioBackend::deckTransportState(int deckIdx) const {
   m[QStringLiteral("padFxStart")]=fxStart;
   constexpr const char* fxKeys[]={"padFxHalf","padFxWhole","padFxDub","padFxLp","padFxHp"};
   for(int slot=0;slot<5;++slot)m[QString::fromLatin1(fxKeys[slot])]=fxStart && BeatPadEcho::framesFor(slot,meta.smart.bpm,d.rate,fxDiagnostics.sampleRate)>0;
+  const auto backDistance=AudioEngine::backJumpFrames(meta.smart.bpm);
+  m[QStringLiteral("padFxBack")]=fxStart && !d.backJumpPending && backDistance>0. && d.playhead>=backDistance;
 
   int cueMask = 0;
   QVariantList cueList;
@@ -1890,12 +1900,18 @@ void StudioBackend::perform(const QVariantMap& cmd) {
     if(linkClientRequested_ || link_.status().value("role")==QLatin1String("client"))return;
     bool idOk=false,slotOk=false;
     const int id=cmd.value("id").toInt(&idOk),k=cmd.value("k").toInt(&slotOk);
-    if(!idOk||!slotOk||id<0||id>=4||((k<0||k>4)&&k!=7))return;
+    if(!idOk||!slotOk||id<0||id>=4||((k<0||k>4)&&k!=6&&k!=7))return;
     const auto d=deckSnapshot(id);
     if(k==7){submitControl({AudioControlOp::PadFx,id,7.,double(d.transportCueEpoch)});emit changed();return;}
     const auto state=deckTransportState(id);
     if(!state.value("padFxStart").toBool())return;
     const double bpm=deckMeta_[id].smart.bpm;
+    if(k==6) {
+      if(!state.value("padFxBack").toBool())return;
+      AudioControlCommand jump{AudioControlOp::PadFx,id,6.,double(d.transportCueEpoch),bpm,double(d.rate),true};
+      jump.transportRevision=d.transportRevision;
+      submitControl(jump);emit changed();return;
+    }
     if(!BeatPadEcho::framesFor(k,bpm,d.rate,audioIo_.engineSnapshot().diagnostics.sampleRate)) {
       emit problem(QStringLiteral("Pad effect duration outside its supported range at this tempo."));return;
     }

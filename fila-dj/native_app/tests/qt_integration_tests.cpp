@@ -2337,8 +2337,8 @@ private slots:
     for(int i=0;i<3;++i){QVERIFY(click(mode));QTest::qWait(20);}
     auto* half=item("phantomDeck0FxPad0");auto* whole=item("phantomDeck0FxPad1");
     auto* dub=item("phantomDeck0FxPad2");auto* lp=item("phantomDeck0FxPad3");auto* hp=item("phantomDeck0FxPad4");
-    auto* unsupported=item("phantomDeck0FxPad5");auto* off=item("phantomDeck0FxPad7");
-    QVERIFY(half&&whole&&dub&&lp&&hp&&unsupported&&off);QVERIFY(!unsupported->isEnabled());
+    auto* unsupported=item("phantomDeck0FxPad5");auto* back=item("phantomDeck0FxPad6");auto* off=item("phantomDeck0FxPad7");
+    QVERIFY(half&&whole&&dub&&lp&&hp&&unsupported&&back&&off);QVERIFY(!unsupported->isEnabled()&&!back->isEnabled());
     QVERIFY(click(half));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),0,1000);
     QVERIFY(click(whole));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),1,1000);
     const auto manualFilter=studio.state(0).value("filter").toDouble();
@@ -2368,7 +2368,70 @@ private slots:
       QCOMPARE(studio.state(0).value("filter").toDouble(),manualFilter);
       QVERIFY(touchPad(off));QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("fxSlot").toInt(),-1,1000);
     }
+    auto& io=studio.audioIo();io.startStream(256,2);io.setRealtimeActive(true);
+    QByteArray packet(256*2*sizeof(float),0);
+    auto pull=[&](){return io.pullTransport(packet.data(),packet.size())==qint64(packet.size());};
+    auto serial=studio.state(0).value("backJumpSerial").toUInt();
+    for(const QSize& size:{QSize(1280,800),QSize(390,844),QSize(844,390)}){
+      window->resize(size);live->setProperty("touchMixer",size.width()<1000);QTest::qWait(150);
+      studio.perform({{"id",0},{"op","seek"},{"value",.7}});
+      QVERIFY(pull());QTRY_VERIFY_WITH_TIMEOUT(back->isEnabled(),1000);
+      const double before=studio.state(0).value("frame").toDouble();
+      if(size.width()>=1000)QVERIFY(click(back));
+      else {
+        auto point=back->mapToScene(back->boundingRect().center()).toPoint();
+        QVERIFY(QRect(QPoint(),window->size()).contains(point));
+        QTest::touchEvent(window,touch).press(0,point,window);QTest::touchEvent(window,touch).release(0,point,window);
+      }
+      for(int i=0;i<8;++i)QVERIFY(pull());
+      ++serial;QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("backJumpSerial").toUInt(),serial,1000);
+      QVERIFY(!studio.state(0).value("backJumpPending").toBool());
+      QCOMPARE(studio.state(0).value("fxSlot").toInt(),-1);
+      const double after=studio.state(0).value("frame").toDouble();
+      QVERIFY(std::abs(after-(before+2048.-48000.*120./studio.state(0).value("bpm").toDouble()))<2.);
+    }
+    io.setRealtimeActive(false);io.stopStream();
     QVERIFY2(warnings.isEmpty(),"Beat Pad FX introduced QML warnings");
+  }
+
+  void testBack2bMediaCacheReadinessAndRefusal() {
+    using namespace djfila;
+    Media source(QStringLiteral("synthetic-cache"));
+    source.length.store(Media::chunk*4);
+    const auto initial=Media::chunk*2+20000;
+    const auto target=initial-48000;
+    source.requested.store(2);
+    source.slots_[2].index=2;source.slots_[1].index=1;
+    std::fill(source.slots_[2].pcm.begin(),source.slots_[2].pcm.end(),.12f);
+    std::fill(source.slots_[1].pcm.begin(),source.slots_[1].pcm.end(),-.12f);
+    QVERIFY(source.cachedForSeek(target));
+    QCOMPARE(source.availability(target),PlaybackAvailability::Buffering);
+    QCOMPARE(source.requested.load(),std::size_t(2));
+    source.slots_[1].busy.test_and_set();QVERIFY(!source.cachedForSeek(target));source.slots_[1].busy.clear();
+    QCOMPARE(source.requested.load(),std::size_t(2));
+    auto owner=std::make_unique<AudioEngine>();auto& engine=*owner;engine.prepare(48000,256);
+    auto& deck=engine.deck(0);deck.stream=&source;deck.playhead=double(initial);deck.playing=true;deck.bpm=120.f;
+    RealtimeControlPlane plane;
+    auto request=[&]{
+      AudioControlCommand ask{AudioControlOp::PadFx,0,6.,double(deck.transportCueEpoch),120.,1.,true};
+      ask.transportRevision=deck.transportRevision;return plane.submit(ask);
+    };
+    auto render=[&]{
+      float l[256]{},r[256]{};EngineOutputs out{};out.masterL=l;out.masterR=r;
+      engine.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+    };
+    QVERIFY(request());plane.drain(engine);QVERIFY(deck.backJumpPending);
+    QCOMPARE(source.requested.load(),std::size_t(2));
+    // The destination was cached at admission, but is evicted before seek.
+    source.slots_[1].index=SIZE_MAX;
+    for(int i=0;i<8;++i)render();
+    QCOMPARE(deck.playhead,double(initial+2048));QCOMPARE(deck.backJumpResult,4);
+    QCOMPARE(deck.backJumpSerial,std::uint32_t(0));QCOMPARE(source.requested.load(),std::size_t(2));
+    source.slots_[1].index=1;
+    QVERIFY(request());plane.drain(engine);QVERIFY(deck.backJumpPending);
+    for(int i=0;i<8;++i)render();
+    QCOMPARE(deck.playhead,double(initial+4096-48000));QCOMPARE(deck.backJumpResult,2);
+    QCOMPARE(deck.backJumpSerial,std::uint32_t(1));QCOMPARE(source.requested.load(),std::size_t(1));
   }
 
   void testLocalTransportCueButtonAndLifecycle() {

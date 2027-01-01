@@ -1807,7 +1807,77 @@ void testBeatPadEchoPrimitive() {
   std::cout<<"[PAD FX PHASE 2] dub timing, four-beat filter sweeps, parallel isolation, stale-grid refusal and manual mixer preservation passed\n";
   std::cout<<"[PAD FX] variable half/one-beat echo timing, bounded delay, independent send and admission passed\n";
 }
+void testBackTwoBeatPad() {
+  for(bool keyLock:{false,true}){
+    auto store=std::make_unique<AudioEngine>();auto& e=*store;
+    e.prepare(48000,256);HardwareCapabilities caps;caps.physicalOutputChannels=4;e.setHardwareCapabilities(caps);
+    e.setCrossfader(0.,CrossfaderCurve::Linear);e.setSplitCue(false,0.);
+    std::vector<float> input(240000,.12f),silence(240000);
+    std::fill(input.begin()+100000,input.end(),-.12f);
+    e.loadDeckBuffer(0,input,silence,123.f);auto& d=e.deck(0);
+    d.pfl=true;d.trim.reset(1.f);d.volume.reset(1.f);
+    RealtimeControlPlane p;
+    auto c=[&](AudioControlCommand v){assert(p.submit(v));p.drain(e);};
+    c({AudioControlOp::Rate,0,1.25});c({AudioControlOp::Filter,0,-.1});c({AudioControlOp::Echo,0,.3});
+    c({AudioControlOp::KeyLock,0,0,0,0,0,keyLock});c({AudioControlOp::Play,0,0,0,0,0,true});
+    auto request=[&](bool known=true){
+      AudioControlCommand v{AudioControlOp::PadFx,0,6.,double(d.transportCueEpoch),123.,1.25,known};
+      v.transportRevision=d.transportRevision;return v;
+    };
+    const double dist=48000.*120./123.;
+    c(request());assert(!d.backJumpPending&&d.backJumpResult==4);
+    c({AudioControlOp::SeekFrame,0,110000.});
+    auto old=request();c({AudioControlOp::SeekFrame,0,120000.});c(old);assert(!d.backJumpPending);
+    auto stale=request();stale.b+=1.;c(stale);assert(!d.backJumpPending);
+    stale=request();stale.c+=1.;c(stale);assert(!d.backJumpPending);
+    stale=request();stale.d+=.1;c(stale);assert(!d.backJumpPending);
+    c(request(false));assert(!d.backJumpPending);
+    float hPrev=0.,mPrev=0.,peakStep=0.;
+    auto render=[&](bool measure){
+      float l[256]{},r[256]{},h[256]{},q[256]{};EngineOutputs o{};o.masterL=l;o.masterR=r;o.headphoneL=h;o.headphoneR=q;
+      e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,o,256);
+      for(int k=0;k<256;++k){assert(std::isfinite(h[k])&&std::isfinite(l[k])&&std::abs(q[k])<.001f&&std::abs(r[k])<.001f);
+        if(measure)peakStep=std::max({peakStep,std::abs(h[k]-hPrev),std::abs(l[k]-mPrev)});
+        hPrev=h[k];mPrev=l[k];}
+    };
+    for(int i=0;i<20;++i)render(false);
+    const double before=d.playhead;const auto serial=d.backJumpSerial;
+    c(request());c(request());assert(d.backJumpPending&&d.backJumpSerial==serial);
+    for(int i=0;i<8;++i)render(true);
+    assert(!d.backJumpPending&&d.backJumpSerial==serial+1&&d.backJumpResult==2);
+    assert(std::abs(d.playhead-(before+2048.*1.25-dist))<.00001);
+    assert(d.rate==1.25f&&d.filterPos==-.1f&&d.fxSend==.3f&&d.padEcho.slot()==-1);
+    assert(peakStep<.05f);
+    c({AudioControlOp::SeekFrame,0,120000.});c(request());render(false);
+    c({AudioControlOp::SeekFrame,0,130000.});assert(!d.backJumpPending);
+    for(int i=0;i<8;++i)render(false);
+    assert(d.backJumpSerial==serial+1&&std::abs(d.playhead-(130000.+2048.*1.25))<.00001);
+    c(request());assert(d.backJumpPending);e.setSafeMode(true);e.setSafeMode(false);
+    render(false);assert(!d.backJumpPending&&d.backJumpSerial==serial+1);
+  }
+  struct Source final:PlaybackSource {
+    bool destinationReady{true};
+    std::size_t frames() const noexcept override{return 260000;}
+    PlaybackAvailability availability(std::size_t f) const noexcept override {
+      return f<100000&&!destinationReady?PlaybackAvailability::Buffering:PlaybackAvailability::Ready;
+    }
+    bool sample(std::size_t f,float,float& l,float& r) noexcept override{
+      if(availability(f)!=PlaybackAvailability::Ready)return false;l=.1f;r=-.1f;return true;
+    }
+  } source;
+  auto store=std::make_unique<AudioEngine>();auto& e=*store;e.prepare(48000,256);auto& d=e.deck(0);
+  d.stream=&source;d.bpm=120.f;d.playhead=130000.;d.playing=true;
+  RealtimeControlPlane p;
+  AudioControlCommand req{AudioControlOp::PadFx,0,6.,double(d.transportCueEpoch),120.,1.,true};req.transportRevision=d.transportRevision;
+  assert(p.submit(req));p.drain(e);assert(d.backJumpPending);
+  source.destinationReady=false;
+  for(int i=0;i<8;++i){float l[256]{},r[256]{},h[256]{},q[256]{};EngineOutputs o{};o.masterL=l;o.masterR=r;o.headphoneL=h;o.headphoneR=q;
+    e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,o,256);}
+  assert(!d.backJumpPending&&d.backJumpResult==4&&d.backJumpSerial==0&&d.playhead==132048.&&d.backJumpGain==1.f);
+  std::cout<<"[BACK 2B] exact fractional two-beat movement, PFL/master fade, stale-command rejection and streaming refusal passed\\n";
+}
 int main(int argc,char** argv) {
+  testBackTwoBeatPad();
   testBeatPadEchoPrimitive();
   testDeckEchoSignalAndIsolation();
   testTransportCueMomentary();

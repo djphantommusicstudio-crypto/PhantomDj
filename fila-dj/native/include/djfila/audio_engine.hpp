@@ -53,6 +53,12 @@ struct PlaybackSource {
   virtual std::size_t frames() const noexcept = 0;
   virtual bool sample(std::size_t frame, float fraction, float& left, float& right) noexcept = 0;
   virtual PlaybackAvailability availability(std::size_t) const noexcept { return PlaybackAvailability::Buffering; }
+  // Optional render-safe, non-requesting seek admission. Default for simple
+  // in-memory/test sources checks their reported frame availability.
+  virtual bool cachedForSeek(std::size_t frame) noexcept {
+    return availability(frame)==PlaybackAvailability::Ready &&
+           availability(frame+1)==PlaybackAvailability::Ready;
+  }
   virtual void retry() noexcept {}
 };
 
@@ -199,6 +205,14 @@ struct DeckState {
   // Independent transport cue, owned by the render thread (not Hot Cue 1).
   double transportCueFrame{0.0};
   std::uint32_t transportCueEpoch{0};
+  // Render-owned discontinuity revision and one-shot Back2b state.
+  std::uint32_t transportRevision{},backJumpSerial{};
+  bool backJumpPending{};
+  double backJumpDistance{};
+  float backJumpGain{1.f};
+  int backJumpResult{}; // 0 idle, 1 pending, 2 done, 3 canceled, 4 refused
+  void cancelBackJump() noexcept {if(backJumpPending){backJumpPending=false;backJumpResult=3;}}
+
   bool transportCueDown{false}, transportCueHeld{false};
   bool isolatorMode{false};
   bool loopEnabled{false};
@@ -322,6 +336,11 @@ public:
   void syncDeckBpm(std::size_t targetIdx, std::size_t sourceIdx);
   void setDeckLoop(std::size_t idx, double startSample, double endSample, bool enabled);
   void setDeckScratch(std::size_t idx, bool active, float velocity);
+  static void seekDeckFrame(DeckState& d,double frame) noexcept;
+  static bool backJumpDestinationReady(const DeckState& d,double target) noexcept;
+  static double backJumpFrames(double bpm) noexcept {
+    return std::isfinite(bpm)&&bpm>=40.&&bpm<=260.?48000.*120./bpm:0.;
+  }
 
   // Master & Crossfader API
   void setCrossfader(float pos01, CrossfaderCurve curve);

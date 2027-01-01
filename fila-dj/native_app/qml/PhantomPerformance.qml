@@ -255,7 +255,7 @@ Item {
         readonly property var padModeNames: ["CUES", "LOOPS", "FX", "SMPL", "STEMS (N/A)"]
         readonly property var loopSizes: [1, 2, 4, 8, 16, 32, 0.5, 0.25]
         readonly property var samplerNames: ["Air Horn", "Sub Drop", "Siren", "Riser", "Scratch", "Clap", "Kick", "Hi-Hat"]
-        readonly property var fxNames: ["Echo 1/2", "Echo 1", "Dub 3/4", "LP Sweep", "HP Sweep", "Slip N/A", "Reverse N/A", "FX Off"]
+        readonly property var fxNames: ["Echo 1/2", "Echo 1", "Dub 3/4", "LP Sweep", "HP Sweep", "Slip N/A", "Back 2b", "FX Off"]
 
         color: "#111422"
         radius: 10
@@ -487,18 +487,18 @@ Item {
                         Layout.minimumWidth: 0
                         implicitHeight: pane.compact ? 30 : 34
                         readonly property bool fxLit: pane.padMode === 2 && index < 5 && pane.info && pane.info.fxSlot === index
-                        readonly property bool fxQueued: pane.padMode === 2 && index < 5 && pane.info && pane.info.fxPendingSlot === index
-                        ToolTip.visible: hovered && pane.padMode === 2 && index < 5
-                        ToolTip.text: index === 2 ? "3/4 beat filtered delay" :
+                        readonly property bool fxQueued: pane.padMode === 2 && pane.info && ((index < 5 && pane.info.fxPendingSlot === index) || (index === 6 && !!pane.info.backJumpPending))
+                        ToolTip.visible: hovered && pane.padMode === 2 && (index < 5 || index === 6)
+                        ToolTip.text: index === 6 ? (pane.info && pane.info.backJumpResult === 4 ? "Jump unavailable; retry when earlier audio is cached" : "Jump back two beats (known tempo and enough history)") : index === 2 ? "3/4 beat filtered delay" :
                             (index === 3 || index === 4 ? "Four-beat sweep; holds until FX Off" : "Beat-based delay")
-                        enabled: pane.padMode !== 2 || (studio.linkState().role !== "client" && (index === 7 || (index < 5 && pane.info && !!pane.info[["padFxHalf","padFxWhole","padFxDub","padFxLp","padFxHp"][index]] && !studio.controlsLocked && !studio.safeMode)))
+                        enabled: pane.padMode !== 2 || (studio.linkState().role !== "client" && (index === 7 || ((index < 5 || index === 6) && pane.info && (index === 6 ? !!pane.info.padFxBack : !!pane.info[["padFxHalf","padFxWhole","padFxDub","padFxLp","padFxHp"][index]]) && !studio.controlsLocked && !studio.safeMode)))
                         readonly property bool isSavedCue: pane.padMode === 0 && !!(pane.info && (pane.info.cueMask & (1 << index)))
                         readonly property bool hasSuggestedCue: pane.padMode === 0 && !isSavedCue && !!(pane.info && pane.info.suggestedCues && index < pane.info.suggestedCues.length)
 
                         text: pane.padMode === 0
                             ? (isSavedCue ? ("CUE " + (index + 1)) : (hasSuggestedCue ? pane.info.suggestedCues[index].label : ("+ " + (index + 1))))
                             : (pane.padMode === 1 ? ("L " + pane.loopSizes[index])
-                            : (pane.padMode === 2 ? pane.fxNames[index] + (fxQueued ? "…" : "") : pane.samplerNames[index]))
+                            : (pane.padMode === 2 ? pane.fxNames[index] + (fxQueued ? "…" : (index === 6 && pane.info && pane.info.backJumpResult === 4 ? "\nRetry" : "")) : pane.samplerNames[index]))
 
                         background: Rectangle {
                             radius: 6
@@ -528,7 +528,7 @@ Item {
                             } else if (pane.padMode === 1) {
                                 studio.perform({ id: pane.deckId, op: "loop", k: Math.max(1, Math.round(pane.loopSizes[index])) })
                             } else if (pane.padMode === 2) {
-                                if (index < 5 || index === 7) studio.perform({ id: pane.deckId, op: "padFx", k: index })
+                                if (index < 5 || index === 6 || index === 7) studio.perform({ id: pane.deckId, op: "padFx", k: index })
                             } else if (pane.padMode === 3) {
                                 studio.triggerSampler(index)
                             }

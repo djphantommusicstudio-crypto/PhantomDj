@@ -269,6 +269,20 @@ bool Media::sample(size_t frame,float frac,float& l,float& r) noexcept {
   ++stalls;
   return false;
 }
+// Readiness only: the same bounded try-lock as sample(), without touching
+// requested, counters, terminal state or worker. The cache has a guard
+// sample for fractional interpolation at the chunk boundary.
+bool Media::cachedForSeek(size_t frame) noexcept {
+  const auto count=frames();
+  if(count<2||frame>=count-1)return false;
+  const auto index=frame/chunk;
+  auto& slot=slots_[index%3];
+  if(slot.busy.test_and_set())return false;
+  const auto currentCount=frames();
+  const bool ready=slot.index==index && currentCount>1 && frame<currentCount-1;
+  slot.busy.clear();
+  return ready;
+}
 PlaybackAvailability Media::availability(size_t frame) const noexcept {
   if (frame>=frames()) return PlaybackAvailability::EndOfStream;
   const auto value=terminal.load();

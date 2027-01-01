@@ -1247,13 +1247,13 @@ Rectangle {
                             readonly property bool hasCue: !!(d.track.cueMask & (1 << index))
                             readonly property color cueCol: liveView.cuePalette[index]
                             readonly property bool fxLit: d.mode === 3 && index < 5 && d.track.fxSlot === index
-                            readonly property bool fxQueued: d.mode === 3 && index < 5 && d.track.fxPendingSlot === index
-                            ToolTip.visible: hovered && d.mode === 3 && index < 5
-                            ToolTip.text: index === 2 ? "3/4 beat filtered delay" :
+                            readonly property bool fxQueued: d.mode === 3 && ((index < 5 && d.track.fxPendingSlot === index) || (index === 6 && !!d.track.backJumpPending))
+                            ToolTip.visible: hovered && d.mode === 3 && (index < 5 || index === 6)
+                            ToolTip.text: index === 6 ? (d.track.backJumpResult === 4 ? "Jump unavailable; retry when earlier audio is cached" : "Jump back two beats (known tempo and enough history)") : index === 2 ? "3/4 beat filtered delay" :
                                 (index === 3 || index === 4 ? "Four-beat sweep; holds until FX Off" : "Beat-based delay")
                             readonly property bool classicCue: d.mode === 0 && liveView.th.padSolidCueFill
                             enabled: d.mode === 3 ? (!liveView.remote && (index === 7 ||
-                                (index < 5 && !!d.track[["padFxHalf","padFxWhole","padFxDub","padFxLp","padFxHp"][index]] && !studio.safeMode && !studio.controlsLocked && liveView.appForeground && !liveView.coveredByOverlay))) :
+                                ((index < 5 || index === 6) && (index === 6 ? !!d.track.padFxBack : !!d.track[["padFxHalf","padFxWhole","padFxDub","padFxLp","padFxHp"][index]]) && !studio.safeMode && !studio.controlsLocked && liveView.appForeground && !liveView.coveredByOverlay))) :
                                 (d.mode === 4 || (d.track.count > 0 && (d.mode === 0 || d.track.bpm > 0)))
                             tint: d.mode === 0 ? (hasCue ? "#FFFFFF" : liveView.th.textMuted)
                                 : d.mode === 3 && !enabled ? liveView.th.textMuted : d.ink
@@ -1266,7 +1266,7 @@ Rectangle {
                             text: d.mode === 0 ? String((d.labels && d.labels[index]) || ("Cue " + (index + 1))).toUpperCase()
                                 : d.mode === 1 ? ("L " + d.loops[index])
                                 : d.mode === 2 ? ((d.jumps[index] > 0 ? "+" : "") + d.jumps[index])
-                                : d.mode === 3 ? (index >= 5 && index <= 6 ? liveView.padFxNames[index] + " N/A" : liveView.padFxNames[index] + (fxQueued ? "…" : ""))
+                                : d.mode === 3 ? (index === 5 ? liveView.padFxNames[index] + " N/A" : liveView.padFxNames[index] + (fxQueued ? "…" : (index === 6 && d.track.backJumpResult === 4 ? "\nRetry" : "")))
                                 : liveView.samplerNames[index]
                             onPressAndHold: {
                                 if(d.mode === 0 && !liveView.remote){
@@ -1279,7 +1279,7 @@ Rectangle {
                                 if(d.mode === 0) d.cmd("pad", index)
                                 else if(d.mode === 1) d.cmd("loop", d.loops[index])
                                 else if(d.mode === 2) d.cmd("jump", d.jumps[index])
-                                else if(d.mode === 3 && (index < 5 || index === 7)) d.cmd("padFx", index)
+                                else if(d.mode === 3 && (index < 5 || index === 6 || index === 7)) d.cmd("padFx", index)
                                 else if(d.mode === 4) d.cmd("sampler", index)
                             }
                         }

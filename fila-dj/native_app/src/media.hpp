@@ -25,6 +25,7 @@ class Media final : public PlaybackSource {
   size_t frames() const noexcept override { return length.load(); }
   bool sample(size_t, float, float&, float&) noexcept override;
   PlaybackAvailability availability(size_t frame) const noexcept override;
+  bool cachedForSeek(size_t frame) noexcept override;
   void retry() noexcept override;
   QString path;
   QVariantMap tags;
