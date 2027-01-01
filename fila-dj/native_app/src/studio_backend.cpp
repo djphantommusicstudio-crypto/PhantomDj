@@ -589,6 +589,9 @@ void StudioBackend::stopOutput(const QString& reason) {
   if (audioSink_) {
     QObject::disconnect(audioSink_.get(),nullptr,this,nullptr);
     audioSink_->stop();
+#ifdef Q_OS_WIN
+    sinkUnderruns_+=audioSink_->underruns();
+#endif
     audioSink_.reset();
   }
   releaseTransportCues();
@@ -1312,6 +1315,9 @@ QAudioFormat chooseDeviceFormat(const QAudioDevice& device, int channels) {
   if (device.isFormatSupported(format)) return format;
 #endif
 #ifdef Q_OS_WIN
+  // The native sink cannot preserve a multi-bus route on a different
+  // endpoint channel layout. Reject it before stopping the working sink.
+  if(channels>2 && preferred.channelCount()!=channels) return {};
   // Prefer the selected endpoint's actual shared-mode format. The fixed-rate
   // PHANTOM render adapter handles conversion; avoid a second resampler.
   if (preferred.channelCount()==channels && device.isFormatSupported(preferred))
@@ -1415,6 +1421,9 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
   if (audioSink_) {
     QObject::disconnect(audioSink_.get(),nullptr,this,nullptr);
     audioSink_->stop();
+#ifdef Q_OS_WIN
+    sinkUnderruns_+=audioSink_->underruns();
+#endif
     audioSink_.reset();
   }
   audioIo_.stopStream();

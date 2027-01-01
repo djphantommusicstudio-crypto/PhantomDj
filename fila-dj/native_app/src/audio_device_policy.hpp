@@ -23,12 +23,23 @@ inline int outputTransportFrames(int requestedEngineFrames,int deviceRate,bool a
   return static_cast<int>((static_cast<long long>(engineFrames)*std::clamp(deviceRate,8000,384000)+47999)/48000);
 }
 
-// Qt 6.8 WASAPI pulls on a timer and requests only the amount the source
-// advertises. Reserve at least ~21 ms of transport headroom, independently
-// of the bounded DSP block. Android and other platforms retain their policy.
+// Reserve at least ~21 ms of Windows transport headroom, independently
+// of the bounded DSP block. The event worker also queries the device period.
 inline int windowsOutputTransportFrames(int requestedEngineFrames,int deviceRate) noexcept {
   const int engineFrames=std::clamp(requestedEngineFrames,1024,2048);
   return static_cast<int>((static_cast<long long>(engineFrames)*std::clamp(deviceRate,8000,384000)+47999)/48000);
+}
+
+// WASAPI shared-mode durations are in 100-nanosecond units. A one-period
+// buffer can legitimately report zero padding at every normal event.
+inline long long windowsSharedBufferDuration(long long requested,long long period) noexcept {
+  return std::max(requested,2*std::clamp(period,0LL,500000LL));
+}
+inline long long windowsDevicePeriodFrames(long long period,int rate) noexcept {
+  return period>0 ? (std::min(period,10000000LL)*std::clamp(rate,8000,384000)+9999999LL)/10000000LL : 0;
+}
+inline bool windowsEmptyPaddingUnderrun(unsigned capacity,unsigned padding,long long periodFrames) noexcept {
+  return padding==0 && (periodFrames==0 || static_cast<long long>(capacity)>periodFrames);
 }
 
 enum class MobileOutputKind { Earpiece, Speaker, External, Other };

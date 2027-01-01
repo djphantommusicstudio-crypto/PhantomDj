@@ -208,16 +208,29 @@ Rectangle {
                 const meta = (typeof studio.deckMediaMeta === "function")
                     ? studio.deckMediaMeta(i)
                     : studio.state(i)
-                next[i] = meta || emptyMedia
+                const incoming = meta || emptyMedia
+                const previous = next[i]
                 fetched[i] = Date.now()
                 mediaMetaFetchCount++
-                changed = true
+                // Repeated provisional polls must not invalidate the whole
+                // waveform cache when the decoder has published no new bins.
+                if (mediaCacheRemote !== liveView.remote ||
+                    typeof studio.deckMediaMeta !== "function" ||
+                    incoming.mediaRev !== previous.mediaRev ||
+                    incoming.wave !== previous.wave ||
+                    incoming.smallWave !== previous.smallWave ||
+                    incoming.waveFrameCount !== previous.waveFrameCount ||
+                    incoming.name !== previous.name || incoming.key !== previous.key ||
+                    incoming.cover !== previous.cover || incoming.camelot !== previous.camelot ||
+                    incoming.energy !== previous.energy) {
+                    next[i] = incoming
+                    changed = true
+                }
             }
         }
-        if (changed) {
-            liveView.deckMedia = next
-            liveView.lastProvisionalWaveMs = fetched
-        }
+        if (changed) liveView.deckMedia = next
+        // Record polling time even when the content is identical.
+        liveView.lastProvisionalWaveMs = fetched
         liveView.mediaCacheRemote = liveView.remote
     }
 

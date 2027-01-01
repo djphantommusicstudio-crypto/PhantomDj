@@ -91,9 +91,13 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
     const auto header=QByteArray::number(qulonglong(frames))+":"+QByteArray::number(qulonglong(covered))+"\n";
     save(prior.fileName(),header+detail.toLatin1());
   };
-#if defined(Q_OS_ANDROID)
 #if defined(DJFILA_HAS_LIBAV)
-  // In-process bounded libav* overview generation on Android (zero external ffmpeg process).
+#if !defined(Q_OS_ANDROID)
+  // Portable Windows installations bundle libav DLLs, not the ffmpeg CLI.
+  // Preserve the existing desktop artwork/12 kHz path when the CLI exists.
+  if (QStandardPaths::findExecutable("ffmpeg").isEmpty()) {
+#endif
+  // Bounded in-process generation on Android and clean desktop installs.
   LocalDecoder dec;
   if (!dec.open(path)) return result;
   QString detail(bins, QChar(48));
@@ -121,7 +125,12 @@ Overview Overview::compute(const QString& path,size_t frames,const std::atomic_b
   if (!interrupted() && !invalid && (framePos==frames || cleanEof)) {
     finishBin();publish(detail,framePos);
   }
+  return result;
+#if !defined(Q_OS_ANDROID)
+  }
 #endif
+#endif
+#if defined(Q_OS_ANDROID)
   return result;
 #else
   const auto program=QStandardPaths::findExecutable("ffmpeg");

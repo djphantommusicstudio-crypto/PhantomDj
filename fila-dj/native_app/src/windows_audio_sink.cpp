@@ -1,4 +1,5 @@
 #include "windows_audio_sink.hpp"
+#include "audio_device_policy.hpp"
 #include <algorithm>
 #include <cstring>
 #include <condition_variable>
@@ -182,16 +183,22 @@ void WindowsAudioSink::run(Pull pull){
                 const int frameBytes=format_.bytesPerFrame(),rate=format_.sampleRate();
                 if(frameBytes<=0||rate<=0){ result=E_INVALIDARG;break; }
                 const auto wanted=std::clamp<qsizetype>(requestedBytes_/frameBytes,1,16384);
-                const REFERENCE_TIME duration=(10000000LL*wanted+rate-1)/rate;
+                REFERENCE_TIME defaultPeriod=0;
+                if(FAILED(client->GetDevicePeriod(&defaultPeriod,nullptr))) defaultPeriod=0;
+                const REFERENCE_TIME duration=windowsSharedBufferDuration((10000000LL*wanted+rate-1)/rate,defaultPeriod);
+                const auto periodFrames=windowsDevicePeriodFrames(defaultPeriod,rate);
                 // Shared-mode conversion stays inside the Windows audio
                 // engine; the transport never changes PHANTOM's 48 kHz clock.
                 const bool mixFloat=mix.p->wFormatTag==WAVE_FORMAT_IEEE_FLOAT ||
                     (mix.p->wFormatTag==WAVE_FORMAT_EXTENSIBLE && mix.p->cbSize>=22 &&
                      IsEqualGUID(reinterpret_cast<WAVEFORMATEXTENSIBLE*>(mix.p)->SubFormat,floatGuid));
+                const bool mixPcm=mix.p->wFormatTag==WAVE_FORMAT_PCM ||
+                    (mix.p->wFormatTag==WAVE_FORMAT_EXTENSIBLE && mix.p->cbSize>=22 &&
+                     IsEqualGUID(reinterpret_cast<WAVEFORMATEXTENSIBLE*>(mix.p)->SubFormat,pcmGuid));
                 const bool nativeMatch=mix.p->nChannels==format_.channelCount() &&
                     mix.p->nSamplesPerSec==DWORD(rate) && mix.p->nBlockAlign==frameBytes &&
                     mix.p->wBitsPerSample==format_.bytesPerSample()*8 &&
-                    mixFloat==(format_.sampleFormat()==QAudioFormat::Float);
+                    (format_.sampleFormat()==QAudioFormat::Float ? mixFloat : mixPcm);
                 const DWORD flags=static_cast<DWORD>(AUDCLNT_STREAMFLAGS_EVENTCALLBACK) |
                     (nativeMatch ? 0u : static_cast<DWORD>(AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM|AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY));
                 result=client->Initialize(AUDCLNT_SHAREMODE_SHARED,flags,duration,0,
@@ -239,7 +246,7 @@ void WindowsAudioSink::run(Pull pull){
                     result=client->GetCurrentPadding(&padding);
                     if(FAILED(result))break;
                     if(padding>capacity){result=E_FAIL;break;}
-                    if(padding==0)underruns_.fetch_add(1,std::memory_order_relaxed);
+                    if(windowsEmptyPaddingUnderrun(capacity,padding,periodFrames))underruns_.fetch_add(1,std::memory_order_relaxed);
                     result=refill(capacity-padding);
                     if(FAILED(result))break;
                 }
@@ -253,6 +260,6 @@ void WindowsAudioSink::run(Pull pull){
     }
     state_.store(QtAudio::StoppedState,std::memory_order_release);
     if(!reachedActive)notifyStartup();
-    if(FAILED(result))emit stateChanged(QtAudio::StoppedState);
+    if(reachedActive && FAILED(result))emit stateChanged(QtAudio::StoppedState);
 }
 } // namespace djfila

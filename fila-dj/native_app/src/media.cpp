@@ -141,7 +141,6 @@ PlaybackAvailability Media::fill(size_t index) {
   if (received<0) { nextFrame=-1; decoder.reset(); return PlaybackAvailability::Failed; }
   if (!received && !guard) return PlaybackAvailability::EndOfStream;
   size_t n=size_t(received)+guard;
-  const void* pcm=scratch.data();
   if (n==chunk+1) {
     nextFrame=start+qint64(chunk);
     overlap={scratch[2*chunk],scratch[2*chunk+1]};
@@ -164,7 +163,14 @@ PlaybackAvailability Media::fill(size_t index) {
 #endif
   if (!n) return PlaybackAvailability::Failed;
   while (slot.busy.test_and_set()) std::this_thread::yield();
+#ifdef DJFILA_HAS_LIBAV
+  // Both buffers are allocated before the worker starts. Publish by swapping
+  // ownership under the slot flag rather than copying megabytes while the
+  // realtime reader is excluded. Only the decoder worker mutates the scratch.
+  slot.pcm.swap(scratch);
+#else
   std::memcpy(slot.pcm.data(),pcm,n*8);
+#endif
   slot.index=index;
   if (n<=chunk) length = index*chunk+n;
   slot.busy.clear();

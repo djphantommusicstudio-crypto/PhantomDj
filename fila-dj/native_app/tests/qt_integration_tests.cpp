@@ -535,6 +535,15 @@ private slots:
 
   void testWindowsTransportFillsAvailableWasapiFrames() {
     using namespace djfila;
+    QCOMPARE(windowsSharedBufferDuration(213334,100000),213334LL);
+    QCOMPARE(windowsSharedBufferDuration(213334,200000),400000LL);
+    QCOMPARE(windowsSharedBufferDuration(213334,800000),1000000LL);
+    QCOMPARE(windowsDevicePeriodFrames(200000,48000),960LL);
+    QCOMPARE(windowsDevicePeriodFrames(200000,44100),882LL);
+    QVERIFY(!windowsEmptyPaddingUnderrun(960,0,960));
+    QVERIFY(windowsEmptyPaddingUnderrun(1920,0,960));
+    QVERIFY(!windowsEmptyPaddingUnderrun(1920,1,960));
+    QVERIFY(windowsEmptyPaddingUnderrun(960,0,0));
     QCOMPARE(windowsOutputTransportFrames(128,48000),1024);
     QCOMPARE(windowsOutputTransportFrames(256,48000),1024);
     QCOMPARE(windowsOutputTransportFrames(256,44100),941);
@@ -2954,7 +2963,16 @@ private slots:
       QCOMPARE(stale.write(QByteArray(static_cast<qsizetype>(bins), '0')), static_cast<qint64>(bins));
     }
     std::atomic_bool cancel{false};
+    // The shipped Windows bundle does not contain the ffmpeg executable.
+    // Exercise that condition even on CI with FFmpeg installed globally.
+#if defined(Q_OS_WIN) && defined(DJFILA_HAS_LIBAV)
+    const auto previousPath=qgetenv("PATH");
+    qputenv("PATH",QDir::toNativeSeparators(dir.path()).toUtf8());
     const auto overview = djfila::Overview::compute(antiPath, frames, cancel);
+    qputenv("PATH",previousPath);
+#else
+    const auto overview = djfila::Overview::compute(antiPath, frames, cancel);
+#endif
     QCOMPARE(overview.detail.size(), static_cast<qsizetype>(bins));
     QVERIFY(!overview.small.isEmpty());
     QVERIFY2(maxAmpOf(overview.detail) >= 8, "Anti-phase stereo overview collapsed to silence or read stale wave-v1 cache");
