@@ -225,6 +225,7 @@ public:
   Q_INVOKABLE QVariantMap androidInsets() const;
   Q_INVOKABLE void setPlatformPickerActive(bool active);
   Q_INVOKABLE void action(int deckIdx, int op);
+  Q_INVOKABLE quint32 transportCue(int deckIdx,bool pressed,quint32 gesture=0);
   Q_INVOKABLE double value(int channelKey) const;
   Q_INVOKABLE QVariantMap state(int deckIdx) const;
   Q_INVOKABLE QVariantMap deckTransportState(int deckIdx) const;
@@ -453,6 +454,10 @@ private:
   void maybeScheduleTempoRefinement(int id);
   bool submitControl(const AudioControlCommand& cmd);
   bool submitManualControl(const AudioControlCommand& cmd);
+  void releaseTransportCues();
+  std::array<quint32,4> cuePressToken_{};
+  quint32 nextCuePressToken_{0};
+  std::array<std::uint32_t,4> cuePressEpoch_{};
   RealtimeDeckSnapshot deckSnapshot(int id) const { return audioIo_.engineSnapshot().decks[std::size_t(id)]; }
   QThreadPool pool_, indexer_;
   std::atomic_bool pauseIndex_{};

@@ -1416,7 +1416,74 @@ void testSyncValidGridAndAudibleTiming() {
   std::cout<<"[SYNC] Valid in-track alignment, audible bidirectional phase and safe refusal/tempo-only policy passed\\n";
 }
 
+void testTransportCueMomentary() {
+  auto storage=std::make_unique<AudioEngine>(); auto& e=*storage;
+  e.prepare(48000,256);e.setSafeMode(true);e.setMasterGain(1.f);
+  e.setCrossfader(.5f,CrossfaderCurve::Linear);
+  std::vector<float> tone(48000,.25f);
+  e.loadDeckBuffer(0,tone,tone,120);e.loadDeckBuffer(1,tone,tone,120);
+  auto& d=e.deck(0);auto& other=e.deck(1);
+  RealtimeControlPlane plane;
+  const auto epoch=double(d.transportCueEpoch);
+  auto push=[&](AudioControlCommand cmd) { assert(plane.submit(cmd));plane.drain(e); };
+  auto down=[&](bool audible=true){push({AudioControlOp::CueDown,0,epoch,0,0,0,audible});};
+  auto up=[&]{push({AudioControlOp::CueUp,0,epoch});};
+  push({AudioControlOp::SeekFrame,0,4800.});
+  down();assert(!d.playing && d.transportCueFrame==4800. && d.transportCueDown);
+  down();assert(!d.playing); // duplicate press does not accidentally audition
+  up();
+  down(false);assert(!d.playing);up(); // no endpoint permission
+  down();assert(d.playing&&d.transportCueHeld&&!d.cuePreviewOnly);
+  float l[256]{},r[256]{};EngineOutputs outs{};outs.masterL=l;outs.masterR=r;
+  e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,outs,256);
+  assert(d.playhead>4800.);
+  assert(std::any_of(l,l+256,[](float x){return std::abs(x)>.01f;})); // ordinary deck output
+  other.playing=true;
+  up();assert(!d.playing&&!d.transportCueHeld&&!d.transportCueDown&&d.playhead==4800.&&other.playing);
+  push({AudioControlOp::Play,0,0,0,0,0,true});
+  d.playhead=6000.;down();assert(!d.playing&&d.playhead==4800.);up();
+  down();assert(d.playing);push({AudioControlOp::TogglePlay,0});assert(!d.playing);up();
+  // Rapid press-release and a stale gesture after track replacement cannot latch.
+  assert(plane.submit({AudioControlOp::CueDown,0,epoch,0,0,0,true}));
+  assert(plane.submit({AudioControlOp::CueUp,0,epoch}));plane.drain(e);
+  assert(!d.playing&&!d.transportCueHeld);
+  down();assert(d.transportCueHeld);
+  e.loadDeckBuffer(0,tone,tone,120);assert(!d.playing&&!d.transportCueHeld&&d.transportCueFrame==0.);
+  down();assert(!d.playing&&!d.transportCueDown);
+  const double nextEpoch=double(d.transportCueEpoch);
+  push({AudioControlOp::CueDown,0,nextEpoch,0,0,0,true});assert(d.transportCueHeld);
+  for(std::size_t i=0;i<RealtimeControlPlane::kCapacity;++i)plane.submit({AudioControlOp::Volume,0,.5});
+  plane.drain(e);assert(!d.transportCueHeld&&!d.playing&&!d.transportCueDown);
+  // A failed source terminates audition without a hidden restart; EOF
+  // returns to the marker and clears both visual and gesture state.
+  struct FailingCueSource : PlaybackSource {
+    int retries=0;
+    std::size_t frames() const noexcept override { return 48000; }
+    bool sample(std::size_t,float,float&,float&) noexcept override {return false;}
+    PlaybackAvailability availability(std::size_t) const noexcept override {return PlaybackAvailability::Failed;}
+    void retry() noexcept override {++retries;}
+  } failing;
+  e.loadDeckBuffer(0,{}, {},120);d.stream=&failing;
+  const double failEpoch=double(d.transportCueEpoch);
+  push({AudioControlOp::CueDown,0,failEpoch,0,0,0,true});assert(d.transportCueHeld);
+  e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,outs,256);
+  assert(!d.playing&&!d.transportCueHeld&&!d.transportCueDown&&d.playhead==0.);
+  assert(d.decodeStatus.load()==PlaybackAvailability::Failed&&failing.retries==0);
+  push({AudioControlOp::CueUp,0,failEpoch});assert(failing.retries==0);
+  e.loadDeckBuffer(0,std::vector<float>(8,.2f),std::vector<float>(8,.2f),120);
+  const double eofEpoch=double(d.transportCueEpoch);
+  push({AudioControlOp::SeekFrame,0,2.});
+  push({AudioControlOp::CueDown,0,eofEpoch,0,0,0,true});
+  push({AudioControlOp::CueUp,0,eofEpoch});
+  push({AudioControlOp::CueDown,0,eofEpoch,0,0,0,true});assert(d.transportCueHeld);
+  e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,outs,256);
+  assert(!d.playing&&!d.transportCueHeld&&!d.transportCueDown&&d.playhead==2.);
+  assert(d.decodeStatus.load()==PlaybackAvailability::EndOfStream);
+  std::cout<<"[CUE] Independent marker, FIFO audition/release, normal output, replacement, decoder failure/EOF and overflow safety OK\n";
+}
+
 int main(int argc,char** argv) {
+  testTransportCueMomentary();
   testSyncValidGridAndAudibleTiming();
   testSingleDeckTransition();
   testAutomateControlPolicy();

@@ -1146,9 +1146,23 @@ Rectangle {
                     }
                     Key {
                         width: liveView.portrait ? (parent.width - 9) / 4 : Math.round((parent.width - 15) * 0.16); height: parent.height; rad: height/2
-                        text: "CUE"; tint: liveView.th.cueAccent
-                        enabled: d.track.count > 0
-                        onClicked: d.cmd("pad", 0)
+                        id: transportCueKey
+                        objectName: "phantomTransportCue" + d.index
+                        text: liveView.remote ? "CUE N/A" : "CUE"; tint: liveView.th.cueAccent
+                        property double cueToken: 0
+                        highlighted: !!d.track.transportCueHeld
+                        enabled: d.track.count > 0 && liveView.deckAllowed(d.index) && !liveView.remote && !studio.controlsLocked && liveView.appForeground && !liveView.coveredByOverlay
+                        ToolTip.visible: hovered
+                        ToolTip.text: liveView.remote ? "Momentary transport CUE unavailable in remote mode" : "Set/return to transport cue; hold to audition"
+                        function releaseCue() {
+                            if (cueToken !== 0) { const token = cueToken; cueToken = 0; studio.transportCue(d.index, false, token) }
+                        }
+                        onPressed: cueToken = studio.transportCue(d.index, true, 0)
+                        onReleased: releaseCue()
+                        onCanceled: releaseCue()
+                        onEnabledChanged: if (!enabled) releaseCue()
+                        onVisibleChanged: if (!visible) releaseCue()
+                        Component.onDestruction: releaseCue()
                     }
                     Key {
                         width: liveView.portrait ? (parent.width - 9) / 4 : Math.round((parent.width - 15) * 0.20); height: parent.height; rad: height/2
