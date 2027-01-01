@@ -1003,18 +1003,71 @@ private slots:
     // The fresh fixture carries rhythm only in a later window.
     auto cacheMissing=writeFile("cache-missing128.wav",30,128.,11.);
     QVERIFY(!cacheMissing.isEmpty());
+    // The preceding playing Sync gestures may have triggered the real 5s
+    // pressure cooldown. Start from an explicitly queued state, not a race
+    // between load completion and the pressure timer. Keep a real indexer
+    // barrier entered before open, so no refinement can outrun the test.
+    studio.setConcertMode(true);
     auto gate=std::make_shared<QSemaphore>();
-    studio.indexer_.start([gate]{gate->acquire();},2);
+    auto gateEntered=std::make_shared<QSemaphore>();
+    studio.indexer_.start([gate,gateEntered]{gateEntered->release();gate->acquire();},2);
     Unblock releaseCache{gate};
+    QTRY_VERIFY_WITH_TIMEOUT(gateEntered->available()==1,15000);
+    auto logTempoState=[&](const QString& stage) {
+      const auto state=studio.deckTransportState(0);
+      const auto& meta=studio.deckMeta_[0];
+      qInfo() << "Cache-missing BPM fixture" << stage << state.value("bpmState")
+              << "bpm" << state.value("bpm") << "pending" << meta.tempoRefinementPending
+              << "done" << meta.tempoRefinementDone << "cursor" << meta.tempoRefinementCursor
+              << "pause" << studio.pauseIndex_.load() << "cooldown" << studio.cooldownTicks_
+              << "pressure" << studio.lastPressure_ << "concert" << studio.concertMode_
+              << "background" << studio.platformBackground_
+              << "recording" << studio.recorder_.active()
+              << "generation" << meta.tempoGeneration << studio.generation_[0].load()
+              << "frames" << state.value("count");
+    };
     QVERIFY(studio.openTrack(0,cacheMissing));
     QTRY_COMPARE_WITH_TIMEOUT(loaded.count(),6,15000);
-    QVERIFY(studio.state(0).value("bpmPending").toBool());
+    logTempoState(QStringLiteral("fresh load (forced queued)"));
+    QCOMPARE(studio.deckTransportState(0).value("bpmState").toString(),QString("queued"));
+    QVERIFY(!studio.state(0).value("bpmKnown").toBool());
+    const auto& opening=studio.deckMeta_[0];
+    QCOMPARE(opening.tempoGeneration,studio.generation_[0].load());
+    QCOMPARE(QFileInfo(opening.path).canonicalFilePath(),QFileInfo(cacheMissing).canonicalFilePath());
+    QVERIFY(studio.sources_[0] && studio.sources_[0]->frames()>djfila::Media::chunk);
+    QCOMPARE(opening.smart.bpm,0.);
+    QVERIFY(!opening.smart.manualOverride);
+    // Prove that decoding created a fresh exact-signature unresolved opening
+    // row before simulating failed storage. No stale/manual row is deleted.
+    sqlite3_stmt* openingRow=nullptr;
+    QCOMPARE(sqlite3_prepare_v2(studio.catalog_,"SELECT bpm,bpm_conf,signature,manual_override FROM smart_analysis WHERE track_id=?;",-1,&openingRow,nullptr),SQLITE_OK);
+    sqlite3_bind_text(openingRow,1,opening.smart.trackId.c_str(),-1,SQLITE_TRANSIENT);
+    const int openingResult=sqlite3_step(openingRow);
+    const double cachedBpm=openingResult==SQLITE_ROW?sqlite3_column_double(openingRow,0):-1.;
+    const double cachedConfidence=openingResult==SQLITE_ROW?sqlite3_column_double(openingRow,1):-1.;
+    const auto* rawSignature=openingResult==SQLITE_ROW?sqlite3_column_text(openingRow,2):nullptr;
+    const QString cachedSignature=rawSignature?QString::fromUtf8(reinterpret_cast<const char*>(rawSignature)):QString();
+    const int cachedManual=openingResult==SQLITE_ROW?sqlite3_column_int(openingRow,3):-1;
+    sqlite3_finalize(openingRow);
+    qInfo() << "Cache-missing opening row" << openingResult << cachedBpm << cachedConfidence << cachedManual
+            << "signature matches" << (cachedSignature==QString::fromStdString(opening.smart.signature));
+    QCOMPARE(openingResult,SQLITE_ROW);
+    QCOMPARE(cachedBpm,0.);
+    QVERIFY(cachedConfidence<0.38);
+    QCOMPARE(cachedManual,0);
+    QCOMPARE(cachedSignature,QString::fromStdString(opening.smart.signature));
     sqlite3_stmt* deleteRow=nullptr;
     QCOMPARE(sqlite3_prepare_v2(studio.catalog_,"DELETE FROM smart_analysis WHERE track_id=?;",-1,&deleteRow,nullptr),SQLITE_OK);
     sqlite3_bind_text(deleteRow,1,studio.deckMeta_[0].smart.trackId.c_str(),-1,SQLITE_TRANSIENT);
     QCOMPARE(sqlite3_step(deleteRow),SQLITE_DONE);
     QCOMPARE(sqlite3_changes(studio.catalog_),1);
     sqlite3_finalize(deleteRow);
+    // Wait for the actual pressure protection to admit the job after the
+    // controlled pause; a previous Sync cooldown is legitimate, not a failure.
+    studio.setConcertMode(false);
+    logTempoState(QStringLiteral("waiting for pressure cooldown"));
+    QTRY_COMPARE_WITH_TIMEOUT(studio.deckTransportState(0).value("bpmState").toString(),QString("pending"),15000);
+    logTempoState(QStringLiteral("first refinement admitted"));
     // Repeated safety pauses reject work but leave the track queued, never
     // mark it unknown or enqueue duplicate refinements. A later foreground
     // idle interval runs the same load/refinement entry point to completion.
@@ -1022,17 +1075,23 @@ private slots:
     releaseCache.release();
     QTRY_COMPARE_WITH_TIMEOUT(studio.deckTransportState(0).value("bpmState").toString(),QString("queued"),10000);
     QCOMPARE(studio.deckMeta_[0].tempoRefinementCursor,0U);
+    logTempoState(QStringLiteral("first interrupted refinement"));
     auto retryGate=std::make_shared<QSemaphore>();
-    studio.indexer_.start([retryGate]{retryGate->acquire();},2);
+    auto retryEntered=std::make_shared<QSemaphore>();
+    studio.indexer_.start([retryGate,retryEntered]{retryEntered->release();retryGate->acquire();},2);
     Unblock releaseRetry{retryGate};
+    QTRY_VERIFY_WITH_TIMEOUT(retryEntered->available()==1,15000);
     studio.setConcertMode(false);
-    QTRY_COMPARE_WITH_TIMEOUT(studio.deckTransportState(0).value("bpmState").toString(),QString("pending"),10000);
+    QTRY_COMPARE_WITH_TIMEOUT(studio.deckTransportState(0).value("bpmState").toString(),QString("pending"),15000);
+    logTempoState(QStringLiteral("second refinement admitted"));
     studio.setConcertMode(true);
     releaseRetry.release();
     QTRY_COMPARE_WITH_TIMEOUT(studio.deckTransportState(0).value("bpmState").toString(),QString("queued"),10000);
     QCOMPARE(studio.deckMeta_[0].tempoRefinementCursor,0U);
+    logTempoState(QStringLiteral("second interrupted refinement"));
     studio.setConcertMode(false);
-    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("bpmKnown").toBool(),15000);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("bpmKnown").toBool(),20000);
+    logTempoState(QStringLiteral("measured tempo applied"));
     QVERIFY(std::abs(studio.state(0).value("bpm").toDouble()-128.)<1.);
     QTRY_VERIFY_WITH_TIMEOUT(bpmA->property("text").toString().endsWith(" BPM"),2000);
     // Both BPMs are now available to the separate Sync command tests.
