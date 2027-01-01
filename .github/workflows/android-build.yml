@@ -3,7 +3,7 @@ name: PHANTOM Android APK
 on:
   workflow_dispatch:
   push:
-    branches: [main, compatibility-stabilization, audio-engine-stability, stability-integration, crash-recovery, android-tempo-anr, android-touch-mixer-redesign, bpm-analysis-stability, automate-deck-transition, local-music-discovery, android-anr-diagnostics, android-anr-async-recovery, android-background-playback, phantom-link-host-continuity, automate-control-safety, library-performance-stability, ui-performance-audit, bpm-display-audit, recording-lifecycle-stability, recording-drain-correctness, midi-profile-android-compatibility, phantom-link-transfer-safety, release-readiness-ui, bpm-sync-reliability, release-packaging-reliability, smart-waveform-desktop, transport-cue-completion]
+    branches: [main, compatibility-stabilization, audio-engine-stability, stability-integration, crash-recovery, android-tempo-anr, android-touch-mixer-redesign, bpm-analysis-stability, automate-deck-transition, local-music-discovery, android-anr-diagnostics, android-anr-async-recovery, android-background-playback, phantom-link-host-continuity, automate-control-safety, library-performance-stability, ui-performance-audit, bpm-display-audit, recording-lifecycle-stability, recording-drain-correctness, midi-profile-android-compatibility, phantom-link-transfer-safety, release-readiness-ui, bpm-sync-reliability, release-packaging-reliability, smart-waveform-desktop, transport-cue-completion, deck-echo-completion]
     paths:
       - "fila-dj/native/**"
       - "fila-dj/native_app/**"

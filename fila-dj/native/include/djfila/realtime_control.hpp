@@ -14,7 +14,7 @@ enum class AudioControlOp : std::uint8_t {
   Play, PlayFrom, TogglePlay, StopReset, PauseRelease, SeekFrame, SeekFraction, JumpBeats,
   Rate, Volume, Trim, Eq, Filter, KeyLock, Slip, Reverse, Pfl, Match, LoopSet,
   Scratch, Bpm, PreviewStart, PreviewRestore, Crossfade, SplitCue, MasterGain,
-  MicGain, MicMute, MicMonitor, MicEq, Talkover, TransitionStart, TransitionCancel, CueDown, CueUp
+  MicGain, MicMute, MicMonitor, MicEq, Talkover, TransitionStart, TransitionCancel, CueDown, CueUp, Echo
 };
 struct AudioControlCommand {
   AudioControlOp op{};
@@ -96,14 +96,15 @@ public:
   bool push(const AudioControlCommand& cmd) noexcept {
     const auto head=head_.load(std::memory_order_relaxed);
     auto tail=tail_.load(std::memory_order_acquire);
-    if (cmd.op==AudioControlOp::Rate && head!=tail) {
+    if ((cmd.op==AudioControlOp::Rate || (cmd.op==AudioControlOp::Echo && cmd.a>0.)) && head!=tail) {
       auto& previous=slots_[(head-1)&(Capacity-1)];
       if (!previous.busy.test_and_set(std::memory_order_acquire)) {
         // Consumer advances tail before releasing the slot. Revalidate that
         // this is still unread after acquiring its flag.
         tail=tail_.load(std::memory_order_acquire);
         const bool replace=head!=tail &&
-            previous.command.op==AudioControlOp::Rate &&
+            previous.command.op==cmd.op &&
+            (cmd.op!=AudioControlOp::Echo || previous.command.a>0.) &&
             previous.command.deck==cmd.deck;
         if (replace) previous.command=cmd;
         previous.busy.clear(std::memory_order_release);
@@ -198,7 +199,7 @@ public:
     case AudioControlOp::StopReset:case AudioControlOp::PauseRelease:
     case AudioControlOp::SeekFrame:case AudioControlOp::SeekFraction:case AudioControlOp::JumpBeats:
     case AudioControlOp::Rate:case AudioControlOp::Volume:case AudioControlOp::Trim:
-    case AudioControlOp::Eq:case AudioControlOp::Filter:case AudioControlOp::KeyLock:
+    case AudioControlOp::Eq:case AudioControlOp::Filter:case AudioControlOp::Echo:case AudioControlOp::KeyLock:
     case AudioControlOp::Slip:case AudioControlOp::Reverse:case AudioControlOp::Match:
     case AudioControlOp::LoopSet:case AudioControlOp::PreviewStart:case AudioControlOp::PreviewRestore:
       return true;
@@ -274,6 +275,7 @@ public:
       if (d.stream && d.decodeStatus.load()==PlaybackAvailability::Failed) d.stream->retry();
       d.decodeStatus.store(PlaybackAvailability::Ready,std::memory_order_relaxed);
       if (d.keyLock) d.keyShifter.reset();
+      d.echo.reset();
     };
     auto start=[&]() noexcept {
       if (!d.frames()) { d.playing=false;return; }
@@ -293,6 +295,7 @@ public:
         d.playhead=std::clamp(d.transportCueFrame,0.,double(d.frames()?d.frames()-1:0));
         d.starvedFrames=0;
         if (d.keyLock) d.keyShifter.reset();
+        d.echo.reset();
       }
       d.transportCueHeld=false; d.transportCueDown=false;
     };
@@ -319,11 +322,11 @@ public:
       }
       break;}
     case AudioControlOp::CueUp:cancelCue();break;
-    case AudioControlOp::Play: if(c.flag) start();else d.playing=false;break;
+    case AudioControlOp::Play: if(c.flag) start();else {d.playing=false;d.echo.reset();}break;
     case AudioControlOp::PlayFrom:seek(c.a);start();break;
-    case AudioControlOp::TogglePlay: if(wasTransportCueHeld || d.playing)d.playing=false;else start();break;
+    case AudioControlOp::TogglePlay: if(wasTransportCueHeld || d.playing){d.playing=false;d.echo.reset();}else start();break;
     case AudioControlOp::StopReset:d.playing=false;e.setDeckScratch(c.deck,false,0);seek(0);break;
-    case AudioControlOp::PauseRelease:d.playing=false;e.setDeckScratch(c.deck,false,0);break;
+    case AudioControlOp::PauseRelease:d.playing=false;d.echo.reset();e.setDeckScratch(c.deck,false,0);break;
     case AudioControlOp::SeekFrame:seek(c.a);break;
     case AudioControlOp::SeekFraction:seek(std::clamp(c.a,0.,1.)*d.frames());break;
     case AudioControlOp::JumpBeats:if(d.bpm>0)seek(d.playhead+60./d.bpm*c.a*48000.);break;
@@ -332,9 +335,10 @@ public:
     case AudioControlOp::Trim:d.trim.setTarget(float(std::clamp(c.a,0.,2.)));break;
     case AudioControlOp::Eq:e.setDeckEq(c.deck,float(c.a),float(c.b),float(c.c),d.isolatorMode);break;
     case AudioControlOp::Filter:e.setDeckFilter(c.deck,float(c.a));break;
+    case AudioControlOp::Echo:d.fxSend=float(std::clamp(c.a,0.,1.));d.echo.setTarget(d.fxSend);break;
     case AudioControlOp::KeyLock:if(d.keyLock!=c.flag)d.keyShifter.reset();d.keyLock=c.flag;break;
     case AudioControlOp::Slip:d.slipMode=c.flag;break;
-    case AudioControlOp::Reverse:if(d.reverse!=c.flag&&d.keyLock)d.keyShifter.reset();d.reverse=c.flag;break;
+    case AudioControlOp::Reverse:if(d.reverse!=c.flag){if(d.keyLock)d.keyShifter.reset();d.echo.reset();}d.reverse=c.flag;break;
     case AudioControlOp::Pfl:d.pfl=c.flag;break;
     case AudioControlOp::Match:{
       const auto plan=planMatch(d,e.deck(std::size_t(c.deck^1)),c.a,c.b);
@@ -352,7 +356,7 @@ public:
       break;}
     case AudioControlOp::Bpm:d.bpm=float(std::clamp(c.a,40.,260.));break;
     case AudioControlOp::PreviewStart:
-      d.cuePreviewOnly=true;d.pfl=true;if(c.flag)seek(c.a);start();break;
+      d.echo.reset();d.cuePreviewOnly=true;d.pfl=true;if(c.flag)seek(c.a);start();break;
     case AudioControlOp::PreviewRestore:
       d.cuePreviewOnly=false;d.pfl=c.second;seek(c.a);if(c.flag)start();else d.playing=false;break;
     default:break;
@@ -404,7 +408,7 @@ private:
         if(d.keyLock)d.keyShifter.reset();
       }
       d.transportCueHeld=false;d.transportCueDown=false;
-      d.playing=false;d.cuePreviewOnly=false;e.setDeckScratch(i,false,0);
+      d.playing=false;d.cuePreviewOnly=false;d.echo.reset();e.setDeckScratch(i,false,0);
     }
     // No private or live-microphone signal survives a discarded safety command.
     e.setEmergencyMicMute(true);splitCue_=false;e.setSplitCue(false,0.f);

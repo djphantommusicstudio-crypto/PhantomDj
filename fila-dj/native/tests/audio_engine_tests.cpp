@@ -1482,7 +1482,91 @@ void testTransportCueMomentary() {
   std::cout<<"[CUE] Independent marker, FIFO audition/release, normal output, replacement, decoder failure/EOF and overflow safety OK\n";
 }
 
+void testDeckEchoSignalAndIsolation() {
+  auto storage=std::make_unique<AudioEngine>();auto& e=*storage;
+  e.prepare(48000,256);HardwareCapabilities caps;caps.physicalOutputChannels=4;e.setHardwareCapabilities(caps);e.setCrossfader(0.f,CrossfaderCurve::Linear);
+  std::vector<float> left(100000),right(100000),silence(100000);
+  left[1024]=.3f; // original isolated synthetic impulse, not music
+  e.loadDeckBuffer(0,left,right,120);e.loadDeckBuffer(1,silence,silence,120);
+  auto& d=e.deck(0);auto& other=e.deck(1);d.volume.reset(1.f);d.trim.reset(1.f);
+  other.playing=true;other.pfl=true;d.pfl=true;e.setSplitCue(false,0.f);
+  RealtimeControlPlane plane;
+  auto cmd=[&](AudioControlCommand c){assert(plane.submit(c));plane.drain(e);};
+  auto render=[&](int blocks){
+    std::vector<float> master,ml,mr,hl,hr;
+    for(int k=0;k<blocks;++k){
+      float l[256]{},r[256]{},p[256]{},q[256]{};
+      EngineOutputs out{};out.masterL=l;out.masterR=r;out.headphoneL=p;out.headphoneR=q;
+      e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+      for(int j=0;j<256;++j){assert(std::isfinite(l[j])&&std::isfinite(r[j])&&std::isfinite(p[j])&&std::isfinite(q[j]));master.push_back(l[j]);ml.push_back(r[j]);hl.push_back(p[j]);hr.push_back(q[j]);}
+    }
+    return std::array<std::vector<float>,4>{master,ml,hl,hr};
+  };
+  cmd({AudioControlOp::Echo,0,1.});
+  cmd({AudioControlOp::Play,0,0,0,0,0,true});
+  const auto out=render(290);
+  const auto& pfl=out[2];assert(pfl[1024]>.1f);
+  assert(std::abs(pfl[13024]-.65f*pfl[1024])<.001f);
+  assert(std::abs(pfl[25024]-.35f*pfl[13024])<.001f);
+  assert(std::abs(pfl[37024]-.35f*pfl[25024])<.001f);
+  assert(std::abs(out[0][13024])>.02f && other.fxSend==0.f);
+  assert(std::all_of(out[3].begin(),out[3].end(),[](float v){return std::abs(v)<.001f;}));
+  // Cue-only preview cannot leak tail to Master, nor preserve past echoes
+  // across preview restore, seek, stop, safe-mode toggle or replacement.
+  auto startImpulse=[&]{cmd({AudioControlOp::SeekFrame,0,0.});cmd({AudioControlOp::Play,0,0,0,0,0,true});render(8);};
+  auto clean=[&]{auto o=render(60);for(const auto& x:o)assert(std::all_of(x.begin(),x.end(),[](float v){return std::abs(v)<.002f;}));};
+  startImpulse();cmd({AudioControlOp::SeekFrame,0,50000.});clean();
+  startImpulse();cmd({AudioControlOp::Play,0,0,0,0,0,false});cmd({AudioControlOp::Play,0,0,0,0,0,true});clean();
+  startImpulse();e.setSafeMode(true);e.setSafeMode(false);clean();
+  startImpulse();cmd({AudioControlOp::Echo,0,0.});clean();
+  // Off must be a FIFO barrier: off and on queued before any rendered
+  // block cannot resurrect the impulse history.
+  cmd({AudioControlOp::Echo,0,1.});startImpulse();
+  assert(plane.submit({AudioControlOp::Echo,0,0.}));
+  assert(plane.submit({AudioControlOp::Echo,0,.7}));
+  assert(plane.submit({AudioControlOp::Echo,0,1.}));
+  plane.drain(e);assert(d.fxSend==1.f);clean();
+  // Actual transport-CUE release resets echo immediately even if Play
+  // is queued before the next render callback.
+  cmd({AudioControlOp::SeekFrame,0,0.});
+  cmd({AudioControlOp::Play,0,0,0,0,0,false});
+  const double epoch=d.transportCueEpoch;
+  cmd({AudioControlOp::CueDown,0,epoch,0,0,0,true});assert(d.transportCueHeld);
+  render(8);
+  cmd({AudioControlOp::CueUp,0,epoch});
+  cmd({AudioControlOp::Play,0,0,0,0,0,true});
+  const auto cueReplay=render(60);
+  assert(std::abs(cueReplay[2][10976])<.001f); // old history would repeat early
+  assert(cueReplay[2][13024]>.1f); // only fresh replay produces echo
+  cmd({AudioControlOp::Echo,0,1.});startImpulse();cmd({AudioControlOp::PreviewStart,0,50000.,0,0,0,true});clean();
+  cmd({AudioControlOp::PreviewRestore,0,50000.,0,0,0,false,true});
+  cmd({AudioControlOp::PreviewStart,0,0.,0,0,0,true});
+  const auto privateOut=render(60);
+  assert(std::all_of(privateOut[0].begin(),privateOut[0].end(),[](float x){return std::abs(x)<.00001f;}));
+  assert(privateOut[2][1024]>.1f && std::abs(privateOut[2][13024])<.001f);
+  cmd({AudioControlOp::PreviewRestore,0,50000.,0,0,0,false,true});
+  startImpulse();e.loadDeckBuffer(0,silence,silence,120);clean();
+  // At zero the exact same original signal goes through the ordinary dry path.
+  e.loadDeckBuffer(0,left,right,120);cmd({AudioControlOp::Echo,0,0.});cmd({AudioControlOp::Play,0,0,0,0,0,true});
+  auto dry=render(60);assert(std::abs(dry[2][1024]-pfl[1024])<.00001f);assert(std::abs(dry[2][13024])<.001f);
+  DeckEcho bypass;bypass.prepare(48000.);
+  float dl=.1234567f,dr=-.7891234f;
+  bypass.process(0.f,dl,dr);assert(dl==.1234567f&&dr==-.7891234f);
+  // The ordinary off gesture ramps the old wet output to zero over 12ms,
+  // then exact dry; hard reset remains immediate for explicit safety.
+  DeckEcho ramp;ramp.prepare(48000.);
+  float pl=0.f,pr=0.f;
+  for(int i=0;i<120000;++i){pl=.2f;pr=-.2f;ramp.process(1.f,pl,pr);}
+  float prev=pl,largest=0.f;
+  for(int i=0;i<580;++i){pl=.2f;pr=-.2f;ramp.process(0.f,pl,pr);largest=std::max(largest,std::abs(pl-prev));prev=pl;}
+  assert(largest<.001f && pl==.2f && pr==-.2f && !ramp.active());
+  ramp.setTarget(1.f);ramp.reset();pl=.2f;pr=-.2f;ramp.process(0.f,pl,pr);
+  assert(pl==.2f && pr==-.2f);
+  std::cout<<"[ECHO] fixed 250 ms, stereo feedback, exact dry, reset and private preview isolation passed\n";
+}
+
 int main(int argc,char** argv) {
+  testDeckEchoSignalAndIsolation();
   testTransportCueMomentary();
   testSyncValidGridAndAudibleTiming();
   testSingleDeckTransition();

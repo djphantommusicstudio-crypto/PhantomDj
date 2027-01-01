@@ -56,6 +56,46 @@ struct PlaybackSource {
   virtual void retry() noexcept {}
 };
 
+// Deck-only fixed 250 ms delay. Allocated at engine prepare; history
+// is invalidated in constant time on transport/safety discontinuities.
+class DeckEcho {
+public:
+  void prepare(double sampleRate) {
+    const double sr=std::clamp(sampleRate,8000.,192000.);
+    const auto size=std::size_t(std::llround(sr*.25));
+    left_.assign(size,0.f);right_.assign(size,0.f);
+    rampStep_=float(1./(sr*.012));reset();
+  }
+  void reset() noexcept { position_=valid_=0;wet_=target_=0.f; }
+  void setTarget(float amount) noexcept {
+    const float target=std::isfinite(amount)?std::clamp(amount,0.f,1.f):0.f;
+    // Off is a state boundary even if off/on arrive in one drain. A new
+    // positive amount never revives the old delay while its short fade ends.
+    if(target>0.f && target_==0.f)reset();
+    target_=target;
+  }
+  bool active() const noexcept {return target_>0.f || wet_>0.f;}
+  void process(float amount,float& l,float& r) noexcept {
+    setTarget(amount);
+    if(!active()||left_.empty()){reset();return;}
+    wet_+=std::clamp(target_-wet_,-rampStep_,rampStep_);
+    if(target_==0.f && wet_<=0.f){reset();return;} // exact steady bypass
+    const float dl=valid_==left_.size()?left_[position_]:0.f;
+    const float dr=valid_==right_.size()?right_[position_]:0.f;
+    const float feedback=.35f*wet_;
+    const float il=std::isfinite(l)?l:0.f,ir=std::isfinite(r)?r:0.f;
+    left_[position_]=std::clamp(il+feedback*dl,-4.f,4.f);
+    right_[position_]=std::clamp(ir+feedback*dr,-4.f,4.f);
+    if(++position_==left_.size())position_=0;
+    if(valid_<left_.size())++valid_;
+    l=il+.65f*wet_*dl;r=ir+.65f*wet_*dr;
+  }
+private:
+  std::vector<float> left_,right_;
+  std::size_t position_{},valid_{};
+  float wet_{},target_{},rampStep_{1.f};
+};
+
 struct DeckState {
   PlaybackSource* stream{};
   std::atomic<PlaybackAvailability> decodeStatus{PlaybackAvailability::Ready};
@@ -90,6 +130,8 @@ struct DeckState {
   float eqHighDb{0.0f};
   float filterPos{0.0f}; // -1 LP .. 0 neutral .. +1 HP
   float fxSend{0.0f};
+  DeckEcho echo;
+  unsigned echoResetGeneration{};
   BiquadFilter eqLowL, eqLowR, eqMidL, eqMidR, eqHighL, eqHighR;
   BiquadFilter lpL, lpR, hpL, hpR;
   StereoPitchShifter keyShifter;
@@ -306,6 +348,7 @@ private:
   // Safety & Diagnostics
   std::atomic<bool> emergencyMicMute_{false};
   std::atomic<bool> safeMode_{false};
+  std::atomic_uint echoResetGeneration_{0};
   std::atomic<bool> deviceConnected_{true};
   std::atomic<std::uint64_t> underruns_{0};
   std::atomic<std::uint64_t> overruns_{0};

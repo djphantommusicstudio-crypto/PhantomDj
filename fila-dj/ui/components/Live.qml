@@ -326,6 +326,11 @@ Rectangle {
         if(i >= 0 && i < 2 && deckAllowed(i)) studio.perform({op:"wheel",id:i,value:frame,bend:bend,drag:drag})
     }
     function deckTrack(i){ return deckSnapshots[i] || emptyTrack }
+    function deckEchoAllowed(i) {
+        const t = deckTrack(i)
+        return deckAllowed(i) && t.count > 0 && !t.cuePreview && !remote &&
+            !studio.safeMode && !studio.controlsLocked && appForeground && !coveredByOverlay
+    }
     function deckBpmText(t) {
         if (t && Number(t.bpm) > 0) return (Number(t.bpm) * Number(t.speed || 1)).toFixed(1) + " BPM"
         if (!t || !t.count) return "— BPM"
@@ -1501,22 +1506,25 @@ Rectangle {
             }
             Rectangle { width: parent.width; height: 1; color: liveView.th.border }
             Repeater {
-                model: ["Gain", "Low", "Mid", "High", "Filter", "Volume"]
+                model: ["Gain", "Low", "Mid", "High", "Filter", "Volume", "Echo"]
                 TouchFader {
                     required property int index
                     required property string modelData
                     width: controls.width; deckId: channel.deckId; tint: channel.tint
-                    label: modelData
-                    operation: index === 0 ? "trim" : index === 4 ? "filter" : "level"
+                    objectName: index === 6 ? ("phantomDeck" + channel.deckId + "EchoFader") : ""
+                    label: index === 6 ? (liveView.remote ? "Echo · local only" : studio.safeMode ? "Echo · Safe bypass" : "Echo · 250 ms") : modelData
+                    operation: index === 0 ? "trim" : index === 4 ? "filter" : index === 6 ? "echo" : "level"
                     mixerKey: 2 + channel.deckId * 4 + (index === 5 ? 0 : index)
                     from: index === 4 ? -1 : 0
                     to: index >= 4 ? 1 : 2
-                    neutral: index === 4 ? 0 : index < 4 ? 1 : -999
+                    neutral: index === 4 || index === 6 ? 0 : index < 4 ? 1 : -999
                     unit: index >= 1 && index <= 3 ? "eq" : index === 4 ? "filter" : "percent"
                     engineValue: index === 0 ? (channel.trk.trim ?? 1) :
                         index === 4 ? (channel.trk.filter ?? 0) :
+                        index === 6 ? (channel.trk.echo ?? 0) :
                         (liveView.stateTick >= 0 ? liveView.value(mixerKey) : 0)
-                    enabled: channel.enabled && (index === 0 || index === 4 || liveView.mixerAllowed)
+                    enabled: index === 6 ? liveView.deckEchoAllowed(channel.deckId) :
+                        channel.enabled && (index === 0 || index === 4 || liveView.mixerAllowed)
                 }
             }
         }
@@ -1702,16 +1710,16 @@ Rectangle {
                     }
 
                     Repeater {
-                        model: ["Gain","Low","Mid","High","Filter","Echo N/A","Vol","Tempo"]
+                        model: ["Gain","Low","Mid","High","Filter","Echo","Vol","Tempo"]
                         Column {
                             required property int index
                             required property string modelData
                             width: Math.max(24, Math.floor(liveView.portrait ? (chRow.width - 12) / 4 : (chRow.width - 102) / 8))
                             height: liveView.portrait ? 80 : chRow.height
-                            opacity: index === 5 ? 0.42 : 1.0
+                            opacity: index === 5 && !liveView.deckEchoAllowed(chRow.index) ? 0.42 : 1.0
                             Text {
                                 anchors.horizontalCenter: parent.horizontalCenter
-                                text: modelData; color: index === 5 ? liveView.th.textMuted : chRow.col; font.pixelSize: 9; font.bold: true
+                                text: modelData; color: index === 5 && !liveView.deckEchoAllowed(chRow.index) ? liveView.th.textMuted : chRow.col; font.pixelSize: 9; font.bold: true
                             }
                             Dial {
                                 id: hubDial
@@ -1725,19 +1733,20 @@ Rectangle {
                                     : index === 0 ? (chRow.trk.trim ?? 1)
                                     : (index >= 1 && index <= 3) ? (liveView.stateTick >= 0 ? liveView.value(2 + chRow.index * 4 + index) : 0)
                                     : index === 4 ? (chRow.trk.filter ?? 0)
-                                    : index === 5 ? 0
+                                    : index === 5 ? (chRow.trk.echo ?? 0)
                                     : index === 6 ? (liveView.stateTick >= 0 ? liveView.value(2 + chRow.index * 4) : 0)
                                     : (chRow.trk.speed ?? 1)
                                 onEngineValueChanged: if(engineValue > -998 && !pressed) value = engineValue
                                 onPressedChanged: if(!pressed && engineValue > -998) value = engineValue
-                                // Deck echo FX send is not wired in StudioBackend::perform() / AudioEngine yet.
-                                enabled: index !== 5 && liveView.deckAllowed(chRow.index) && ((index >= 1 && index <= 3) || index === 6 ? liveView.mixerAllowed : true)
+                                stepSize: index === 5 ? 0.01 : 0
+                                enabled: index === 5 ? liveView.deckEchoAllowed(chRow.index) : liveView.deckAllowed(chRow.index) && ((index >= 1 && index <= 3) || index === 6 ? liveView.mixerAllowed : true)
                                 ToolTip.visible: index === 5 && hovered
-                                ToolTip.text: "Deck echo FX send unavailable — not yet wired in audio engine."
+                                ToolTip.text: liveView.remote ? "Echo is local-only" : studio.safeMode ? "Echo bypassed in Safe Mode" : "Deck Echo · fixed 250 ms delay (not beat-synced)"
                                 onMoved: {
                                     if(index === 0) liveView.send(chRow.index, "trim", 0, value)
                                     else if(index >= 1 && index <= 3) liveView.send(chRow.index, "level", 2 + chRow.index * 4 + index, value)
                                     else if(index === 4) liveView.send(chRow.index, "filter", 0, value)
+                                    else if(index === 5) liveView.send(chRow.index, "echo", 0, value)
                                     else if(index === 6) liveView.send(chRow.index, "level", 2 + chRow.index * 4, value)
                                     else if(index === 7) liveView.send(chRow.index, "tempo", 0, value)
                                 }

@@ -2199,6 +2199,101 @@ private slots:
     QVERIFY(remaining.contains(QStringLiteral("PHANTOM-build-000112.apk")));
   }
 
+  void testDeckEchoExistingControlsAndAudibleOutput() {
+    auto storage=std::make_unique<djfila::StudioBackend>();auto& studio=*storage;
+    QVERIFY(studio.loadDemoTracks());
+    studio.action(0,-2);studio.action(1,-2);
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"),&studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine,&QQmlApplicationEngine::warnings,this,[&](const QList<QQmlError>& w){warnings.append(w);});
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath("AppRoot.qml")));
+    QVERIFY(!engine.rootObjects().isEmpty());
+    auto* window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());QVERIFY(window);
+    window->setProperty("splashVisible",false);
+    window->resize(1280,800);window->show();QTest::qWait(160);
+    auto find=[](auto&& self,QQuickItem* root,const QString& name)->QQuickItem* {
+      if(!root)return nullptr;if(root->objectName()==name)return root;
+      for(auto* child:root->childItems())if(auto* found=self(self,child,name))return found;
+      return nullptr;
+    };
+    auto lookup=[&](const QString& name){return find(find,window->contentItem(),name);};
+    auto* live=lookup("phantomOriginalLive");QVERIFY(live);
+    live->setProperty("touchMixer",false);live->setProperty("hubOpen",true);
+    auto* dial=lookup("phantomDeck0EchoDial");QVERIFY(dial);
+    QTRY_VERIFY_WITH_TIMEOUT(dial->isVisible()&&dial->isEnabled(),1500);
+    // Desktop keyboard manipulation of the real Qt Quick Dial, not a direct
+    // property write or direct backend command masquerading as interaction.
+    dial->forceActiveFocus();
+    for(int i=0;i<60;++i)QTest::keyClick(window,Qt::Key_Right);
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("echo").toDouble()>.25,1500);
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(dial->property("value").toDouble()-studio.state(0).value("echo").toDouble())<.02,1500);
+    QCOMPARE(studio.state(1).value("echo").toDouble(),0.);
+    studio.setControlsLocked(true);QTRY_VERIFY_WITH_TIMEOUT(!dial->isEnabled(),1000);
+    studio.setControlsLocked(false);QTRY_VERIFY_WITH_TIMEOUT(dial->isEnabled(),1000);
+    live->setProperty("touchMixer",true);
+    auto* touch=QTest::createTouchDevice();
+    for(const QSize& size:{QSize(390,844),QSize(844,390)}) {
+      window->resize(size);QTest::qWait(160);
+      QTRY_VERIFY_WITH_TIMEOUT(lookup("phantomDeck0EchoFader")!=nullptr,1500);
+      auto* fader=lookup("phantomDeck0EchoFader");auto* scroll=lookup("phantomTouchMixerScroll");QVERIFY(fader&&scroll);
+      QTRY_VERIFY_WITH_TIMEOUT(fader->isVisible()&&fader->isEnabled(),1500);
+      const qreal top=fader->mapToItem(scroll,QPointF()).y()+scroll->property("contentY").toDouble();
+      const qreal maxY=std::max(0.,scroll->property("contentHeight").toDouble()-scroll->height());
+      scroll->setProperty("contentY",std::clamp(top-8.,0.,maxY));
+      QTest::qWait(100);
+      const auto at=[&](double value){
+        return fader->mapToScene(QPointF(11.+(fader->width()-22.)*value,fader->height()-16.)).toPoint();
+      };
+      QVERIFY(QRect(QPoint(),window->size()).contains(at(.05)));
+      QVERIFY(QRect(QPoint(),window->size()).contains(at(.95)));
+      QTest::touchEvent(window,touch).press(0,at(.05),window);
+      QTest::touchEvent(window,touch).release(0,at(.05),window);
+      QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("echo").toDouble()<.1,1500);
+      QTest::touchEvent(window,touch).press(0,at(.95),window);
+      QTest::touchEvent(window,touch).release(0,at(.95),window);
+      QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("echo").toDouble()>.90,1500);
+      QTRY_VERIFY_WITH_TIMEOUT(fader->property("shown").toDouble()>.90,1500);
+      QCOMPARE(studio.state(1).value("echo").toDouble(),0.);
+      studio.setSafeMode(true);QTRY_VERIFY_WITH_TIMEOUT(!fader->isEnabled(),1000);
+      studio.setSafeMode(false);QTRY_VERIFY_WITH_TIMEOUT(fader->isEnabled(),1000);
+    }
+    // Retain the actual UI-selected amount, replace only the diagnostic
+    // fixture's PCM with a synthetic impulse, inspect real engine output.
+    auto& e=studio.audioEngine();
+    std::vector<float> left(48000),right(48000);left[1024]=.3f;
+    e.loadDeckBuffer(0,left,right,120);
+    auto& d=e.deck(0);d.trim.reset(1.f);d.volume.reset(1.f);d.pfl=true;
+    djfila::HardwareCapabilities caps;caps.physicalOutputChannels=4;e.setHardwareCapabilities(caps);
+    e.setSplitCue(false,0.f);e.setCrossfader(0.f,djfila::CrossfaderCurve::Linear);
+    studio.perform({{"id",0},{"op","play"},{"value",1}});
+    auto render=[&]{
+      std::array<float,2> peaks{};
+      for(int block=0;block<55;++block) {
+        float l[256]{},r[256]{},p[256]{},q[256]{};
+        djfila::EngineOutputs out{};out.masterL=l;out.masterR=r;out.headphoneL=p;out.headphoneR=q;
+        e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,256);
+        for(int n=0;n<256;++n) {
+          const int sample=block*256+n;
+          if(sample>=1024&&sample<1100)peaks[0]=std::max(peaks[0],std::abs(p[n]));
+          if(sample>=13024&&sample<13100)peaks[1]=std::max(peaks[1],std::abs(p[n]));
+        }
+      }
+      return peaks;
+    };
+    const auto wet=render();QVERIFY(wet[0]>.1f && wet[1]>.05f);
+    studio.setSafeMode(true);
+    studio.perform({{"id",0},{"op","seek"},{"value",0.}});
+    const auto safe=render();QVERIFY(safe[0]>.1f && safe[1]<.001f);
+    studio.setSafeMode(false);
+    studio.perform({{"id",0},{"op","echo"},{"value",0.}});
+    studio.perform({{"id",0},{"op","seek"},{"value",0.}});
+    const auto dry=render();QVERIFY(dry[0]>.1f && dry[1]<.001f);
+    QCOMPARE(studio.deckTransportState(0).value("echo").toDouble(),0.);
+    QVERIFY2(warnings.isEmpty(),"Echo controls must not introduce QML warnings");
+  }
+
   void testLocalTransportCueButtonAndLifecycle() {
     auto storage=std::make_unique<djfila::StudioBackend>();auto& studio=*storage;
     QVERIFY(studio.loadDemoTracks());
@@ -3984,13 +4079,13 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(bpmLblA->property("text").toString().contains(QStringLiteral("BPM")), 1500);
     QTRY_COMPARE_WITH_TIMEOUT(bpmLblB->property("text").toString(), QStringLiteral("BPM unknown"), 1500);
 
-    // 3. Honest unavailable controls in Live.qml: desktop Echo dial & Pad FX mode 3 must be disabled.
+    // 3. Deck Echo is implemented; independent Pad FX mode 3 remains unavailable.
     live->setProperty("touchMixer", false);
     live->setProperty("hubOpen", true);
     QTest::qWait(50);
     auto* echoDial0 = findVisual(findVisual, live, QStringLiteral("phantomDeck0EchoDial"));
     QVERIFY(echoDial0 != nullptr);
-    QCOMPARE(echoDial0->isEnabled(), false);
+    QCOMPARE(echoDial0->isEnabled(), true);
     live->setProperty("hubOpen", false);
     QTest::qWait(40);
 

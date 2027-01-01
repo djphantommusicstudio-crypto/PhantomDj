@@ -48,6 +48,7 @@ void AudioEngine::prepare(double sampleRate, std::size_t maxBlockSize) {
     decks_[i].trim.prepare(sampleRate_, 10.0f);
     decks_[i].volume.prepare(sampleRate_, 10.0f);
     decks_[i].keyShifter.reset();
+    decks_[i].echo.prepare(sampleRate_);
     setDeckEq(i, 0.0f, 0.0f, 0.0f, false);
     setDeckFilter(i, 0.0f);
   }
@@ -107,6 +108,7 @@ void AudioEngine::loadDeckBuffer(std::size_t deckIdx, const std::vector<float>& 
   d.bpm = std::isfinite(bpm) && bpm>=40.0f && bpm<=260.0f ? bpm : 120.0f;
   d.loopEnabled = false;
   d.keyShifter.reset();
+  d.echo.reset();
 }
 
 void AudioEngine::setDeckEq(std::size_t idx, float lowDb, float midDb, float highDb, bool isolator) {
@@ -156,6 +158,7 @@ void AudioEngine::setDeckLoop(std::size_t idx, double startSample, double endSam
 
 void AudioEngine::setDeckScratch(std::size_t idx, bool active, float velocity) {
   auto& d = decks_.at(idx);
+  if (active!=d.scratching)d.echo.reset();
   if (active && !d.scratching) {
     d.slipHead = d.playhead;
   } else if (!active && d.scratching && d.slipMode) {
@@ -193,6 +196,7 @@ bool AudioEngine::startDeckTransition(int outgoing,double seconds,double incomin
   if(!to.playing && target!=to.playhead) {
     to.playhead=target;to.starvedFrames=0;to.decodeStatus.store(PlaybackAvailability::Ready);
     if(to.keyLock)to.keyShifter.reset();
+    to.echo.reset();
   }
   transitionInitial_[outgoing]=transitionHold_?heldGain(outgoing,0):crossfadeGain(crossPos_,crossCurve_,outgoing==1);
   transitionInitial_[outgoing^1]=to.playing?(transitionHold_?heldGain(outgoing^1,0):crossfadeGain(crossPos_,crossCurve_,outgoing==0)):0.f;
@@ -362,6 +366,7 @@ void AudioEngine::setEmergencyMicMute(bool mute) noexcept {
 }
 
 void AudioEngine::setSafeMode(bool on) noexcept {
+  if(on)echoResetGeneration_.fetch_add(1,std::memory_order_release);
   safeMode_.store(on, std::memory_order_relaxed);
   for (auto& m : mics_) m.rack.setSafeMode(on);
 }
@@ -429,7 +434,10 @@ float AudioEngine::crossfadeGain(float x, CrossfaderCurve curve, bool isRight) c
 void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* pflL, float* pflR, std::size_t n) noexcept {
   auto& d = decks_[idx];
   const std::size_t len = d.frames();
+  const auto resetGeneration=echoResetGeneration_.load(std::memory_order_acquire);
+  if(d.echoResetGeneration!=resetGeneration){d.echoResetGeneration=resetGeneration;d.echo.reset();}
   if (!len || (!d.playing && !d.scratching)) {
+    d.echo.reset();
     d.starvedFrames=0;
     if (!len && d.playing) { d.playing=false; d.scratching=false; d.decodeStatus.store(PlaybackAvailability::EndOfStream); }
     if (d.transportCueHeld && !d.playing) {
@@ -475,6 +483,7 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
     float sL, sR;
     if (d.stream) {
       if (!d.stream->sample(i0, frac, sL, sR)) {
+        d.echo.reset();
         if(transitionStatus_==DeckTransitionStatus::Running && idx==std::size_t(transitionOutgoing_^1))
           transitionRecoveryRemaining_=64;
         auto availability=d.stream->availability(i0);
@@ -539,6 +548,12 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
       }
     }
 
+    // Deck echo before ordinary PFL/fader. Preview, all-kill, scratch,
+    // and Safe Mode bypass and discard every delayed sample immediately.
+    if((d.fxSend>0.f || d.echo.active()) && !d.cuePreviewOnly && !d.scratching && !killAll && !safeMode_.load(std::memory_order_relaxed))
+      d.echo.process(d.fxSend,sL,sR);
+    else d.echo.reset();
+
     // True Pre-Fader Listen (PFL) & hard master-isolated transition preview.
     if (d.pfl || d.cuePreviewOnly) {
       pflL[i] += sL;
@@ -566,6 +581,7 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
     d.playhead=std::clamp(d.transportCueFrame,0.,double(len?len-1:0));
     if (d.keyLock) d.keyShifter.reset();
   }
+  if(!d.playing && !d.scratching)d.echo.reset();
   d.peakMeter = pk;
 }
 

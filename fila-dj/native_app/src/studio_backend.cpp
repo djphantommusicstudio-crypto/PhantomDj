@@ -444,6 +444,8 @@ StudioBackend::StudioBackend(QObject* parent)
   phantomStartupTrace("backend: MIDI initialized");
   connect(&link_, &PhantomLinkService::linkNotice, this, &StudioBackend::problem);
   connect(&link_, &PhantomLinkService::hostRemoteCommand, this, [this](const QString&, const QVariantMap& cmd) {
+    // Deck Echo stays local-only until its Link contract is verified.
+    if (cmd.value("op").toString()==QLatin1String("echo")) return;
     perform(cmd);
   });
   connect(&link_, &PhantomLinkService::hostRemoteJog, this, [this](const QString&, int deckIdx, bool touching, double velocity, double bend) {
@@ -586,6 +588,7 @@ void StudioBackend::stopOutput(const QString& reason) {
     auto& d=engine_.deck(i);
     d.playing=false;
     d.transportCueDown=false;d.transportCueHeld=false;
+    d.echo.reset();
     engine_.setDeckScratch(i,false,0.f);
   }
   if (recorder_.active()) stopMultitrackRecording();
@@ -1861,6 +1864,7 @@ void StudioBackend::perform(const QVariantMap& cmd) {
   const double v = cmd.value(QStringLiteral("value")).toDouble();
   if (!std::isfinite(v)) return;
 
+  if(op==QLatin1String("echo") && (linkClientRequested_ || link_.status().value("role")==QLatin1String("client")))return;
   // A controller never falls through to local playback during pairing, reconnect
   // or a lost connection. The host remains the sole owner of remote playback.
   const auto linkStatus = link_.status();
@@ -1943,6 +1947,10 @@ void StudioBackend::perform(const QVariantMap& cmd) {
   } else if(op=="seek")submitManualControl({AudioControlOp::SeekFraction,id,v});
   else if(op=="trim")submitManualControl({AudioControlOp::Trim,id,v});
   else if(op=="filter")submitManualControl({AudioControlOp::Filter,id,v});
+  else if(op=="echo") {
+    if (!d.frames() || d.cuePreviewOnly || (safeMode() && v>0.)) return;
+    submitManualControl({AudioControlOp::Echo,id,v});
+  }
   else if(op=="keyLock")submitManualControl({AudioControlOp::KeyLock,id,0,0,0,0,v>=0.5});
   else if(op=="slip")submitManualControl({AudioControlOp::Slip,id,0,0,0,0,v>=0.5});
   else if(op=="reverse")submitManualControl({AudioControlOp::Reverse,id,0,0,0,0,v>=0.5});
