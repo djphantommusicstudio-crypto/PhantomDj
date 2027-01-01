@@ -842,11 +842,21 @@ private slots:
     QVERIFY(!qml.rootObjects().isEmpty());
     auto* win=qobject_cast<QQuickWindow*>(qml.rootObjects().first());QVERIFY(win);
     win->setProperty("splashVisible",false);win->setProperty("activeWorkspace",0);win->resize(390,844);win->show();
+    // Mirror the proven Hub touch fixture: QML text bindings can already
+    // be correct before the first exposed/polished frame and hit geometry.
+    QTRY_VERIFY_WITH_TIMEOUT(win->isExposed(),1500);
+    QTest::qWait(1100);
+    (void)win->grabWindow();
+    QTest::qWait(40);
     auto findVisual=[](auto&& self,QQuickItem* item,const QString& name)->QQuickItem* {
       if(!item)return nullptr;if(item->objectName()==name)return item;
       for(auto* child:item->childItems())if(auto* found=self(self,child,name))return found;
       return nullptr;
     };
+    auto* liveForHit=findVisual(findVisual,win->contentItem(),QStringLiteral("phantomOriginalLive"));
+    QVERIFY(liveForHit);
+    QVERIFY(!liveForHit->property("externalModalOpen").toBool());
+    QVERIFY(!liveForHit->property("hubOpen").toBool());
     auto* bpmA=findVisual(findVisual,win->contentItem(),QStringLiteral("phantomDeckBpm0"));
     auto* bpmB=findVisual(findVisual,win->contentItem(),QStringLiteral("phantomDeckBpm1"));
     QVERIFY(bpmA&&bpmB);
@@ -854,10 +864,22 @@ private slots:
     auto* syncB=findVisual(findVisual,win->contentItem(),QStringLiteral("phantomDeckSync1"));
     QVERIFY(syncA&&syncB);
     auto* touch=QTest::createTouchDevice();
-    auto tap=[&](QQuickItem* item) {
-      const QPoint p=item->mapToScene(QPointF(item->width()/2.,item->height()/2.)).toPoint();
+    auto tap=[&](QQuickItem* item) -> bool {
+      QSignalSpy clicked(item,SIGNAL(clicked()));
+      const QPoint p=item->mapToScene(item->boundingRect().center()).toPoint();
+      qInfo() << "Sync touch target" << item->objectName() << "scene" << p
+              << "item size" << item->width() << item->height()
+              << "window" << win->size() << "exposed" << win->isExposed()
+              << "visible" << item->isVisible() << "enabled" << item->isEnabled();
+      if (!clicked.isValid() || !win->isExposed() || !QRect(QPoint(0,0),win->size()).contains(p) ||
+          item->width()<=0 || item->height()<=0 || !item->isVisible() || !item->isEnabled()) return false;
       QTest::touchEvent(win,touch).press(0,p,win);
+      QTest::qWait(35);
+      qInfo() << "Sync touch pressed" << item->property("pressed").toBool() << "down" << item->property("down").toBool();
       QTest::touchEvent(win,touch).release(0,p,win);
+      QTest::qWait(35);
+      qInfo() << "Sync touch clicked" << clicked.count();
+      return clicked.count()==1;
     };
     QTRY_COMPARE_WITH_TIMEOUT(bpmA->property("text").toString(),QStringLiteral("Analyzing…"),1500);
     QTRY_COMPARE_WITH_TIMEOUT(bpmB->property("text").toString(),QStringLiteral("BPM unknown"),1500);
@@ -867,7 +889,7 @@ private slots:
       QVERIFY(button->isVisible() && button->isEnabled());
       const auto oldRate=studio.deckTransportState(i).value("speed").toDouble();
       const int previous=syncProblem.count();
-      tap(button);
+      QVERIFY2(tap(button),"Real touch did not activate the mapped Sync button; inspect scene/press/click diagnostics");
       QTRY_VERIFY_WITH_TIMEOUT(syncProblem.count()>previous,1500);
       QVERIFY(syncProblem.last().at(0).toString().contains(i==0?"Deck A BPM is analyzing":"Deck B BPM is unknown"));
       QCOMPARE(studio.deckTransportState(i).value("speed").toDouble(),oldRate);
@@ -940,7 +962,7 @@ private slots:
       QVERIFY(studio.deckTransportState(0).value("playing").toBool()==playing);
       QVERIFY(studio.deckTransportState(1).value("playing").toBool()==playing);
       for (const QSize size : {QSize(390,844),QSize(844,390),QSize(1200,780)}) {
-        win->resize(size);QTest::qWait(100);
+        win->resize(size);QTest::qWait(100);(void)win->grabWindow();QTest::qWait(40);
         for (int i=0;i<2;++i) {
           const auto suffix=QString::number(i);
           auto* title=findVisual(findVisual,live,QStringLiteral("phantomDeckTitleRegion")+suffix);
@@ -955,7 +977,7 @@ private slots:
           studio.perform({{"id",i},{"op","tempo"},{"value",0.94}});
           if (playing) QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
           QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.deckTransportState(i).value("speed").toDouble()-.94)<.001,1500);
-          tap(button);
+          QVERIFY2(tap(button),"Real touch did not activate the mapped Sync button; inspect scene/press/click diagnostics");
           if (playing) QCOMPARE(io.pullTransport(packet.data(),packet.size()),qint64(packet.size()));
           QTRY_VERIFY_WITH_TIMEOUT(std::abs(effective(i)-effective(1-i))<.15,1500);
           QTRY_VERIFY_WITH_TIMEOUT(studio.deckSyncState(i).value("state").toInt()>=1,1500);
@@ -1807,9 +1829,11 @@ private slots:
     eng.deck(0).bpm = 124.0f; eng.deck(0).rate = 1.0f;
     eng.deck(1).bpm = 124.0f; eng.deck(1).rate = 1.0f;
     const double beatFrames = (60.0 / 124.0) * 48000.0;
-    studio.setDownbeatHere(0);
-    studio.setDownbeatHere(1);
-    eng.deck(0).playhead = 0.0;
+    QVERIFY(eng.deck(0).loopEnabled); QVERIFY(eng.deck(1).loopEnabled);
+    eng.deck(0).loopEnabled=false; eng.deck(1).loopEnabled=false;
+    eng.deck(0).keyLock=false; eng.deck(1).keyLock=false;
+    eng.deck(0).playhead=0.0; eng.deck(1).playhead=0.0;
+    QVERIFY(studio.setDownbeatHere(0)); QVERIFY(studio.setDownbeatHere(1));
     eng.deck(1).playhead = beatFrames * 0.5; // Half-beat off -> Tempo matched ONLY
     QCOMPARE(studio.deckSyncState(0).value("state").toInt(), 1);
     QCOMPARE(studio.deckSyncState(0).value("label").toString(), QStringLiteral("Tempo"));
@@ -1822,12 +1846,24 @@ private slots:
     QCOMPARE(studio.deckSyncState(0).value("state").toInt(), 3);
     QCOMPARE(studio.deckSyncState(0).value("label").toString(), QStringLiteral("Phrase"));
 
+    // Demo loops must not be misreported as phase-aligned.
+    eng.deck(0).loopEnabled=true; eng.deck(1).loopEnabled=true;
+    QCOMPARE(studio.deckSyncState(0).value("state").toInt(),1);
+    QCOMPARE(studio.deckSyncState(0).value("label").toString(),QStringLiteral("Tempo"));
+    eng.deck(0).loopEnabled=false; eng.deck(1).loopEnabled=false;
+    QCOMPARE(studio.deckSyncState(0).value("state").toInt(),3);
+
     // Different source BPMs can still have identical beat phase after pitch
     // matching. The source-frame grid must use its unpitched BPM.
     eng.deck(1).bpm = 100.0f; eng.deck(1).rate = 1.24f;
     eng.deck(0).playhead = beatFrames * 0.75;
     eng.deck(1).playhead = 48000.0 * 60.0 / 100.0 * 0.75;
     QCOMPARE(studio.deckSyncState(0).value("state").toInt(), 3);
+    eng.deck(1).keyLock=true;
+    QCOMPARE(studio.deckSyncState(0).value("state").toInt(),1);
+    QCOMPARE(studio.deckSyncState(0).value("label").toString(),QStringLiteral("Tempo"));
+    eng.deck(1).keyLock=false;
+    QCOMPARE(studio.deckSyncState(0).value("state").toInt(),3);
     eng.deck(1).bpm = 124.0f; eng.deck(1).rate = 1.0f;
     eng.deck(0).playhead = 0.0; eng.deck(1).playhead = 0.0;
 
