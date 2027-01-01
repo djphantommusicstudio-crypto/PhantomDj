@@ -434,6 +434,13 @@ private:
   bool midiAutoAttempted_{false};
   std::array<std::uint64_t,4> midiJogGeneration_{};
   std::array<bool,4> midiJogActive_{};
+  // Native VCI-300 top-touch gesture and rim nudge are separate from Learn's
+  // generic timed relative jog. Timers are owned by the Qt backend.
+  std::array<QTimer*,2> midiVciScratchIdle_{};
+  std::array<quint32,2> midiVciScratchEpoch_{}, midiVciNudgeEpoch_{};
+  std::array<bool,2> midiVciScratchActive_{}, midiVciNudgeActive_{};
+  bool midiVciLocalAllowed() const;
+  void releaseMidiVciDeck(int deck);
 #ifdef Q_OS_ANDROID
   QVariantMap midiAndroidState_;
 #endif

@@ -109,6 +109,7 @@ struct MidiControllerManager::PlatformHandles {
   std::array<Packet,kQueueSize> queue{};
   std::atomic<unsigned> write{0}, read{0};
   std::atomic<std::uint64_t> received{0}, dropped{0};
+  std::uint64_t handledDrops{}; // application-thread owner only
   std::atomic<HMIDIIN> acceptedInput{nullptr};
 
   static void CALLBACK midiInProc(HMIDIIN handle, UINT msg, DWORD_PTR instance,
@@ -116,14 +117,15 @@ struct MidiControllerManager::PlatformHandles {
     // WinMM forbids calling multimedia APIs from its callback. Do not acquire
     // the mapping mutex, allocate strings, save profiles, or call QObject code
     // here: midiInStop/Close can wait for this callback to return.
-    if ((msg!=MIM_DATA && msg!=MIM_MOREDATA) || !instance) return;
+    if ((msg!=MIM_DATA && msg!=MIM_MOREDATA && msg!=MIM_ERROR) || !instance) return;
     auto* self=reinterpret_cast<PlatformHandles*>(instance);
     if (self->acceptedInput.load(std::memory_order_acquire)!=handle) return;
     self->received.fetch_add(1,std::memory_order_relaxed);
+    if(msg==MIM_ERROR){self->dropped.fetch_add(1,std::memory_order_release);return;}
     const auto w=self->write.load(std::memory_order_relaxed);
     const auto next=(w+1)%kQueueSize;
     if (next==self->read.load(std::memory_order_acquire)) {
-      self->dropped.fetch_add(1,std::memory_order_relaxed);
+      self->dropped.fetch_add(1,std::memory_order_release);
       return;
     }
     self->queue[w]={bytes,timestamp};
@@ -188,6 +190,7 @@ bool MidiControllerManager::installVestaxVci300BasicIfEmpty(const std::string& d
   if (!isVestaxVci300DeviceName(deviceName)) return false;
   std::lock_guard<std::mutex> lock(mu_);
   if (!byKey_.empty()) return false;
+  resetVestaxJogLocked();
   profileName_="Vestax VCI-300 - Basic";
   profileVendor_="Vestax";
   profileModel_="VCI-300";
@@ -307,8 +310,10 @@ void MidiControllerManager::refreshDevices() {
       outputs_.push_back(std::move(info));
     }
   }
-  if (handles_->inHandle && std::none_of(inputs_.begin(),inputs_.end(),[](const auto& d){return d.connected;}))
+  if (handles_->inHandle && std::none_of(inputs_.begin(),inputs_.end(),[](const auto& d){return d.connected;})) {
     handles_->closeInput();
+    resetVestaxJogLocked();
+  }
   if (handles_->outHandle && std::none_of(outputs_.begin(),outputs_.end(),[](const auto& d){return d.connected;})) {
     midiOutClose(handles_->outHandle);
     handles_->outHandle=nullptr;
@@ -317,7 +322,7 @@ void MidiControllerManager::refreshDevices() {
 #endif
 }
 
-void MidiControllerManager::pollHardwareInput() {
+bool MidiControllerManager::pollHardwareInput() {
 #ifdef _WIN32
   // Called regularly by the owning application. Copy the packet/name under
   // the mutex, but invoke registered callbacks after releasing it.
@@ -326,7 +331,18 @@ void MidiControllerManager::pollHardwareInput() {
     std::string name;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      if (!handles_->inHandle || !handles_->pop(packet)) break;
+      if (!handles_->inHandle) break;
+      const auto dropped=handles_->dropped.load(std::memory_order_acquire);
+      if (dropped!=handles_->handledDrops) {
+        handles_->handledDrops=dropped;
+        // A lost MSB, LSB or touch release makes the entire queued gesture
+        // suspect. Discard unread packets and rebaseline; caller releases
+        // its owned gestures before processing any new packets.
+        handles_->read.store(handles_->write.load(std::memory_order_acquire),std::memory_order_release);
+        resetVestaxJogLocked();
+        return true;
+      }
+      if (!handles_->pop(packet)) break;
       name=handles_->inName;
     }
     processIncomingMessage(static_cast<uint8_t>(packet.bytes & 0xFFu),
@@ -335,6 +351,7 @@ void MidiControllerManager::pollHardwareInput() {
         name.empty() ? "winmm" : name,static_cast<uint64_t>(packet.timestamp));
   }
 #endif
+  return false;
 }
 
 std::vector<MidiDeviceInfo> MidiControllerManager::inputDevices() const {
@@ -358,6 +375,8 @@ bool MidiControllerManager::openInputDevice(int deviceId) {
   handles_->closeInput();
   handles_->received.store(0,std::memory_order_relaxed);
   handles_->dropped.store(0,std::memory_order_relaxed);
+  handles_->handledDrops=0;
+  resetVestaxJogLocked();
   for (auto& d : inputs_) d.connected=false;
   HMIDIIN h = nullptr;
   MMRESULT res = midiInOpen(&h, static_cast<UINT>(deviceId),
@@ -426,6 +445,7 @@ bool MidiControllerManager::openOutputDevice(int deviceId) {
 
 void MidiControllerManager::closeAllDevices() {
   std::lock_guard<std::mutex> lock(mu_);
+  resetVestaxJogLocked();
 #ifdef _WIN32
   handles_->closeInput();
   if (handles_->outHandle) {
@@ -486,6 +506,7 @@ void MidiControllerManager::setPlatformSendCallback(PlatformSendCallback cb) {
 
 void MidiControllerManager::startLearn(const std::string& targetAction, MidiControlType type) {
   std::lock_guard<std::mutex> lock(mu_);
+  resetVestaxJogLocked();
   learning_ = !targetAction.empty();
   learnTarget_ = targetAction;
   learnType_ = type;
@@ -510,16 +531,19 @@ std::string MidiControllerManager::learnTarget() const {
 void MidiControllerManager::addOrUpdateMapping(const MidiMappingEntry& entry) {
   if (entry.midiKey.empty() || entry.target.empty()) return;
   std::lock_guard<std::mutex> lock(mu_);
+  resetVestaxJogLocked();
   byKey_[entry.midiKey] = entry;
 }
 
 bool MidiControllerManager::removeMapping(const std::string& midiKey) {
   std::lock_guard<std::mutex> lock(mu_);
+  resetVestaxJogLocked();
   return byKey_.erase(midiKey) > 0;
 }
 
 void MidiControllerManager::clearMappings() {
   std::lock_guard<std::mutex> lock(mu_);
+  resetVestaxJogLocked();
   byKey_.clear();
 }
 
@@ -535,6 +559,7 @@ std::vector<MidiMappingEntry> MidiControllerManager::mappings() const {
 
 void MidiControllerManager::setProfileMetadata(const std::string& name, const std::string& vendor, const std::string& model) {
   std::lock_guard<std::mutex> lock(mu_);
+  resetVestaxJogLocked();
   profileName_ = name;
   profileVendor_ = vendor;
   profileModel_ = model;
@@ -616,6 +641,7 @@ int MidiControllerManager::importProfileJson(const std::string& json) {
   }
 
   std::lock_guard<std::mutex> lock(mu_);
+  if (!parsed.empty()) resetVestaxJogLocked();
   if (!name.empty()) profileName_ = name;
   if (!vendor.empty()) profileVendor_ = vendor;
   if (!model.empty()) profileModel_ = model;
@@ -637,6 +663,117 @@ int MidiControllerManager::loadProfileFromFile(const std::string& filePath) {
   std::ostringstream oss;
   oss << in.rdbuf();
   return importProfileJson(oss.str());
+}
+
+void MidiControllerManager::resetVestaxJogInput() {
+  std::lock_guard<std::mutex> lock(mu_);
+  resetVestaxJogLocked();
+}
+
+// VCI-300 sends an absolute cyclic 14-bit platter position in two CCs,
+// not a 7-bit relative encoder. Its top sensor and mode button are notes.
+// Hardware data: https://github.com/mixxxdj/mixxx/wiki/Vestax-Vci-300
+// and Mixxx's VCI-300 controller documentation (1600 steps/revolution).
+// Implementation is independent of that project's script and uses PHANTOM's
+// own transport commands, without sending speculative LED messages.
+bool MidiControllerManager::decodeVestaxControlsLocked(uint8_t status,uint8_t data1,uint8_t data2,
+                                                  uint64_t time,MidiControlEvent& event) {
+  constexpr uint8_t high[2]={0x1c,0x1d},low[2]={0x3c,0x3d};
+  constexpr uint8_t touch[2]={0x53,0x54},mode[2]={0x2d,0x40};
+  constexpr uint8_t pitchHigh[2]={0x0d,0x13},pitchLow[2]={0x2d,0x33};
+  if(status!=0xb0 && status!=0x90 && status!=0x80) return false;
+  for(int d=0;d<2;++d) {
+    if(status==0xb0 && (data1==pitchHigh[d] || data1==pitchLow[d])) {
+      // Unlike the platter, the physical slider is absolute (9 effective
+      // bits). The low CC uses its two most significant value bits.
+      if(byKey_.contains(makeMidiKey(0xb0,pitchHigh[d])) ||
+         byKey_.contains(makeMidiKey(0xb0,pitchLow[d])))return false;
+      auto& fader=vestaxJogs_[d];
+      if(data1==pitchHigh[d]) {
+        fader.pitchHigh=data2<=127?data2:-1;
+        fader.pitchHighTime=time;
+        return true;
+      }
+      const int highValue=fader.pitchHigh;fader.pitchHigh=-1;
+      if(highValue<0 || data2>127 || (data2&31) || time<fader.pitchHighTime ||
+         time-fader.pitchHighTime>100)return true;
+      const int value=(highValue<<2)|(data2>>5);
+      // The factory slider's midpoint is an exact neutral, with unequal
+      // endpoint step counts (256 below, 255 above).
+      const float signedSpeed=float(256-value)/float(value<=256?256:255);
+      event.target=d==0?"deckA.vciTempo":"deckB.vciTempo";
+      event.type=MidiControlType::Fader;event.normalizedValue=.5f*(1.f+signedSpeed);
+      return true;
+    }
+    const bool isCc=status==0xb0;
+    if(isCc ? (data1!=high[d] && data1!=low[d]) : (data1!=touch[d] && data1!=mode[d]))continue;
+    // A custom mapping of any half, touch, or mode key owns that deck's
+    // complete platter gesture. Never interpret half of a user's mapping.
+    if(byKey_.contains(makeMidiKey(0xb0,high[d])) || byKey_.contains(makeMidiKey(0xb0,low[d])) ||
+       byKey_.contains(makeMidiKey(0x90,touch[d])) || byKey_.contains(makeMidiKey(0x80,touch[d])) ||
+       byKey_.contains(makeMidiKey(0x90,mode[d])) || byKey_.contains(makeMidiKey(0x80,mode[d]))) return false;
+    auto& jog=vestaxJogs_[d];
+    const char* prefix=d==0?"deckA.":"deckB.";
+    if(data2>127) {
+      jog.high=jog.position=-1;
+      return true;
+    }
+    if(!isCc) {
+      const bool pressed=status==0x90 && data2>0;
+      if(data1==touch[d]) {
+        if(jog.touched==pressed)return true;
+        jog.touched=pressed;
+        // Do not use a partial coordinate straddling a touch edge.
+        if(jog.high>=0) jog.position=-1;
+        jog.high=-1;
+        if(jog.scratchMode) {
+          event.target=std::string(prefix)+"vciTouch";
+          event.type=MidiControlType::Button;event.pressed=pressed;
+        }
+      } else {
+        const bool toggle=pressed && !jog.scratchButtonDown;
+        jog.scratchButtonDown=pressed;
+        if(toggle) {
+          jog.scratchMode=!jog.scratchMode;
+          if(jog.touched) {
+            event.target=std::string(prefix)+"vciTouch";
+            event.type=MidiControlType::Button;event.pressed=jog.scratchMode;
+          }
+        }
+      }
+      return true;
+    }
+    if(data1==high[d]) {
+      // A second high byte without its low byte means an incomplete pair.
+      if(jog.high>=0)jog.position=-1;
+      jog.high=data2;jog.highTime=time;
+      return true;
+    }
+    if(jog.high<0 || time<jog.highTime || time-jog.highTime>100) {
+      jog.high=jog.position=-1;
+      return true;
+    }
+    const int position=(jog.high<<7)|data2;
+    jog.high=-1;
+    const int previous=jog.position;
+    const uint64_t previousTime=jog.positionTime;
+    jog.position=position;jog.positionTime=time;
+    if(previous<0)return true; // first coordinate (or after loss) is a baseline
+    int delta=position-previous;
+    if(delta>=8192)delta-=16384;
+    else if(delta< -8192)delta+=16384;
+    if(!delta || std::abs(delta)>512 || time<previousTime)return true;
+    const bool scratch=jog.scratchMode && jog.touched;
+    event.target=std::string(prefix)+(scratch?"vciScratch":"vciNudge");
+    event.type=MidiControlType::JogWheel;event.pressed=true;
+    event.relativeDelta=float(delta);
+    // 1600 counts/revolution at 33 1/3 RPM = 8/9 counts/ms.
+    // Bound both timer jitter and playback velocity; no discontinuous seek.
+    const auto dt=std::clamp<uint64_t>(time-previousTime,1,20);
+    event.platterVelocity=std::clamp(float(delta)/(float(dt)*(8.f/9.f)),-4.f,4.f);
+    return true;
+  }
+  return false;
 }
 
 void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1, uint8_t data2,
@@ -673,6 +810,18 @@ void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1
       learnCb = onLearn_;
       didLearn = true;
     } else if (matchesProfile && !learning_ && channelMessage) {
+      // Raw WinMM timestamps (including zero) are relative to the current
+      // device open. Do not mix those with a wall-clock substitute.
+#ifdef _WIN32
+      const auto controlTime=timestampMs;
+#else
+      const auto controlTime=timestampMs?timestampMs:msg.timestampMs;
+#endif
+      if(namedVciProfile && decodeVestaxControlsLocked(status,data1,data2,controlTime,ctrlEvent)) {
+        if(!ctrlEvent.target.empty()) {
+          ctrlEvent.deviceName=deviceName;ctrlCb=onControl_;emitCtrl=true;
+        }
+      } else {
       auto it = byKey_.find(key);
       if (it==byKey_.end() && msgType==0x80u)
         it=byKey_.find(makeMidiKey(static_cast<uint8_t>(0x90u | (status & 0x0Fu)),data1));
@@ -708,6 +857,7 @@ void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1
         }
         ctrlCb = onControl_;
         emitCtrl = true;
+      }
       }
     }
   }

@@ -50,7 +50,9 @@ void AudioEngine::prepare(double sampleRate, std::size_t maxBlockSize) {
     decks_[i].keyShifter.reset();
     decks_[i].echo.prepare(sampleRate_);
     decks_[i].padEcho.prepare(sampleRate_);
-    decks_[i].cancelBackJump();decks_[i].clearHalfSpeed();decks_[i].backJumpGain=1.f;++decks_[i].transportRevision;
+    decks_[i].cancelBackJump();decks_[i].clearHalfSpeed();decks_[i].clearControllerNudge();
+    if(decks_[i].controllerScratching){decks_[i].controllerScratching=false;decks_[i].scratching=false;decks_[i].scratchVelocity=0.f;}
+    decks_[i].backJumpGain=1.f;++decks_[i].transportRevision;
     setDeckEq(i, 0.0f, 0.0f, 0.0f, false);
     setDeckFilter(i, 0.0f);
   }
@@ -97,6 +99,8 @@ void AudioEngine::loadDeckBuffer(std::size_t deckIdx, const std::vector<float>& 
   // A replacement invalidates queued cue gestures and never carries an
   // audition forward into the newly installed source.
   if (d.transportCueHeld) d.playing=false;
+  if(d.controllerScratching){d.controllerScratching=false;d.scratching=false;d.scratchVelocity=0.f;}
+  d.clearControllerNudge();
   d.transportCueFrame=0.0;
   ++d.transportCueEpoch;++d.transportRevision;d.cancelBackJump();d.clearHalfSpeed();d.backJumpGain=1.f;d.backJumpResult=0;
   d.transportCueDown=false; d.transportCueHeld=false;
@@ -116,6 +120,7 @@ void AudioEngine::loadDeckBuffer(std::size_t deckIdx, const std::vector<float>& 
 // Shared source-frame seek semantics. Ordinary transport keeps its existing
 // clamp, decoder retry and pitch/echo discontinuity handling.
 void AudioEngine::seekDeckFrame(DeckState& d,double frame) noexcept {
+  d.clearControllerNudge();
   d.playhead=std::clamp(frame,0.,double(d.frames()?d.frames()-1:0));
   d.starvedFrames=0;
   if(d.stream && d.decodeStatus.load()==PlaybackAvailability::Failed)d.stream->retry();
@@ -183,6 +188,8 @@ void AudioEngine::setDeckScratch(std::size_t idx, bool active, float velocity) {
   } else if (!active && d.scratching && d.slipMode) {
     d.playhead = d.slipHead;
   }
+  d.clearControllerNudge();
+  if(!active) d.controllerScratching=false;
   d.scratching = active;
   d.scratchVelocity = std::clamp(velocity, -4.0f, 4.0f);
 }
@@ -456,6 +463,8 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
   const auto resetGeneration=echoResetGeneration_.load(std::memory_order_acquire);
   if(d.echoResetGeneration!=resetGeneration){d.echoResetGeneration=resetGeneration;d.echo.reset();d.padEcho.reset();d.cancelBackJump();d.clearHalfSpeed();++d.transportRevision;}
   if (!len || (!d.playing && !d.scratching)) {
+    d.clearControllerNudge();
+    if(!len) {d.controllerScratching=false;d.scratching=false;d.scratchVelocity=0.f;}
     d.echo.reset();d.padEcho.reset();d.cancelBackJump();d.clearHalfSpeed();d.backJumpGain=1.f;
     d.starvedFrames=0;
     if (!len && d.playing) { d.playing=false; d.scratching=false; d.decodeStatus.store(PlaybackAvailability::EndOfStream); }
@@ -469,6 +478,8 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
   }
 
 
+  if(d.controllerNudgeRemaining && (d.scratching || d.reverse || d.halfSpeedBusy() || d.cuePreviewOnly ||
+      d.transportCueHeld || d.transportCueDown || safeMode_.load(std::memory_order_relaxed)))d.clearControllerNudge();
   const float baseStep=d.scratching ? d.scratchVelocity : (d.reverse ? -d.rate : d.rate);
   const float keyRatio=(d.keyLock && !d.scratching && std::abs(baseStep)>0.1f) ? std::clamp(1.f/std::abs(baseStep),.25f,4.f):1.f;
   const bool validLoop=d.loopEnabled && d.loopEnd>d.loopStart;
@@ -495,7 +506,15 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
         }
       }
     }
-    const float step=baseStep*d.halfFactor;
+    float step=baseStep*d.halfFactor;
+    float sampleKeyRatio=keyRatio;
+    if(d.controllerNudgeRemaining) {
+      const float fade=std::min(1.f,float(d.controllerNudgeRemaining)/float(std::max<std::size_t>(1,d.controllerNudgeFadeFrames)));
+      const float factor=1.f+d.controllerNudge*fade;
+      step*=factor;
+      if(d.keyLock) sampleKeyRatio=std::clamp(keyRatio/factor,.25f,4.f);
+      if(!--d.controllerNudgeRemaining)d.clearControllerNudge();
+    }
     if (d.playhead < 0.0) {
       d.playhead=0.0;
       // Reverse transport has reached the beginning. A held scratch is
@@ -520,7 +539,7 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
     float sL, sR;
     if (d.stream) {
       if (!d.stream->sample(i0, frac, sL, sR)) {
-        d.echo.reset();d.padEcho.reset();d.cancelBackJump();d.clearHalfSpeed();
+        d.echo.reset();d.padEcho.reset();d.cancelBackJump();d.clearHalfSpeed();d.clearControllerNudge();
         if(transitionStatus_==DeckTransitionStatus::Running && idx==std::size_t(transitionOutgoing_^1))
           transitionRecoveryRemaining_=64;
         auto availability=d.stream->availability(i0);
@@ -534,7 +553,7 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
         d.decodeStatus.store(availability,std::memory_order_relaxed);
         if (availability==PlaybackAvailability::Failed || availability==PlaybackAvailability::EndOfStream) {
           d.playing=false;
-          d.scratching=false;
+          d.scratching=false;d.controllerScratching=false;
           d.starvedFrames=0;
         }
         break;
@@ -567,7 +586,7 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
 
     if (d.keyLock && !d.scratching) {
       float kL = 0.0f, kR = 0.0f;
-      d.keyShifter.processSample(sL, sR, keyRatio, kL, kR);
+      d.keyShifter.processSample(sL, sR, sampleKeyRatio, kL, kR);
       sL = kL; sR = kR;
     }
 
@@ -646,7 +665,7 @@ void AudioEngine::processDeck(std::size_t idx, float* outL, float* outR, float* 
     d.playhead=std::clamp(d.transportCueFrame,0.,double(len?len-1:0));
     if (d.keyLock) d.keyShifter.reset();
   }
-  if(!d.playing && !d.scratching){d.echo.reset();d.padEcho.reset();d.cancelBackJump();d.clearHalfSpeed();d.backJumpGain=1.f;}
+  if(!d.playing && !d.scratching){d.clearControllerNudge();d.echo.reset();d.padEcho.reset();d.cancelBackJump();d.clearHalfSpeed();d.backJumpGain=1.f;}
   d.peakMeter = pk;
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -50,6 +51,8 @@ struct MidiControlEvent {
   float relativeDelta{0.0f};   // Signed delta for JogWheel
   bool pressed{false};         // True on button/pad press (data2 > 0)
   std::string deviceName;
+  // Signed platter speed in units of normal 33 1/3 RPM playback.
+  float platterVelocity{0.0f};
 };
 
 struct MidiProfile {
@@ -84,7 +87,8 @@ public:
   void refreshDevices();
   // Drain native callback packets on the application thread; WinMM callbacks
   // never invoke application code or take the controller mapping mutex.
-  void pollHardwareInput();
+  // True means packet loss forced a dropped-queue resync; release any held jogs.
+  bool pollHardwareInput();
   std::vector<MidiDeviceInfo> inputDevices() const;
   std::vector<MidiDeviceInfo> outputDevices() const;
   bool openInputDevice(int deviceId);
@@ -101,6 +105,7 @@ public:
   static bool isVestaxVci300DeviceName(const std::string& name);
   static int preferredVestaxVci300Input(const std::vector<MidiDeviceInfo>& devices);
   bool installVestaxVci300BasicIfEmpty(const std::string& deviceName);
+  void resetVestaxJogInput();
 
   // Callbacks
   void setControlCallback(ControlCallback cb);
@@ -144,6 +149,15 @@ public:
 
 private:
   void appendMonitorLocked(const MidiMessage& msg);
+  bool decodeVestaxControlsLocked(uint8_t status,uint8_t data1,uint8_t data2,
+                             uint64_t timestampMs,MidiControlEvent& event);
+  struct VestaxJogState {
+    int high{-1}, position{-1}, pitchHigh{-1};
+    uint64_t highTime{}, positionTime{}, pitchHighTime{};
+    bool scratchMode{true}, touched{}, scratchButtonDown{};
+  };
+  std::array<VestaxJogState,2> vestaxJogs_{};
+  void resetVestaxJogLocked() noexcept { vestaxJogs_={}; }
 
   mutable std::mutex mu_;
   std::vector<MidiDeviceInfo> inputs_;

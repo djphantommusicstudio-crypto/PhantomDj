@@ -1060,6 +1060,127 @@ void testPhantomLinkCryptoAndQr() {
             << qr.size << "x" << qr.size << ") OK\n";
 }
 
+void testVestaxVci300Platter() {
+  MidiControllerManager midi;
+  assert(midi.installVestaxVci300BasicIfEmpty("VCI 300 DJ Controller"));
+  std::vector<MidiControlEvent> events;
+  midi.setControlCallback([&](const MidiControlEvent& e){events.push_back(e);});
+  auto send=[&](int status,int key,int value,uint64_t time) {
+    midi.processIncomingMessage(uint8_t(status),uint8_t(key),uint8_t(value),"VCI 300 DJ Controller",time);
+  };
+  auto pair=[&](int deck,int position,uint64_t time) {
+    send(0xb0,0x1c+deck,position>>7,time);
+    send(0xb0,0x3c+deck,position&127,time);
+  };
+  // Two independent wheels: first coordinates baseline, wrap is signed and
+  // never interpreted as an arbitrary relative value or a position seek.
+  send(0xb0,0x1c,127,1);send(0xb0,0x1d,0,1);
+  send(0xb0,0x3c,126,2);send(0xb0,0x3d,2,2);
+  assert(events.empty());
+  pair(0,2,6);pair(1,16382,6);
+  assert(events.size()==2 && events[0].target=="deckA.vciNudge" && events[0].relativeDelta==4.f);
+  assert(events[1].target=="deckB.vciNudge" && events[1].relativeDelta==-4.f);
+  send(0x90,0x53,127,7);
+  assert(events.back().target=="deckA.vciTouch" && events.back().pressed);
+  pair(0,4,9);
+  assert(events.back().target=="deckA.vciScratch" && events.back().relativeDelta==2.f);
+  assert(std::abs(events.back().platterVelocity-.75f)<1e-5f);
+  send(0x80,0x53,64,10);
+  assert(events.back().target=="deckA.vciTouch" && !events.back().pressed);
+  pair(0,3,11);
+  assert(events.back().target=="deckA.vciNudge" && events.back().relativeDelta==-1.f);
+  send(0x90,0x54,127,12);send(0x90,0x54,0,13);
+  assert(events.back().target=="deckB.vciTouch" && !events.back().pressed); // no motion required
+
+  // SCRATCH mode is edge-triggered, independent per deck.
+  send(0x90,0x2d,127,14);send(0x90,0x2d,127,15);send(0x90,0x2d,0,16);
+  const auto n=events.size();
+  send(0x90,0x53,127,17);assert(events.size()==n);
+  pair(0,8,18);assert(events.back().target=="deckA.vciNudge");
+  send(0x90,0x2d,127,19);
+  assert(events.back().target=="deckA.vciTouch" && events.back().pressed);
+  send(0x80,0x2d,64,20);send(0x80,0x53,64,21);
+  assert(!events.back().pressed);
+
+  // Missing high/low, wrong channel, unrelated input, and stale pair all
+  // fail closed; recovery consumes one complete coordinate as a baseline.
+  auto count=events.size();
+  send(0xb0,0x3c,20,22);pair(0,22,23);assert(events.size()==count);
+  send(0xb0,0x1c,0,24);send(0xb0,0x1c,1,25);send(0xb0,0x3c,1,25);
+  assert(events.size()==count);
+  send(0xb0,0x1c,1,26);send(0xb0,0x3c,2,200);pair(0,131,201);
+  assert(events.size()==count);
+  midi.processIncomingMessage(0xb1,0x1c,0,"VCI 300 DJ Controller",202);
+  midi.processIncomingMessage(0xb0,0x3c,3,"Other",202);assert(events.size()==count);
+  pair(0,132,203);assert(events.back().relativeDelta==1.f);
+  midi.resetVestaxJogInput();count=events.size();pair(0,0,204);assert(events.size()==count);
+
+  // The factory slider's 9 effective bits include an exact midpoint. One
+  // isolated byte must never change tempo, even when interleaved with a jog.
+  send(0xb0,0x2d,0,210);assert(events.size()==count);
+  send(0xb0,0x0d,64,211);send(0xb0,0x13,127,211);
+  send(0xb0,0x2d,0,212);send(0xb0,0x33,96,212);
+  assert(events.size()==count+2);
+  assert(events[count].target=="deckA.vciTempo" && events[count].normalizedValue==.5f);
+  assert(events[count+1].target=="deckB.vciTempo" && events[count+1].normalizedValue==0.f);
+  send(0xb0,0x0d,0,213);send(0xb0,0x2d,0,213);
+  assert(events.back().normalizedValue==1.f);
+  count=events.size();send(0xb0,0x0d,12,214);send(0xb0,0x2d,3,214);
+  assert(events.size()==count);
+
+  // Explicit mappings take precedence over the factory gesture decoder.
+  midi.addOrUpdateMapping({"b0:1:28","deckA.jog",MidiControlType::JogWheel});
+  send(0xb0,0x1c,65,215);
+  assert(events.back().target=="deckA.jog" && events.back().relativeDelta==1.f);
+  count=events.size();send(0xb0,0x3c,0,215);assert(events.size()==count);
+
+  // Render-owner test: starting/holding/releasing scratching, preserving
+  // generic scratch ownership, nudge expiry and track epoch guards.
+  auto engine=std::make_unique<AudioEngine>();auto& e=*engine;
+  e.prepare(48000,256);e.setSafeMode(false);
+  auto tone=makeSine(48000,220,48000,.2f);
+  e.loadDeckBuffer(0,tone,tone,120);e.loadDeckBuffer(1,tone,tone,124);
+  auto& d=e.deck(0);d.playing=true;d.rate=1.1f;d.keyLock=true;d.playhead=10000.;
+  e.deck(1).playing=true;
+  const double epoch=double(d.transportCueEpoch);
+  RealtimeControlPlane plane;
+  plane.apply(e,{AudioControlOp::ControllerScratch,0,0.,epoch,0,0,true,true});
+  assert(d.scratching && d.controllerScratching && d.playing && d.scratchVelocity==0.f);
+  plane.apply(e,{AudioControlOp::ControllerScratch,0,-1.,epoch,0,0,true});
+  assert(d.scratchVelocity==-1.f);
+  plane.apply(e,{AudioControlOp::ControllerScratch,0,0.,epoch,0,0,false});
+  assert(!d.scratching && d.playing && d.keyLock && d.rate==1.1f);
+  plane.apply(e,{AudioControlOp::Scratch,0,.5,0,0,0,true});
+  plane.apply(e,{AudioControlOp::ControllerScratch,0,0.,epoch});
+  assert(d.scratching && !d.controllerScratching); // not our gesture
+  plane.apply(e,{AudioControlOp::Scratch,0,0.,0,0,0,false});
+
+  plane.apply(e,{AudioControlOp::ControllerNudge,0,.4,epoch});
+  assert(d.controllerNudge==.08f && d.controllerNudgeRemaining==2880);
+  std::array<float,256> l{},r{};EngineOutputs out{};out.masterL=l.data();out.masterR=r.data();
+  const double before=d.playhead;
+  for(int i=0;i<12;++i)e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,l.size());
+  assert(d.playhead>before+3072.*d.rate+100. && d.controllerNudgeRemaining==0 && d.rate==1.1f);
+  const double after=d.playhead;
+  e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,l.size());
+  assert(std::abs(d.playhead-after-256.*d.rate)<.01 && d.keyLock && e.deck(1).playing);
+  plane.apply(e,{AudioControlOp::ControllerNudge,0,-.08,epoch});
+  const double slower=d.playhead;e.process(nullptr,0,nullptr,nullptr,nullptr,nullptr,out,l.size());
+  assert(d.playhead<slower+256.*d.rate-10.);
+  plane.apply(e,{AudioControlOp::Rate,0,1.2});
+  assert(!d.controllerNudgeRemaining && std::abs(d.rate-1.2f)<1e-6f);
+  plane.apply(e,{AudioControlOp::ControllerScratch,0,0.,epoch,0,0,true,true});
+  plane.apply(e,{AudioControlOp::StopReset,0});
+  assert(!d.controllerScratching && !d.scratching && !d.playing);
+  plane.apply(e,{AudioControlOp::ControllerScratch,0,1.,epoch,0,0,true});
+  assert(!d.scratching); // movement cannot resurrect an ended gesture
+  e.loadDeckBuffer(0,tone,tone,120);
+  plane.apply(e,{AudioControlOp::ControllerScratch,0,0.,epoch,0,0,true,true});
+  plane.apply(e,{AudioControlOp::ControllerNudge,0,.08,epoch});
+  assert(!d.scratching && !d.controllerNudgeRemaining);
+  std::cout<<"[VCI-300] cyclic platters, touch, rim nudge expiry, slider neutral, and manual profile precedence passed\\n";
+}
+
 void testMidiControllerAndLearn() {
   MidiControllerManager midi;
   std::vector<MidiControlEvent> events;
@@ -1960,6 +2081,7 @@ int main(int argc,char** argv) {
     std::cout<<"PHANTOM focused stability regressions passed.\n";return 0;
   }
   testMidiControllerAndLearn();
+  testVestaxVci300Platter();
   testPhantomLinkCryptoAndQr();
   testSoundboardEngine();
   testRecordingSegments();
