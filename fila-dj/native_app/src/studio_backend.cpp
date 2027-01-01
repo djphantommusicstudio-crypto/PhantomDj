@@ -326,6 +326,9 @@ StudioBackend::StudioBackend(QObject* parent)
   auto* protection=new QTimer(this);
   connect(protection,&QTimer::timeout,this,[this] {
     quint64 pressure=audioIo_.slowCallbacks.load()+audioIo_.editConflicts.load()+audioIo_.inputDrops.load()+sinkUnderruns_+audioIo_.lateRefills.load();
+#ifdef Q_OS_WIN
+    if(audioSink_) pressure+=audioSink_->underruns();
+#endif
     for (auto& src:sources_) if (src) pressure+=src->stalls.load();
     const auto snapshot=audioIo_.engineSnapshot();
     if(pendingControlRecovery_ && (snapshot.rejectedHandled>=pendingControlRecovery_ || !audioSink_)) {
@@ -571,6 +574,10 @@ StudioBackend::~StudioBackend() {
   sqlite3_close(catalog_);
   phantomStartupTrace("backend: destructor body finished");
 }
+
+QString StudioBackend::version() const { return QString::fromLatin1(PHANTOM_VERSION_STRING); }
+QString StudioBackend::buildIdentity() const { return QString::fromLatin1(PHANTOM_BUILD_ID_STRING); }
+int StudioBackend::buildNumber() const { return PHANTOM_RECOVERY_BUILD_CODE; }
 
 bool StudioBackend::outputActive() const {
   return audioSink_ && (audioSink_->state()==QtAudio::ActiveState || audioSink_->state()==QtAudio::IdleState);
@@ -1305,6 +1312,12 @@ QAudioFormat chooseDeviceFormat(const QAudioDevice& device, int channels) {
   format.setSampleFormat(QAudioFormat::Int16);
   if (device.isFormatSupported(format)) return format;
 #endif
+#ifdef Q_OS_WIN
+  // Prefer the selected endpoint's actual shared-mode format. The fixed-rate
+  // PHANTOM render adapter handles conversion; avoid a second resampler.
+  if (preferred.channelCount()==channels && device.isFormatSupported(preferred))
+    return preferred;
+#endif
   format.setSampleRate(AudioOutputAdapter::kEngineRate);
   format.setSampleFormat(QAudioFormat::Float);
   if (device.isFormatSupported(format)) return format;
@@ -1434,7 +1447,11 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
     if (!sink || sink.data()!=audioSink_.get()) return;
     if (state==QtAudio::StoppedState) {
       const auto error=sink->error();
-      stopOutput(QStringLiteral("Audio output stopped (error %1). Select an output to resume.").arg(int(error)));
+      QString detail;
+#ifdef Q_OS_WIN
+      detail=sink->nativeErrorText();
+#endif
+      stopOutput(QStringLiteral("Audio output stopped (error %1 %2). Select an output to resume.").arg(int(error)).arg(detail));
     } else {
       // Qt Android reports a physical queue underrun after emitting Idle.
       // This connection is queued, so its current error is already set.
@@ -1448,7 +1465,7 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
   if (!audioSink_) return false;
   audioIo_.setRealtimeActive(true);
   phantomStartupTrace("backend: starting audio sink");
-#ifdef Q_OS_ANDROID
+#if defined(Q_OS_ANDROID) || defined(Q_OS_WIN)
   audioSink_->start([this](char* data,qint64 bytes) {
     return audioIo_.pullTransport(data,bytes);
   },qint64(deviceFrames)*fmt.bytesPerFrame());
@@ -1458,7 +1475,11 @@ bool StudioBackend::configureOutputs(int index,int frames,int channels) {
   phantomStartupTrace("backend: audio sink start returned");
   if (audioSink_->error()!=QtAudio::NoError || audioSink_->state()==QtAudio::StoppedState) {
     const auto error=audioSink_->error();
-    stopOutput(QStringLiteral("Could not start the selected output (error %1).").arg(int(error)));
+    QString detail;
+#ifdef Q_OS_WIN
+    detail=audioSink_->nativeErrorText();
+#endif
+    stopOutput(QStringLiteral("Could not start the selected output (error %1 %2).").arg(int(error)).arg(detail));
     return false;
   }
   platformAudioInterrupted_=false;
@@ -3083,8 +3104,19 @@ QVariantMap StudioBackend::diagnosticsMap() const {
   m["decoderStalls"]=stalls;
   m["decoderErrors"]=errors;
   m[QStringLiteral("dspLoadPercent")] = d.dspLoadPercent;
-  m[QStringLiteral("underruns")] = static_cast<qint64>(d.underruns+sinkUnderruns_);
-  m[QStringLiteral("sinkUnderruns")] = qulonglong(sinkUnderruns_);
+  quint64 outputUnderruns=sinkUnderruns_;
+#ifdef Q_OS_WIN
+  if(audioSink_) outputUnderruns+=audioSink_->underruns();
+#endif
+  m[QStringLiteral("underruns")] = static_cast<qint64>(d.underruns+outputUnderruns);
+  m[QStringLiteral("sinkUnderruns")] = qulonglong(outputUnderruns);
+#ifdef Q_OS_WIN
+  m[QStringLiteral("outputBackend")]=QStringLiteral("WASAPI event worker");
+#elif defined(Q_OS_ANDROID)
+  m[QStringLiteral("outputBackend")]=QStringLiteral("Qt Android audio worker");
+#else
+  m[QStringLiteral("outputBackend")]=QStringLiteral("Qt audio");
+#endif
   m[QStringLiteral("overruns")] = static_cast<qint64>(d.overruns);
   m[QStringLiteral("clippingEvents")] = static_cast<qint64>(d.clippingEvents);
   m[QStringLiteral("activePlugins")] = static_cast<int>(d.activePlugins);

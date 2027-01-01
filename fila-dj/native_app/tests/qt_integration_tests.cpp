@@ -491,6 +491,48 @@ private slots:
     }
   }
 
+#ifdef Q_OS_WIN
+  void testWindowsNativeEventSinkPacketAndEndpointFailure() {
+    using namespace djfila;
+    // Exercise the exact bounded refill helper used by the real event worker.
+    QByteArray bytes(20000*4,0);
+    int calls=0;qsizetype produced=0;bool bounded=true;
+    QVERIFY(WindowsAudioSink::fillPacket([&](char* data,qint64 size) {
+      ++calls;
+      bounded=bounded && size<=16384*4;
+      std::memset(data,0x34,size);
+      produced+=size;
+      return size;
+    },bytes.data(),20000,4,false));
+    QVERIFY(bounded);
+    QCOMPARE(calls,2);
+    QCOMPARE(produced,qsizetype(bytes.size()));
+    QVERIFY(std::all_of(bytes.begin(),bytes.end(),[](char b){return b==0x34;}));
+    QByteArray unsignedSilence(64,char(0));
+    QVERIFY(!WindowsAudioSink::fillPacket([](char* data,qint64) {
+      std::memset(data,0x11,4);return qint64(4);
+    },unsignedSilence.data(),64,1,true));
+    QCOMPARE(unsignedSilence.left(4),QByteArray(4,char(0x11)));
+    QCOMPARE(unsignedSilence.mid(4),QByteArray(60,char(0x80)));
+
+    // Verify native worker lifecycle opens no default endpoint on failure.
+    QAudioFormat format;
+    format.setSampleRate(48000);format.setChannelCount(2);
+    format.setSampleFormat(QAudioFormat::Int16);
+    WindowsAudioSink sink(QStringLiteral("PHANTOM-NONEXISTENT-ENDPOINT-FOR-TEST"),format);
+    sink.setBufferSize(1024*4);
+    std::atomic<int> pulls{0};
+    sink.start([&](char*,qint64 size){++pulls;return size;},1024*4);
+    QCOMPARE(sink.state(),QtAudio::StoppedState);
+    QCOMPARE(sink.error(),QtAudio::OpenError);
+    QVERIFY(!sink.nativeErrorText().isEmpty());
+    QCOMPARE(pulls.load(),0);
+    sink.stop();
+    QCOMPARE(sink.bufferSize(),qsizetype(0));
+    qInfo() << "[WINDOWS-EVENT] bounded native packet refills and no endpoint fallback passed; physical audio not tested";
+  }
+#endif
+
   void testWindowsTransportFillsAvailableWasapiFrames() {
     using namespace djfila;
     QCOMPARE(windowsOutputTransportFrames(128,48000),1024);
@@ -3288,6 +3330,11 @@ private slots:
     auto* libraryDrawer = window->findChild<QObject*>(QStringLiteral("phantomLibraryDrawer"));
     auto* midiDrawer = window->findChild<QObject*>(QStringLiteral("phantomMidiDrawer"));
     auto* aboutDialog = window->findChild<QObject*>(QStringLiteral("phantomAboutDialog"));
+    auto* aboutBuild = window->findChild<QObject*>(QStringLiteral("phantomAboutBuildIdentity"));
+    QVERIFY(aboutBuild);
+    QVERIFY(aboutBuild->property("text").toString().contains(studio.buildIdentity()));
+    QVERIFY(aboutBuild->property("text").toString().contains(QString::number(studio.buildNumber())));
+    QVERIFY(studio.buildIdentity().startsWith(studio.version()+QStringLiteral("+")));
     auto* expandedPlatter = window->findChild<QObject*>(QStringLiteral("phantomExpandedPlatter"));
     auto* liveLibraryPopup = window->findChild<QObject*>(QStringLiteral("phantomLiveLibraryPopup"));
     QVERIFY(live && studioMenu && libraryDrawer && midiDrawer && aboutDialog && expandedPlatter && liveLibraryPopup);

@@ -786,7 +786,11 @@ ApplicationWindow {
             }
             Label {
                 Layout.alignment: Qt.AlignHCenter
-                text: "PHANTOM " + studio.version() + " · Command the Sound."
+                objectName: "phantomAboutBuildIdentity"
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                text: "PHANTOM " + studio.version() + " · Build " + studio.buildNumber() + "\n" + studio.buildIdentity()
                 color: phantomTheme.textPrimary
                 font.bold: true
                 font.pixelSize: 15

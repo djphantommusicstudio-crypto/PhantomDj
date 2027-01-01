@@ -166,6 +166,10 @@ if(DJFILA_LIBAV)
   endif()
 endif()
 
+if(WIN32)
+  target_sources(djfila_backend PRIVATE src/windows_audio_sink.hpp src/windows_audio_sink.cpp)
+  target_link_libraries(djfila_backend PRIVATE ole32 avrt)
+endif()
 if(MSVC)
   target_compile_options(djfila_backend PRIVATE /W3 /permissive- /EHsc /utf-8)
 endif()
@@ -232,7 +236,11 @@ else()
   endif()
 endif()
 set(PHANTOM_BUILD_ID "${PROJECT_VERSION}+${PHANTOM_BUILD_NUMBER}.g${PHANTOM_SHORT_COMMIT}")
-target_compile_definitions(djfila_backend PRIVATE PHANTOM_RECOVERY_BUILD_CODE=${PHANTOM_BUILD_NUMBER})
+target_compile_definitions(djfila_backend PRIVATE
+  PHANTOM_RECOVERY_BUILD_CODE=${PHANTOM_BUILD_NUMBER}
+  PHANTOM_VERSION_STRING="${PROJECT_VERSION}"
+  PHANTOM_BUILD_ID_STRING="${PHANTOM_BUILD_ID}"
+)
 
 if(WIN32)
   # Windows VS_VERSION_INFO 16-bit integer components must fit in 0..65535.

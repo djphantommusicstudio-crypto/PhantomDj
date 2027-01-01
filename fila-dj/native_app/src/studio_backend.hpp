@@ -20,6 +20,9 @@
 #include <QAudioDevice>
 #include <QAudioSink>
 #include "threaded_audio_sink.hpp"
+#ifdef Q_OS_WIN
+#include "windows_audio_sink.hpp"
+#endif
 #include <QAudioSource>
 #include <QIODevice>
 #include <QMediaDevices>
@@ -215,7 +218,9 @@ public:
   Q_INVOKABLE bool mapOutput(int pair,int bus,double level,bool confirmed);
   Q_INVOKABLE bool micConnected() const { return micSourceIo_!=nullptr; }
   Q_INVOKABLE QString info() const;
-  Q_INVOKABLE QString version() const { return QStringLiteral("0.7.0"); }
+  Q_INVOKABLE QString version() const;
+  Q_INVOKABLE QString buildIdentity() const;
+  Q_INVOKABLE int buildNumber() const;
   Q_INVOKABLE void updates(bool silent);
   Q_INVOKABLE bool recording() const { return recorder_.status().active; }
   Q_INVOKABLE void record();
@@ -412,6 +417,8 @@ private:
   QMediaDevices mediaDevices_;
 #ifdef Q_OS_ANDROID
   using StudioAudioSink=ThreadedAudioSink;
+#elif defined(Q_OS_WIN)
+  using StudioAudioSink=WindowsAudioSink;
 #else
   using StudioAudioSink=QAudioSink;
 #endif
