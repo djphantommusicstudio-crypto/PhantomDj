@@ -1124,6 +1124,35 @@ void testMidiControllerAndLearn() {
   restored.processIncomingMessage(0xE1,0,0,"test-deck");
   assert(events.back().target=="deckB.tempo" && events.back().normalizedValue==0.f);
 
+  // Factory mapping: identify the actual device, preserve custom mappings,
+  // reject arbitrary endpoints, and dispatch documented controls without Learn.
+  MidiControllerManager factory;
+  assert(MidiControllerManager::preferredVestaxVci300Input({{7,"VCI 300 DJ Controller",true,false}})==7);
+  assert(MidiControllerManager::preferredVestaxVci300Input({{7,"VCI 300 DJ Controller",true,false},{8,"VCI 300 DJ Controller",true,false}})==-1);
+  assert(MidiControllerManager::preferredVestaxVci300Input({{7,"VCI 300 DJ Controller",true,false},{8,"Other",true,true}})==-1);
+  assert(!factory.installVestaxVci300BasicIfEmpty("Unknown Controller"));
+  assert(factory.installVestaxVci300BasicIfEmpty("VCI 300 DJ Controller"));
+  assert(factory.mappings().size()==19);
+  assert(!factory.installVestaxVci300BasicIfEmpty("VCI 300 DJ Controller"));
+  std::vector<MidiControlEvent> factoryEvents;
+  factory.setControlCallback([&](const MidiControlEvent& e){factoryEvents.push_back(e);});
+  factory.processIncomingMessage(0xb0,0x18,127,"Other");
+  assert(factoryEvents.empty());
+  factory.processIncomingMessage(0xb0,0x18,127,"VCI 300 DJ Controller");
+  assert(factoryEvents.size()==1 && factoryEvents.back().target=="mixer.crossfader" && factoryEvents.back().normalizedValue==1.f);
+  factory.processIncomingMessage(0xb0,0x17,64,"VCI 300 DJ Controller");
+  assert(factoryEvents.back().target=="deckB.eqLow");
+  factory.processIncomingMessage(0x90,0x38,127,"VCI 300 DJ Controller");
+  assert(factoryEvents.back().target=="deckB.play" && factoryEvents.back().pressed);
+  factory.processIncomingMessage(0x80,0x38,64,"VCI 300 DJ Controller");
+  assert(!factoryEvents.back().pressed);
+  assert(!factory.sendLedFeedback("deckB.play",true)); // no incorrect LED address
+  MidiControllerManager custom;
+  custom.addOrUpdateMapping({"b0:1:24","mixer.master",MidiControlType::Fader});
+  assert(!custom.installVestaxVci300BasicIfEmpty("VCI 300 DJ Controller"));
+  assert(custom.mappings().size()==1 && custom.mappings().front().target=="mixer.master");
+  std::cout << "[VCI-300] recognized factory layout, input-only mapping and custom preservation passed\n";
+
   std::cout << "[MIDI-CONTROLLER] Learn, Fader, JogWheel, Pad/Button, LED Feedback & JSON Profile I/O OK ("
             << midi.backendName() << ")\n";
 }

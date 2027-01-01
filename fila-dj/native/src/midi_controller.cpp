@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cctype>
 #include <fstream>
 #include <sstream>
 
@@ -107,6 +108,7 @@ struct MidiControllerManager::PlatformHandles {
   static constexpr unsigned kQueueSize=2048;
   std::array<Packet,kQueueSize> queue{};
   std::atomic<unsigned> write{0}, read{0};
+  std::atomic<std::uint64_t> received{0}, dropped{0};
   std::atomic<HMIDIIN> acceptedInput{nullptr};
 
   static void CALLBACK midiInProc(HMIDIIN handle, UINT msg, DWORD_PTR instance,
@@ -114,12 +116,16 @@ struct MidiControllerManager::PlatformHandles {
     // WinMM forbids calling multimedia APIs from its callback. Do not acquire
     // the mapping mutex, allocate strings, save profiles, or call QObject code
     // here: midiInStop/Close can wait for this callback to return.
-    if (msg!=MIM_DATA || !instance) return;
+    if ((msg!=MIM_DATA && msg!=MIM_MOREDATA) || !instance) return;
     auto* self=reinterpret_cast<PlatformHandles*>(instance);
     if (self->acceptedInput.load(std::memory_order_acquire)!=handle) return;
+    self->received.fetch_add(1,std::memory_order_relaxed);
     const auto w=self->write.load(std::memory_order_relaxed);
     const auto next=(w+1)%kQueueSize;
-    if (next==self->read.load(std::memory_order_acquire)) return;
+    if (next==self->read.load(std::memory_order_acquire)) {
+      self->dropped.fetch_add(1,std::memory_order_relaxed);
+      return;
+    }
     self->queue[w]={bytes,timestamp};
     self->write.store(next,std::memory_order_release);
   }
@@ -156,6 +162,76 @@ MidiControllerManager::~MidiControllerManager() {
   closeAllDevices();
   delete handles_;
   handles_ = nullptr;
+}
+
+bool MidiControllerManager::isVestaxVci300DeviceName(const std::string& name) {
+  std::string key;
+  for (unsigned char c:name) if (std::isalnum(c)) key.push_back(char(std::tolower(c)));
+  return key=="vci300djcontroller" || key=="vci300" || key=="vestaxvci300" ||
+         key=="vci300mkii" || key=="vci300mkiidjcontroller" || key=="vestaxvci300mkii";
+}
+
+int MidiControllerManager::preferredVestaxVci300Input(const std::vector<MidiDeviceInfo>& devices) {
+  int found=-1;
+  for (const auto& d:devices) {
+    if (!d.isInput) continue;
+    if (d.connected) return -1; // never replace an open input
+    if (isVestaxVci300DeviceName(d.name)) {
+      if (found>=0) return -1; // ambiguous identical controllers
+      found=d.id;
+    }
+  }
+  return found;
+}
+
+bool MidiControllerManager::installVestaxVci300BasicIfEmpty(const std::string& deviceName) {
+  if (!isVestaxVci300DeviceName(deviceName)) return false;
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!byKey_.empty()) return false;
+  profileName_="Vestax VCI-300 - Basic";
+  profileVendor_="Vestax";
+  profileModel_="VCI-300";
+  learning_=false;learnTarget_.clear();
+  // Factory MIDI data, independently mapped to PHANTOM's existing actions.
+  // Reference: https://github.com/mixxxdj/mixxx/wiki/Vestax-Vci-300
+  auto add=[&](uint8_t status,uint8_t number,std::string target,MidiControlType type) {
+    const auto key=makeMidiKey(status,number);
+    byKey_[key]={key,std::move(target),type,false,1.f,0,0};
+  };
+  using T=MidiControlType;
+  add(0xb0,0x18,"mixer.crossfader",T::Fader);
+  for (int i=0;i<2;++i) {
+    const std::string deck=i==0?"deckA.":"deckB.";
+    const uint8_t volume=i==0?0x0c:0x12, eq=i==0?0x0f:0x15;
+    const uint8_t play=i==0?0x25:0x38, sync=i==0?0x29:0x3c, pad=i==0?0x2a:0x3d;
+    add(0xb0,volume,deck+"volume",T::Fader);
+    add(0xb0,eq,deck+"eqHigh",T::Knob);
+    add(0xb0,eq+1,deck+"eqMid",T::Knob);
+    add(0xb0,eq+2,deck+"eqLow",T::Knob);
+    add(0x90,play,deck+"play",T::Button);
+    add(0x90,sync,deck+"sync",T::Button);
+    for(int j=0;j<3;++j) add(0x90,pad+j,deck+"pad"+std::to_string(j+1),T::Pad);
+  }
+  return true;
+}
+
+std::uint64_t MidiControllerManager::receivedInputPackets() const noexcept {
+#ifdef _WIN32
+  return handles_->received.load(std::memory_order_relaxed);
+#else
+  return 0;
+#endif
+}
+std::uint64_t MidiControllerManager::droppedInputPackets() const noexcept {
+#ifdef _WIN32
+  return handles_->dropped.load(std::memory_order_relaxed);
+#else
+  return 0;
+#endif
+}
+std::string MidiControllerManager::inputError() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return inputError_;
 }
 
 std::string MidiControllerManager::makeMidiKey(uint8_t status, uint8_t data1) {
@@ -274,22 +350,43 @@ std::vector<MidiDeviceInfo> MidiControllerManager::outputDevices() const {
 bool MidiControllerManager::openInputDevice(int deviceId) {
   std::lock_guard<std::mutex> lock(mu_);
 #ifdef _WIN32
-  if (deviceId < 0 || static_cast<UINT>(deviceId) >= midiInGetNumDevs()) return false;
+  inputError_.clear();
+  if (deviceId < 0 || static_cast<UINT>(deviceId) >= midiInGetNumDevs()) {
+    inputError_="MIDI input is no longer available.";
+    return false;
+  }
   handles_->closeInput();
+  handles_->received.store(0,std::memory_order_relaxed);
+  handles_->dropped.store(0,std::memory_order_relaxed);
   for (auto& d : inputs_) d.connected=false;
   HMIDIIN h = nullptr;
-  const MMRESULT res = midiInOpen(&h, static_cast<UINT>(deviceId),
+  MMRESULT res = midiInOpen(&h, static_cast<UINT>(deviceId),
                                   reinterpret_cast<DWORD_PTR>(&PlatformHandles::midiInProc),
                                   reinterpret_cast<DWORD_PTR>(handles_),
-                                  CALLBACK_FUNCTION);
-  if (res != MMSYSERR_NOERROR || !h) return false;
+                                  CALLBACK_FUNCTION | MIDI_IO_STATUS);
+  if(res==MMSYSERR_INVALFLAG) {
+    h=nullptr;
+    res=midiInOpen(&h,static_cast<UINT>(deviceId),
+        reinterpret_cast<DWORD_PTR>(&PlatformHandles::midiInProc),
+        reinterpret_cast<DWORD_PTR>(handles_),CALLBACK_FUNCTION);
+  }
+  if (res != MMSYSERR_NOERROR || !h) {
+    char error[MAXERRORLENGTH]{};
+    midiInGetErrorTextA(res,error,MAXERRORLENGTH);
+    inputError_=std::string("MIDI input open failed: ")+(error[0]?error:std::to_string(res));
+    return false;
+  }
   handles_->inHandle = h;
   MIDIINCAPSA caps{};
   if (midiInGetDevCapsA(static_cast<UINT>(deviceId), &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
     handles_->inName = caps.szPname;
   }
   handles_->acceptedInput.store(h,std::memory_order_release);
-  if (midiInStart(h)!=MMSYSERR_NOERROR) {
+  const auto startResult=midiInStart(h);
+  if (startResult!=MMSYSERR_NOERROR) {
+    char error[MAXERRORLENGTH]{};
+    midiInGetErrorTextA(startResult,error,MAXERRORLENGTH);
+    inputError_=std::string("MIDI input start failed: ")+(error[0]?error:std::to_string(startResult));
     handles_->closeInput();
     return false;
   }
@@ -564,7 +661,9 @@ void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1
     appendMonitorLocked(msg);
     monCb = onMonitor_;
 
-    if (learning_ && channelMessage && !isNoteOff) {
+    const bool namedVciProfile=profileName_=="Vestax VCI-300 - Basic" && profileVendor_=="Vestax" && profileModel_=="VCI-300";
+    const bool matchesProfile=!namedVciProfile || isVestaxVci300DeviceName(deviceName);
+    if (matchesProfile && learning_ && channelMessage && !isNoteOff) {
       learnedEntry.midiKey = key;
       learnedEntry.target = learnTarget_;
       learnedEntry.type = learnType_;
@@ -573,7 +672,7 @@ void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1
       learnTarget_.clear();
       learnCb = onLearn_;
       didLearn = true;
-    } else if (!learning_ && channelMessage) {
+    } else if (matchesProfile && !learning_ && channelMessage) {
       auto it = byKey_.find(key);
       if (it==byKey_.end() && msgType==0x80u)
         it=byKey_.find(makeMidiKey(static_cast<uint8_t>(0x90u | (status & 0x0Fu)),data1));
@@ -622,6 +721,8 @@ bool MidiControllerManager::sendLedFeedback(const std::string& targetAction, boo
   uint8_t status = 0, data1 = 0, velocity = 0;
   {
     std::lock_guard<std::mutex> lock(mu_);
+    // VCI-300 uses separate LED note numbers; the basic profile is input-only.
+    if (profileName_=="Vestax VCI-300 - Basic" && profileVendor_=="Vestax" && profileModel_=="VCI-300") return false;
     bool found = false;
     for (const auto& kv : byKey_) {
       if (kv.second.target == targetAction) {

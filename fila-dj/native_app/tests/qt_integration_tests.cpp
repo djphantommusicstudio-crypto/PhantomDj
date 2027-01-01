@@ -2742,6 +2742,19 @@ private slots:
 #endif
     QVERIFY(!studio.saveMidiProfileFile(QUrl::fromLocalFile(profileDir.path())));
     QCOMPARE(studio.exportMidiProfile(),before);
+
+    // Same manager and actual backend dispatch used when VCI-300 connects.
+    studio.clearMidiMappings();
+    QVERIFY(studio.midi_.installVestaxVci300BasicIfEmpty("VCI 300 DJ Controller"));
+    QCOMPARE(studio.midiMappings().size(),19);
+    studio.injectMidiMessage(0xB0,0x18,0,"VCI 300 DJ Controller");
+    QVERIFY(std::abs(studio.value(0)) < 1e-3);
+    studio.injectMidiMessage(0xB0,0x18,127,"Unrelated USB MIDI");
+    QVERIFY(std::abs(studio.value(0)) < 1e-3);
+    studio.injectMidiMessage(0xB0,0x18,127,"VCI 300 DJ Controller");
+    QVERIFY(std::abs(studio.value(0)-1.) < 1e-3);
+    studio.clearMidiMappings();
+    QCOMPARE(studio.importMidiProfile(before),2);
   }
 
   void testWaveBandEnergyDominance() {

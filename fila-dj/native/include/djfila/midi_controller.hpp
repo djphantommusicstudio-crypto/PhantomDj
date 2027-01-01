@@ -93,6 +93,14 @@ public:
   bool hasOpenInput() const;
   bool hasOpenOutput() const;
   std::string backendName() const;
+  std::uint64_t receivedInputPackets() const noexcept;
+  std::uint64_t droppedInputPackets() const noexcept;
+  std::string inputError() const;
+
+  // Only the documented, identified hardware gets a factory profile.
+  static bool isVestaxVci300DeviceName(const std::string& name);
+  static int preferredVestaxVci300Input(const std::vector<MidiDeviceInfo>& devices);
+  bool installVestaxVci300BasicIfEmpty(const std::string& deviceName);
 
   // Callbacks
   void setControlCallback(ControlCallback cb);
@@ -143,6 +151,7 @@ private:
   std::string profileName_{"Default Controller"};
   std::string profileVendor_;
   std::string profileModel_;
+  std::string inputError_;
   std::unordered_map<std::string, MidiMappingEntry> byKey_;
 
   bool learning_{false};

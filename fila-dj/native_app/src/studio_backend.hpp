@@ -374,6 +374,7 @@ signals:
 
 private:
   void initMidi();
+  void maybeAutoConnectKnownMidi();
   void releaseMidiJogs();
   void handleMidiControl(const MidiControlEvent& ev);
   QString midiProfilePath() const;
@@ -429,6 +430,8 @@ private:
   // Remote control remains selected until an explicit stop or start-host action.
   bool linkClientRequested_{false};
   MidiControllerManager midi_;
+  bool midiAutoSuppressed_{false};
+  bool midiAutoAttempted_{false};
   std::array<std::uint64_t,4> midiJogGeneration_{};
   std::array<bool,4> midiJogActive_{};
 #ifdef Q_OS_ANDROID
