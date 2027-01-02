@@ -1843,7 +1843,7 @@ private slots:
     QVERIFY(scope->mapToScene(QPointF(0,scope->height())).y()<=dock->mapToScene(QPointF()).y()+.5);
     QVERIFY(scopeB->mapToScene(QPointF(0,scopeB->height())).y()<=dock->mapToScene(QPointF()).y()+.5);
 #ifdef Q_OS_WIN
-    for (const QSize desktop : {QSize(1600,900), QSize(1366,768), QSize(1024,600)}) {
+    for (const QSize desktop : {QSize(1600,900), QSize(1366,768), QSize(1093,614), QSize(1024,600), QSize(911,512), QSize(911,480)}) {
       window->resize(desktop);
       QTRY_VERIFY_WITH_TIMEOUT(dock->isVisible() && dock->height()>=140,1500);
       QTest::qWait(80);
@@ -1852,16 +1852,58 @@ private slots:
       QVERIFY(live->mapRectToScene(live->boundingRect()).adjusted(-1,-1,1,1).contains(cross->mapRectToScene(cross->boundingRect())));
       QVERIFY(studio.state(0).value("playing").toBool());
       QTRY_VERIFY_WITH_TIMEOUT(live->property("desktopWorkstation").toBool() && verifyDesktopDecks(),1500);
-      QTRY_VERIFY_WITH_TIMEOUT(list->height()>=26*(desktop.height()>=768?6:4),1500);
-      if(desktop.height()>=768) {
+      QTRY_VERIFY_WITH_TIMEOUT(list->height()>=26*(desktop.height()>=768?6:(desktop.height()>=600?4:3)),1500);
+      if(desktop.height()>=470) {
         QTRY_VERIFY_WITH_TIMEOUT(live->property("verticalWaveforms").toBool(),1500);
         QVERIFY(live->property("waveW").toInt()<=360);
         QVERIFY(scope->height()<=320);
       }
+      // The 911x480 logical client area represents a 1366x768 laptop
+      // at 150% scaling after subtracting window chrome. Exercise both
+      // deck faders, searchable large catalog, and mixer/dock transitions.
+      if (desktop==QSize(911,480)) {
+        for(int deck=0;deck<2;++deck) {
+          auto* slider=findVisual(findVisual,live,QString("phantomDesktopTempo%1").arg(deck));
+          QVERIFY(slider && slider->isVisible() && slider->isEnabled());
+          const double prior=studio.state(deck).value("baseSpeed").toDouble();
+          QSignalSpy moved(slider,SIGNAL(moved()));
+          QVERIFY(moved.isValid());
+          const auto top=slider->mapToScene(QPointF(slider->width()/2,slider->height()*.23)).toPoint();
+          const auto bottom=slider->mapToScene(QPointF(slider->width()/2,slider->height()*.78)).toPoint();
+          QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,top);
+          QTest::mouseMove(window,bottom,40);
+          QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,bottom);
+          QVERIFY(moved.count()>0);
+          const double target=slider->property("localValue").toDouble();
+          QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(deck).value("baseSpeed").toDouble()-target)<.002,1500);
+          studio.perform({{"id",deck},{"op","tempo"},{"value",prior}});
+          QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(deck).value("baseSpeed").toDouble()-prior)<.002,1500);
+        }
+        auto saved=studio.library_;
+        studio.library_.clear();
+        for(int row=0;row<2088;++row)studio.library_.append(QVariantMap{
+          {"path",QString("synthetic-catalog-%1.wav").arg(row)},
+          {"name",QString("Catalog test %1").arg(row,4,10,QLatin1Char('0'))},
+          {"artist",QString("Synthetic fixture")},{"duration",180.0},{"exists",true}});
+        emit studio.catalogChanged();
+        QTRY_COMPARE_WITH_TIMEOUT(list->property("count").toInt(),2088,2500);
+        auto* search=findVisual(findVisual,dock,QStringLiteral("phantomPrepareSearch"));
+        QVERIFY(search && search->isVisible() && search->width()>=100);
+        search->setProperty("text",QStringLiteral("Catalog test 2087"));
+        QTRY_COMPARE_WITH_TIMEOUT(list->property("count").toInt(),1,2500);
+        search->setProperty("text",QString());
+        QTRY_COMPARE_WITH_TIMEOUT(list->property("count").toInt(),2088,2500);
+        studio.library_=std::move(saved);emit studio.catalogChanged();
+        live->setProperty("hubOpen",true);
+        QTRY_VERIFY_WITH_TIMEOUT(!dock->isVisible(),1500);
+        QVERIFY(studio.state(0).value("playing").toBool());
+        live->setProperty("hubOpen",false);
+        QTRY_VERIFY_WITH_TIMEOUT(dock->isVisible() && verifyDesktopDecks(),1500);
+      }
       // Optional CI review images use synthetic catalog metadata only;
       // no private user files and no writes to the real catalog.
       const auto previewDir=qEnvironmentVariable("PHANTOM_DESKTOP_PREVIEW_DIR");
-      if(!previewDir.isEmpty() && (desktop==QSize(1366,768) || desktop==QSize(1024,600))) {
+      if(!previewDir.isEmpty() && (desktop==QSize(1366,768) || desktop==QSize(1024,600) || desktop==QSize(1093,614) || desktop==QSize(911,480))) {
         auto saved=studio.library_;
         studio.library_.clear();
         for(int row=0;row<14;++row)studio.library_.append(QVariantMap{

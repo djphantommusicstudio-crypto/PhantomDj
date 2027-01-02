@@ -309,7 +309,7 @@ Rectangle {
     readonly property bool portrait: height > width
     // Desktop workstation geometry is intentionally separate from Android,
     // portrait, remote and short-window controls. All transport actions stay shared.
-    readonly property bool desktopWorkstation: desktopLayoutAllowed && Qt.platform.os === "windows" && !remote && !touchMixer && !portrait && width >= 1000 && height >= 310
+    readonly property bool desktopWorkstation: desktopLayoutAllowed && Qt.platform.os === "windows" && !remote && !touchMixer && !portrait && ((width >= 1000 && height >= 310) || (width >= 860 && height >= 285))
     readonly property int desktopRail: desktopWorkstation ? 34 : 0
     readonly property int head: desktopWorkstation ? desktopRail + 54 : (portrait ? 84 : Math.round(Math.max(50, Math.min(70, height * 0.165))))
     readonly property int bar: desktopWorkstation ? 30 : (portrait ? 52 : Math.round(Math.max(phone ? 44 : 32, Math.min(44, height * 0.098))))
@@ -334,7 +334,7 @@ Rectangle {
     readonly property int waveH: portrait ? Math.max(44, midH - platterSize - 8) : (compactDesktopWaves ? Math.min(midH, 320) : midH)
     readonly property int waveY: compactDesktopWaves ? midY + Math.round((midH-waveH)/2) : midY
     // Vertical lanes are a desktop-only layout, not a separate playback mode.
-    readonly property bool verticalWaveforms: !phone && !touchMixer && !portrait && width >= 1000 && waveH >= 180 && waveW >= 180
+    readonly property bool verticalWaveforms: !phone && !touchMixer && !portrait && waveW >= 180 && ((desktopWorkstation && waveH >= 155) || (width >= 1000 && waveH >= 180))
     readonly property int wheelY: portrait ? midY + waveH + 5 : midY
     readonly property int wheelH: portrait ? platterSize : midH
 

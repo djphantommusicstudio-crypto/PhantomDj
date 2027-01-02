@@ -76,7 +76,7 @@ ApplicationWindow {
     property bool desktopLibraryOpen: compactWindowsDj
     // Same predicate for the entry point and the actual dock. Reserve space
     // for the split handle and the live deck controls on short desktops.
-    readonly property bool canDockLibrary: !phone && !remoteController && safeWidth >= 760 && safeHeight >= 500
+    readonly property bool canDockLibrary: !phone && !remoteController && ((safeWidth >= 760 && safeHeight >= 500) || (compactWindowsDj && safeWidth >= 860 && safeHeight >= 470))
     function toggleMusicLibrary() {
         if(remoteController) return
         selectWorkspace(0)
@@ -545,7 +545,7 @@ ApplicationWindow {
     component PrepareLibrary: Rectangle {
         id: panel
         property bool docked: false
-        readonly property bool compactDesktop: docked && appWindow.compactWindowsDj && width >= 1000
+        readonly property bool compactDesktop: docked && appWindow.compactWindowsDj && width >= 860
         readonly property int desktopSidebarWidth: compactDesktop ? Math.min(144,Math.round(width*.12)) : 0
         property var rows: []
         property var haystacks: []
@@ -627,7 +627,7 @@ ApplicationWindow {
                     Button {
                         required property int index
                         required property string modelData
-                        width: parent.width; height: 28
+                        width: parent.width; height: panel.height < 170 ? 24 : 28
                         text: modelData
                         highlighted: index===0 ? !favorite.checked : (index===1 && favorite.checked)
                         contentItem: Text { text: parent.text; color: phantomTheme.textPrimary; font.pixelSize: 12; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight; leftPadding: 5 }
@@ -740,7 +740,7 @@ ApplicationWindow {
                     Label { text: "TIME"; Layout.preferredWidth: 50; color: phantomTheme.textMuted; font.pixelSize: 11 }
                     Label { text: "BPM"; Layout.preferredWidth: 78; color: phantomTheme.textMuted; font.pixelSize: 11 }
                     Label { text: "KEY"; Layout.preferredWidth: 42; color: phantomTheme.textMuted; font.pixelSize: 11 }
-                    Label { text: "PLAYLIST"; Layout.preferredWidth: 92; color: phantomTheme.textMuted; font.pixelSize: 11 }
+                    Label { text: "PLAYLIST"; visible: panel.width >= 900; Layout.preferredWidth: 92; color: phantomTheme.textMuted; font.pixelSize: 11 }
                     Label { text: "A"; Layout.preferredWidth: 30; color: phantomTheme.deckA; font.pixelSize: 11 }
                     Label { text: "B"; Layout.preferredWidth: 30; color: phantomTheme.deckB; font.pixelSize: 11 }
                 }
@@ -1038,7 +1038,7 @@ ApplicationWindow {
             Item {
                 id: djHost
                 // Preserve room for all existing deck controls, even on a short laptop.
-                readonly property int liveMinimumHeight: Math.min(height, appWindow.compactWindowsDj && appWindow.canDockLibrary && appWindow.desktopLibraryOpen && !liveDesk.hubOpen && width >= 1000 && height >= 540 ? 322 : 340)
+                readonly property int liveMinimumHeight: Math.min(height, appWindow.compactWindowsDj && appWindow.canDockLibrary && appWindow.desktopLibraryOpen && !liveDesk.hubOpen && width >= 860 && height >= 470 ? (width >= 1000 && height >= 540 ? 322 : 285) : 340)
                 QtObject {
                     id: djPrefs
                     property real rpm: 33.33
