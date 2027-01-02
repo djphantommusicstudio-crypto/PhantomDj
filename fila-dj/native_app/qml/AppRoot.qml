@@ -545,6 +545,8 @@ ApplicationWindow {
     component PrepareLibrary: Rectangle {
         id: panel
         property bool docked: false
+        readonly property bool compactDesktop: docked && appWindow.compactWindowsDj && width >= 1000
+        readonly property int desktopSidebarWidth: compactDesktop ? Math.min(144,Math.round(width*.12)) : 0
         property var rows: []
         property var haystacks: []
         property string appliedFilter: ""
@@ -613,33 +615,66 @@ ApplicationWindow {
             onAccepted: { studio.scanFolder(selectedFolder); studio.setPlatformPickerActive(false) }
             onRejected: studio.setPlatformPickerActive(false)
         }
+        Rectangle {
+            objectName: "phantomDesktopLibrarySidebar"
+            visible: panel.compactDesktop
+            x: 5; y: 5; width: panel.desktopSidebarWidth-8; height: parent.height-10
+            radius: 5; color: phantomTheme.bg; border.color: phantomTheme.border
+            Column {
+                anchors.fill: parent; anchors.margins: 5; spacing: 4
+                Repeater {
+                    model: ["All music","Favorites","Playlists","Prepare"]
+                    Button {
+                        required property int index
+                        required property string modelData
+                        width: parent.width; height: 28
+                        text: modelData
+                        highlighted: index===0 ? !favorite.checked : (index===1 && favorite.checked)
+                        contentItem: Text { text: parent.text; color: phantomTheme.textPrimary; font.pixelSize: 12; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight; leftPadding: 5 }
+                        background: Rectangle { radius: 4; color: parent.highlighted ? Qt.darker(phantomTheme.accent,2.5) : phantomTheme.surface; border.color: parent.highlighted ? phantomTheme.accent : phantomTheme.border }
+                        onClicked: {
+                            if (index===0) favorite.checked=false
+                            else if (index===1) favorite.checked=true
+                            else if (index===2) library.open()
+                            else appWindow.selectWorkspace(8)
+                        }
+                    }
+                }
+                Label { text: tracks.count + " tracks"; color: phantomTheme.textMuted; font.pixelSize: 11; width: parent.width; horizontalAlignment: Text.AlignHCenter }
+            }
+        }
         ColumnLayout {
-            anchors.fill: parent; anchors.margins: 6; spacing: 4
+            anchors.fill: parent; anchors.margins: 6
+            anchors.leftMargin: panel.compactDesktop ? panel.desktopSidebarWidth+4 : 6
+            spacing: panel.compactDesktop ? 2 : 4
             RowLayout {
                 Layout.fillWidth: true
                 Label { text: panel.docked ? "LIBRARY" : "PREPARE"; color: phantomTheme.accent; font.bold: true }
                 Item { Layout.fillWidth: true }
-                ComboBox { id: deckSelect; model:["Deck A","Deck B"]; Layout.preferredWidth: 88 }
-                Button { text:"Import"; onClicked:{ studio.setPlatformPickerActive(true); importFile.open() } }
+                ComboBox { id: deckSelect; model:["Deck A","Deck B"]; Layout.preferredWidth: 88; Layout.preferredHeight: panel.compactDesktop ? 27 : implicitHeight }
+                Button { text:"Import"; Layout.preferredHeight: panel.compactDesktop ? 27 : implicitHeight; onClicked:{ studio.setPlatformPickerActive(true); importFile.open() } }
                 Button {
                     text: studio.libraryScanning ? "Cancel scan" : "Scan folder"
                     visible: !appWindow.phone && panel.width >= 680
+                    Layout.preferredHeight: panel.compactDesktop ? 27 : implicitHeight
                     enabled: studio.libraryScanning || !studio.concertMode
                     onClicked: {
                         if (studio.libraryScanning) studio.cancelLibraryScan()
                         else { studio.setPlatformPickerActive(true); importFolder.open() }
                     }
                 }
-                Button { text:"Close"; onClicked:panel.closeRequested() }
+                Button { text:"Close"; Layout.preferredHeight: panel.compactDesktop ? 27 : implicitHeight; onClicked:panel.closeRequested() }
             }
             RowLayout {
+                id: searchBar
                 Layout.fillWidth: true
                 spacing: 4
                 TextField {
                     id: filter
                     objectName: "phantomPrepareSearch"
                     Layout.fillWidth: true
-                    placeholderText: "Search tracks, artists, folders, playlists, BPM, key"
+                    Layout.preferredHeight: panel.compactDesktop ? 29 : implicitHeight
+                    placeholderText: panel.compactDesktop ? "Search library…" : "Search tracks, artists, folders, playlists, BPM, key"
                     Accessible.name: "Search music library"
                     onTextChanged: {
                         if (text.length === 0) { filterDebounce.stop(); panel.appliedFilter = "" }
@@ -662,6 +697,7 @@ ApplicationWindow {
                 }
                 Button {
                     objectName: "phantomPrepareRescanButton"
+                    Layout.preferredHeight: panel.compactDesktop ? 27 : implicitHeight
                     text: "Rescan"
                     visible: Qt.platform.os !== "android" && studio.libraryHasRoots && !studio.libraryScanning
                     enabled: !studio.concertMode
@@ -677,24 +713,43 @@ ApplicationWindow {
             }
             Label {
                 Layout.fillWidth: true
-                visible: studio.libraryScanStatus.length > 0 && (!panel.docked || panel.height > 130)
+                visible: studio.libraryScanStatus.length > 0 && (!panel.docked || panel.height > 130) && (!panel.compactDesktop || studio.libraryScanning)
                 text: studio.libraryScanStatus
                 wrapMode: Text.Wrap
                 color: phantomTheme.textSecondary
             }
             RowLayout {
-                visible: !panel.docked || panel.height > 150
+                id: optionsBar
+                visible: !panel.compactDesktop && (!panel.docked || panel.height > 150)
                 Layout.fillWidth: true
-                CheckBox { id: favorite; text:"★"; }
-                ComboBox { id: sortBy; model:["Title","Artist","BPM","Key","Playlist"]; Layout.preferredWidth: 115 }
-                Label { text: tracks.count + " tracks"; color: phantomTheme.textSecondary; Layout.fillWidth:true }
-                Button { text:"Filters / playlists"; onClicked:library.open() }
+                CheckBox { id: favorite; text:"★"; visible: !panel.compactDesktop }
+                ComboBox { id: sortBy; parent: panel.compactDesktop ? searchBar : optionsBar; model:["Title","Artist","BPM","Key","Playlist"]; Layout.preferredWidth: panel.compactDesktop ? 105 : 115; Layout.preferredHeight: panel.compactDesktop ? 27 : implicitHeight }
+                Label { text: tracks.count + " tracks"; color: phantomTheme.textSecondary; Layout.fillWidth:true; visible: !panel.compactDesktop }
+                Button { parent: panel.compactDesktop ? searchBar : optionsBar; text: panel.compactDesktop ? "Filters" : "Filters / playlists"; Layout.preferredHeight: panel.compactDesktop ? 27 : implicitHeight; onClicked:library.open() }
+            }
+            Rectangle {
+                objectName: "phantomDesktopLibraryColumns"
+                visible: panel.compactDesktop
+                Layout.fillWidth: true; Layout.preferredHeight: 21
+                color: phantomTheme.bg; border.color: phantomTheme.border
+                RowLayout {
+                    anchors.fill: parent; anchors.leftMargin: 6; anchors.rightMargin: 6+(prepareScroll.visible ? prepareScroll.width : 0); spacing: 6
+                    Label { text: "#"; Layout.preferredWidth: 30; color: phantomTheme.textMuted; font.pixelSize: 11 }
+                    Label { text: "TITLE"; Layout.fillWidth: true; color: phantomTheme.textMuted; font.pixelSize: 11 }
+                    Label { text: "ARTIST"; Layout.preferredWidth: tracks.width*.17; color: phantomTheme.textMuted; font.pixelSize: 11 }
+                    Label { text: "TIME"; Layout.preferredWidth: 50; color: phantomTheme.textMuted; font.pixelSize: 11 }
+                    Label { text: "BPM"; Layout.preferredWidth: 78; color: phantomTheme.textMuted; font.pixelSize: 11 }
+                    Label { text: "KEY"; Layout.preferredWidth: 42; color: phantomTheme.textMuted; font.pixelSize: 11 }
+                    Label { text: "PLAYLIST"; Layout.preferredWidth: 92; color: phantomTheme.textMuted; font.pixelSize: 11 }
+                    Label { text: "A"; Layout.preferredWidth: 30; color: phantomTheme.deckA; font.pixelSize: 11 }
+                    Label { text: "B"; Layout.preferredWidth: 30; color: phantomTheme.deckB; font.pixelSize: 11 }
+                }
             }
             ListView {
                 id: tracks
                 objectName: "phantomPrepareTracks"
                 Layout.fillWidth:true; Layout.fillHeight:true; clip:true
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                ScrollBar.vertical: ScrollBar { id: prepareScroll; policy: ScrollBar.AsNeeded }
                 model: {
                     const tokens = panel.appliedFilter.trim().toLowerCase().split(/\s+/).filter(Boolean)
                     const sortIdx = Math.max(0, Math.min(4, sortBy.currentIndex))
@@ -737,26 +792,36 @@ ApplicationWindow {
                     id: trackRow
                     required property var modelData
                     required property int index
-                    width: tracks.width
-                    height: appWindow.phone ? 48 : 34
+                    width: Math.max(1,tracks.width - (panel.compactDesktop && prepareScroll.visible ? prepareScroll.width : 0))
+                    height: panel.compactDesktop ? 26 : (appWindow.phone ? 48 : 34)
                     highlighted: ListView.isCurrentItem
                     onClicked: tracks.currentIndex = index
                     onDoubleClicked: if(deckSelect.currentIndex >= 0 && modelData && modelData.path && modelData.exists !== false)
                         appWindow.requestSafeTrackLoad(deckSelect.currentIndex, modelData.path, modelData.name || modelData.path, false)
+                    Rectangle {
+                        anchors.fill: parent; visible: panel.compactDesktop
+                        color: trackRow.highlighted ? Qt.darker(phantomTheme.accent, 2.65) : (trackRow.index % 2 ? phantomTheme.surfaceRaised : phantomTheme.surface)
+                        border.color: trackRow.highlighted ? phantomTheme.accent : color
+                    }
                     RowLayout {
                         anchors.fill:parent; anchors.leftMargin: 6; anchors.rightMargin: 6; spacing: 6
+                        Label { visible: panel.compactDesktop; text: String(trackRow.index+1); color: phantomTheme.textMuted; Layout.preferredWidth: 30; font.pixelSize: 11 }
                         Label { text:modelData ? ((modelData.favorite ? "★ " : "") + (modelData.name||"")) : ""; color: phantomTheme.textPrimary; elide:Text.ElideRight; Layout.fillWidth:true }
-                        Label { text:(modelData && modelData.artist)||""; color: phantomTheme.textSecondary; elide:Text.ElideRight; visible: panel.width >= 580; Layout.preferredWidth:panel.width*0.17 }
+                        Label { text:(modelData && modelData.artist)||""; color: phantomTheme.textSecondary; elide:Text.ElideRight; visible: panel.width >= 580; Layout.preferredWidth:panel.compactDesktop ? tracks.width*.17 : panel.width*.17 }
+                        Label {
+                            visible: panel.compactDesktop; Layout.preferredWidth: 50; color: phantomTheme.textSecondary; font.pixelSize: 11
+                            text: { const t=Number(modelData && modelData.duration || 0); if (!(t>0)) return "—"; const n=Math.floor(t); return Math.floor(n/60)+":"+String(n%60).padStart(2,"0") }
+                        }
                         Label {
                             text: modelData && Number(modelData.bpm) > 0
-                                ? Number(modelData.bpm).toFixed(1) + " BPM"
-                                : (modelData && modelData.bpm !== undefined ? "BPM unknown" : "Not analyzed")
-                            color: phantomTheme.textSecondary; visible: panel.width >= 580; Layout.preferredWidth: 96; elide: Text.ElideRight
+                                ? Number(modelData.bpm).toFixed(1) + (panel.compactDesktop ? "" : " BPM")
+                                : (modelData && modelData.bpm !== undefined ? (panel.compactDesktop ? "Unknown" : "BPM unknown") : "Not analyzed")
+                            color: phantomTheme.textSecondary; visible: panel.width >= 580; Layout.preferredWidth: panel.compactDesktop ? 78 : 96; elide: Text.ElideRight
                         }
                         Label { text:(modelData && modelData.key)||"—"; color: phantomTheme.textSecondary; visible:panel.width>=700; Layout.preferredWidth:42 }
-                        Label { text:(modelData && modelData.playlist)||""; color: phantomTheme.textSecondary; visible:panel.width>=900; elide:Text.ElideRight; Layout.preferredWidth:110 }
-                        Button { text: "A"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:!!modelData && modelData.exists!==false; onClicked:if(modelData && modelData.path) appWindow.requestSafeTrackLoad(0, modelData.path, modelData.name || modelData.path, false); Accessible.name:"Load Deck A" }
-                        Button { text: "B"; Layout.preferredWidth: appWindow.phone ? 42 : 34; enabled:!!modelData && modelData.exists!==false; onClicked:if(modelData && modelData.path) appWindow.requestSafeTrackLoad(1, modelData.path, modelData.name || modelData.path, false); Accessible.name:"Load Deck B" }
+                        Label { text:(modelData && modelData.playlist)||""; color: phantomTheme.textSecondary; visible:panel.width>=900; elide:Text.ElideRight; Layout.preferredWidth: panel.compactDesktop ? 92 : 110 }
+                        Button { text: "A"; Layout.preferredWidth: panel.compactDesktop ? 30 : (appWindow.phone ? 42 : 34); Layout.preferredHeight: panel.compactDesktop ? 24 : implicitHeight; enabled:!!modelData && modelData.exists!==false; onClicked:if(modelData && modelData.path) appWindow.requestSafeTrackLoad(0, modelData.path, modelData.name || modelData.path, false); Accessible.name:"Load Deck A" }
+                        Button { text: "B"; Layout.preferredWidth: panel.compactDesktop ? 30 : (appWindow.phone ? 42 : 34); Layout.preferredHeight: panel.compactDesktop ? 24 : implicitHeight; enabled:!!modelData && modelData.exists!==false; onClicked:if(modelData && modelData.path) appWindow.requestSafeTrackLoad(1, modelData.path, modelData.name || modelData.path, false); Accessible.name:"Load Deck B" }
                     }
                 }
                 Keys.onReturnPressed: if(deckSelect.currentIndex >= 0 && currentItem && currentItem.modelData && currentItem.modelData.path && currentItem.modelData.exists!==false)
@@ -973,7 +1038,7 @@ ApplicationWindow {
             Item {
                 id: djHost
                 // Preserve room for all existing deck controls, even on a short laptop.
-                readonly property int liveMinimumHeight: Math.min(height, appWindow.compactWindowsDj && appWindow.canDockLibrary && appWindow.desktopLibraryOpen && !liveDesk.hubOpen && width >= 1000 && height >= 600 ? 438 : 340)
+                readonly property int liveMinimumHeight: Math.min(height, appWindow.compactWindowsDj && appWindow.canDockLibrary && appWindow.desktopLibraryOpen && !liveDesk.hubOpen && width >= 1000 && height >= 540 ? 322 : 340)
                 QtObject {
                     id: djPrefs
                     property real rpm: 33.33
@@ -999,6 +1064,15 @@ ApplicationWindow {
                         SplitView.minimumHeight: djHost.liveMinimumHeight
                         prefs: djPrefs
                         theme: phantomTheme
+                        desktopLayoutAllowed: true
+                        onWorkspaceRequested: workspace => appWindow.selectWorkspace(workspace)
+                        onLibraryRequested: {
+                            if (appWindow.canDockLibrary) {
+                                liveDesk.hubOpen=false
+                                appWindow.desktopLibraryOpen=true
+                            } else library.open()
+                        }
+                        onSettingsRequested: settingsDialog.open()
                         externalModalOpen: settingsDialog.visible || aboutDialog.visible || recoveryDialog.visible || library.visible || midiPanel.visible || confirmReplaceDeckDialog.visible
                         onDesk: studioMenu.open()
                         onLink: appWindow.selectWorkspace(7)
@@ -1009,7 +1083,7 @@ ApplicationWindow {
                         // mixer gestures. The dock returns when the hub closes.
                         visible: appWindow.desktopLibraryOpen && appWindow.canDockLibrary && (!appWindow.compactWindowsDj || !liveDesk.hubOpen)
                         docked: true
-                        SplitView.preferredHeight: appWindow.compactWindowsDj ? Math.min(Math.max(145, djHost.height - djHost.liveMinimumHeight - 10), Math.max(145, djHost.height * 0.47)) : Math.max(145, djHost.height * 0.30)
+                        SplitView.preferredHeight: appWindow.compactWindowsDj ? Math.min(Math.max(145, djHost.height - djHost.liveMinimumHeight - 10), Math.max(145, djHost.height * 0.49)) : Math.max(145, djHost.height * 0.30)
                         SplitView.minimumHeight: Math.min(145, Math.max(0, djHost.height * 0.25))
                         SplitView.maximumHeight: appWindow.compactWindowsDj ? Math.max(145, djHost.height - djHost.liveMinimumHeight - 10) : Math.max(145, djHost.height - 350)
                         onCloseRequested: appWindow.desktopLibraryOpen = false

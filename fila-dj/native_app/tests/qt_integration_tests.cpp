@@ -13,6 +13,7 @@
 #include <QtEndian>
 #include "track_profile.hpp"
 #include <QQuickWindow>
+#include <QImage>
 #include <QTouchEvent>
 #include <QQuickItem>
 #include <QProcess>
@@ -1795,6 +1796,45 @@ private slots:
     QVERIFY(wheelB);
     QVERIFY(!laneBounds.intersects(wheel->mapRectToScene(wheel->boundingRect())));
     QVERIFY(!laneBounds.intersects(wheelB->mapRectToScene(wheelB->boundingRect())));
+    QVERIFY(live->property("desktopWorkstation").toBool());
+    auto* nav=findVisual(findVisual,live,QStringLiteral("phantomDesktopNav"));
+    auto* list=findVisual(findVisual,dock,QStringLiteral("phantomPrepareTracks"));
+    auto* columns=findVisual(findVisual,dock,QStringLiteral("phantomDesktopLibraryColumns"));
+    auto* sidebar=findVisual(findVisual,dock,QStringLiteral("phantomDesktopLibrarySidebar"));
+    QVERIFY(nav && nav->isVisible() && list && list->isVisible() && columns && columns->isVisible() && sidebar && sidebar->isVisible());
+    auto verifyDesktopDecks=[&]{
+      for(int i=0;i<2;++i) {
+        auto item=[&](const QString& id){return findVisual(findVisual,live,id+QString::number(i));};
+        auto* deck=item("phantomDesktopDeckPanel"); auto* pads=item("phantomDesktopPadGrid");
+        auto* tempo=item("phantomDesktopTempoRegion"); auto* platter=item("phantomPlatter");
+        auto* transport=item("phantomTransportCue");
+        if(!deck || !pads || !tempo || !platter || !transport || !deck->isVisible() ||
+           !pads->isVisible() || !tempo->isVisible() || !transport->isVisible()) return false;
+        const auto bounds=[](QQuickItem* x){return x->mapRectToScene(x->boundingRect());};
+        const auto card=bounds(deck).adjusted(-1,-1,1,1);
+        if(!card.contains(bounds(pads)) || !card.contains(bounds(tempo)) ||
+           !card.contains(bounds(platter)) || !card.contains(bounds(transport)) ||
+           bounds(platter).intersects(bounds(pads)) || bounds(platter).intersects(bounds(tempo)) ||
+           bounds(platter).intersects(bounds(transport))) return false;
+      }
+      return true;
+    };
+    QVERIFY(verifyDesktopDecks());
+    QVERIFY2(list->height()>=26*6,"Desktop library must expose at least six rows at 1200x780");
+    // Use real pointer input on the newly exposed existing tempo control,
+    // then restore the original authoritative rate for later playback tests.
+    auto* tempoSlider=findVisual(findVisual,live,QStringLiteral("phantomDesktopTempo0"));QVERIFY(tempoSlider);
+    QTRY_VERIFY_WITH_TIMEOUT(tempoSlider->isVisible() && tempoSlider->isEnabled(),1000);
+    QSignalSpy tempoMoved(tempoSlider,SIGNAL(moved()));QVERIFY(tempoMoved.isValid());
+    const double beforeTempo=studio.state(0).value("baseSpeed").toDouble();
+    const auto p0=tempoSlider->mapToScene(QPointF(tempoSlider->width()/2,tempoSlider->height()*.48)).toPoint();
+    const auto p1=tempoSlider->mapToScene(QPointF(tempoSlider->width()/2,tempoSlider->height()*.77)).toPoint();
+    QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,p0);
+    QTest::mouseMove(window,p1,40);
+    QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,p1);
+    QTRY_VERIFY_WITH_TIMEOUT(tempoMoved.count()>0 && std::abs(studio.state(0).value("baseSpeed").toDouble()-beforeTempo)>.02,1500);
+    studio.perform({{"id",0},{"op","tempo"},{"value",beforeTempo}});
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("baseSpeed").toDouble()-beforeTempo)<.002,1500);
 #endif
     QVERIFY(scope->mapToScene(QPointF(0,scope->height())).y()<=dock->mapToScene(QPointF()).y()+.5);
     QVERIFY(scopeB->mapToScene(QPointF(0,scopeB->height())).y()<=dock->mapToScene(QPointF()).y()+.5);
@@ -1807,10 +1847,30 @@ private slots:
       QVERIFY(cross && cross->isVisible());
       QVERIFY(live->mapRectToScene(live->boundingRect()).adjusted(-1,-1,1,1).contains(cross->mapRectToScene(cross->boundingRect())));
       QVERIFY(studio.state(0).value("playing").toBool());
+      QTRY_VERIFY_WITH_TIMEOUT(live->property("desktopWorkstation").toBool() && verifyDesktopDecks(),1500);
+      QTRY_VERIFY_WITH_TIMEOUT(list->height()>=26*(desktop.height()>=768?6:4),1500);
       if(desktop.height()>=768) {
         QTRY_VERIFY_WITH_TIMEOUT(live->property("verticalWaveforms").toBool(),1500);
         QVERIFY(live->property("waveW").toInt()<=360);
         QVERIFY(scope->height()<=320);
+      }
+      // Optional CI review images use synthetic catalog metadata only;
+      // no private user files and no writes to the real catalog.
+      const auto previewDir=qEnvironmentVariable("PHANTOM_DESKTOP_PREVIEW_DIR");
+      if(!previewDir.isEmpty() && (desktop==QSize(1366,768) || desktop==QSize(1024,600))) {
+        auto saved=studio.library_;
+        studio.library_.clear();
+        for(int row=0;row<14;++row)studio.library_.append(QVariantMap{
+            {"path",QString("synthetic-preview-%1.wav").arg(row)},{"name",QString("Studio test track %1").arg(row+1,2,10,QLatin1Char('0'))},
+            {"artist",QString("Synthetic fixture %1").arg(row%4+1)},{"duration",180.+row*6},
+            {"bpm",98.+row*2},{"key",QString("8A")},{"playlist",QString("Test crate")},{"exists",true}});
+        emit studio.catalogChanged();
+        QTest::qWait(180);
+        const auto snapshot=window->grabWindow();
+        studio.library_=std::move(saved);emit studio.catalogChanged();
+        QVERIFY2(!snapshot.isNull(),"Offscreen desktop review image unavailable");
+        QVERIFY(QDir().mkpath(previewDir));
+        QVERIFY(snapshot.save(QDir(previewDir).filePath(QString("PHANTOM-desktop-preview-%1x%2.png").arg(desktop.width()).arg(desktop.height()))));
       }
     }
     window->resize(1200,780);
@@ -1831,6 +1891,7 @@ private slots:
     live->setProperty("touchMixer",true);
     QTRY_VERIFY_WITH_TIMEOUT(!live->property("verticalWaveforms").toBool(),1000);
     QVERIFY(!live->property("compactDesktopWaves").toBool());
+    QVERIFY(!live->property("desktopWorkstation").toBool());
     QCOMPARE(live->property("waveW").toInt(),live->property("rawWaveW").toInt());
     live->setProperty("touchMixer",false);
     QTRY_VERIFY_WITH_TIMEOUT(live->property("verticalWaveforms").toBool(),1000);

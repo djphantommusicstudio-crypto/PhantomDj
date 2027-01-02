@@ -9,6 +9,10 @@ Rectangle {
     property var theme: defaultTheme
     signal desk()
     signal link()
+    signal workspaceRequested(int workspace)
+    signal libraryRequested()
+    signal settingsRequested()
+    property bool desktopLayoutAllowed: false
     color: th.bg
 
     // Self-contained Spectre fallback so legacy compatibility shells (e.g. Main.qml)
@@ -303,20 +307,29 @@ Rectangle {
 
     // Keep both decks visible on phones; reserve explicit regions for every control.
     readonly property bool portrait: height > width
-    readonly property int head: portrait ? 84 : Math.round(Math.max(50, Math.min(70, height * 0.165)))
-    readonly property int bar: portrait ? 52 : Math.round(Math.max(phone ? 44 : 32, Math.min(44, height * 0.098)))
-    readonly property int foot: portrait ? Math.round(Math.max(180, Math.min(212, height * 0.25))) : Math.round(Math.max(phone ? 120 : 94, Math.min(132, height * 0.315)))
+    // Desktop workstation geometry is intentionally separate from Android,
+    // portrait, remote and short-window controls. All transport actions stay shared.
+    readonly property bool desktopWorkstation: desktopLayoutAllowed && Qt.platform.os === "windows" && !remote && !touchMixer && !portrait && width >= 1000 && height >= 310
+    readonly property int desktopRail: desktopWorkstation ? 34 : 0
+    readonly property int head: desktopWorkstation ? desktopRail + 54 : (portrait ? 84 : Math.round(Math.max(50, Math.min(70, height * 0.165))))
+    readonly property int bar: desktopWorkstation ? 30 : (portrait ? 52 : Math.round(Math.max(phone ? 44 : 32, Math.min(44, height * 0.098))))
+    readonly property int foot: desktopWorkstation ? 0 : (portrait ? Math.round(Math.max(180, Math.min(212, height * 0.25))) : Math.round(Math.max(phone ? 120 : 94, Math.min(132, height * 0.315))))
     readonly property int midY: head + 3
     readonly property int midH: Math.max(80, height - head - foot - bar - 7)
     readonly property int meterW: portrait ? (phone ? 16 : 12) : Math.max(14, Math.min(20, Math.round(width * 0.022)))
-    readonly property int platterSize: portrait ? Math.round(Math.min(width * 0.42, midH * 0.55))
-        : Math.round(Math.min(midH - 4, width * 0.232))
+    readonly property int desktopWaveWidth: Math.min(360, Math.round(width * 0.24))
+    readonly property int desktopWingW: Math.max(1, Math.round((width-desktopWaveWidth)/2)-36)
+    readonly property int desktopPadW: Math.max(110, Math.min(210, Math.round(desktopWingW * .36)))
+    readonly property int platterSize: desktopWorkstation
+        ? Math.max(90, Math.min(midH-39, desktopWingW-desktopPadW-68, 240))
+        : (portrait ? Math.round(Math.min(width * 0.42, midH * 0.55))
+        : Math.round(Math.min(midH - 4, width * 0.232)))
     // Desktop-only compact center lanes. The phone, tablet and remote
     // controller use their original responsive layout verbatim.
     readonly property int rawWaveX: portrait ? 6 : meterW + platterSize + 14
     readonly property int rawWaveW: portrait ? Math.max(1, width - 12) : Math.max(80, width - 2 * rawWaveX)
-    readonly property bool compactDesktopWaves: Qt.platform.os === "windows" && !remote && !touchMixer && !portrait && width >= 1000 && midH >= 180 && rawWaveW >= 180
-    readonly property int waveW: compactDesktopWaves ? Math.min(rawWaveW, Math.min(360, Math.round(width * 0.24))) : rawWaveW
+    readonly property bool compactDesktopWaves: desktopWorkstation || (Qt.platform.os === "windows" && !remote && !touchMixer && !portrait && width >= 1000 && midH >= 180 && rawWaveW >= 180)
+    readonly property int waveW: desktopWorkstation ? desktopWaveWidth : (compactDesktopWaves ? Math.min(rawWaveW, Math.min(360, Math.round(width * 0.24))) : rawWaveW)
     readonly property int waveX: compactDesktopWaves ? Math.round((width - waveW) / 2) : rawWaveX
     readonly property int waveH: portrait ? Math.max(44, midH - platterSize - 8) : (compactDesktopWaves ? Math.min(midH, 320) : midH)
     readonly property int waveY: compactDesktopWaves ? midY + Math.round((midH-waveH)/2) : midY
@@ -747,8 +760,30 @@ Rectangle {
         }
     }
 
+    // Desktop navigation uses real existing workspaces and settings.
+    Rectangle {
+        objectName: "phantomDesktopNav"
+        visible: liveView.desktopWorkstation
+        z: 4; x: 0; y: 0; width: liveView.width; height: liveView.desktopRail
+        color: liveView.th.surface; border.color: liveView.th.border
+        Row {
+            anchors.left: parent.left; anchors.leftMargin: 12
+            anchors.verticalCenter: parent.verticalCenter; spacing: 5
+            Text { text: "PHANTOM"; color: liveView.th.textPrimary; font.bold: true; font.pixelSize: 17; anchors.verticalCenter: parent.verticalCenter }
+            Item { width: 35; height: 1 }
+            Key { text: "DJ"; width: 64; height: 28; highlighted: true; tint: liveView.th.accent; onClicked: liveView.workspaceRequested(0) }
+            Key { text: "Library"; width: 76; height: 28; onClicked: liveView.libraryRequested() }
+            Key { text: "Prepare"; width: 76; height: 28; onClicked: liveView.workspaceRequested(8) }
+            Key { text: "Smart"; width: 68; height: 28; onClicked: liveView.workspaceRequested(4) }
+            Key { text: "Settings"; width: 78; height: 28; onClicked: liveView.settingsRequested() }
+        }
+        Text { anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter
+            text: liveView.audioHardware.outputActive ? "LOCAL AUDIO" : "LOCAL"; color: liveView.th.textMuted; font.bold: true; font.pixelSize: 10 }
+    }
+
     // ==================== TOP SECTION: Center PHANTOM Emblem ====================
     Rectangle {
+        visible: !liveView.desktopWorkstation
         z: 3
         x: (liveView.width - width) / 2
         y: 3
@@ -1025,6 +1060,10 @@ Rectangle {
             property var loops: [1,2,4,8,16,32,3,6]
             readonly property bool rightSide: index === 1
             readonly property real halfW: liveView.width / 2
+            readonly property bool workstation: liveView.desktopWorkstation
+            readonly property real wingX: rightSide ? liveView.waveX + liveView.waveW + 30 : 6
+            readonly property real wingW: liveView.desktopWingW
+            readonly property bool mirroredInfo: rightSide && !workstation
 
             x: 0; y: 0; width: liveView.width; height: liveView.height
             enabled: liveView.deckAllowed(index)
@@ -1032,17 +1071,24 @@ Rectangle {
             function cmd(op,k=0,v=0){ liveView.send(index,op,k,v) }
             function repaintOverview() { if (overviewScope) overviewScope.safeRequestPaint() }
 
+            Rectangle {
+                objectName: "phantomDesktopDeckPanel" + d.index
+                visible: d.workstation
+                x: d.wingX; y: liveView.desktopRail + 3
+                width: d.wingW; height: Math.max(1, liveView.height-y-liveView.bar-3)
+                radius: 6; color: liveView.th.surface; border.color: liveView.th.border
+            }
             // ---------- TOP SECTION: Mirrored Track Info, Artwork Tile, Camelot Key & Overview ----------
             Item {
-                x: liveView.portrait ? (d.rightSide ? d.halfW + 3 : 5) : (d.rightSide ? d.halfW + 38 : 4)
-                y: liveView.portrait ? 27 : 2
-                width: liveView.portrait ? d.halfW - 8 : d.halfW - 42
-                height: liveView.portrait ? 32 : Math.round(liveView.head * 0.58)
+                x: d.workstation ? d.wingX + 6 : (liveView.portrait ? (d.rightSide ? d.halfW + 3 : 5) : (d.rightSide ? d.halfW + 38 : 4))
+                y: d.workstation ? liveView.desktopRail + 5 : (liveView.portrait ? 27 : 2)
+                width: d.workstation ? d.wingW - 12 : (liveView.portrait ? d.halfW - 8 : d.halfW - 42)
+                height: d.workstation ? 31 : (liveView.portrait ? 32 : Math.round(liveView.head * 0.58))
 
                 // Outer Album Art / Load Tile
                 Rectangle {
                     id: artTile
-                    x: d.rightSide ? parent.width - width : 0
+                    x: d.mirroredInfo ? parent.width - width : 0
                     y: 1
                     width: parent.height + 4
                     height: parent.height - 2
@@ -1077,13 +1123,13 @@ Rectangle {
                     id: keyBox
                     width: Math.min(Math.max(keyBadgeRow.implicitWidth, bpmBadge.implicitWidth), Math.max(0, parent.width - artTile.width - 36))
                     clip: true
-                    x: d.rightSide ? 0 : parent.width - width
+                    x: d.mirroredInfo ? 0 : parent.width - width
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 1
                     Row {
                         id: keyBadgeRow
                         spacing: 3
-                        layoutDirection: d.rightSide ? Qt.LeftToRight : Qt.RightToLeft
+                        layoutDirection: d.mirroredInfo ? Qt.LeftToRight : Qt.RightToLeft
                         Rectangle {
                             visible: !!(d.media && d.media.key)
                             width: camTxt.implicitWidth + 8; height: Math.max(13, artTile.height * 0.46); radius: 3
@@ -1103,7 +1149,7 @@ Rectangle {
                     }
                     Text {
                         id: bpmBadge
-                        anchors.right: d.rightSide ? undefined : parent.right
+                        anchors.right: d.mirroredInfo ? undefined : parent.right
                         objectName: "phantomDeckBpm" + d.index
                         text: liveView.deckBpmText(d.track)
                         width: Math.min(implicitWidth, keyBox.width)
@@ -1115,12 +1161,12 @@ Rectangle {
                 // Track Name & Original BPM
                 Column {
                     objectName: "phantomDeckTitleRegion" + d.index
-                    x: d.rightSide ? keyBox.width + 6 : artTile.width + 6
+                    x: d.mirroredInfo ? keyBox.width + 6 : artTile.width + 6
                     width: Math.max(0, parent.width - artTile.width - keyBox.width - 12)
                     anchors.verticalCenter: parent.verticalCenter
                     Text {
                         width: parent.width
-                        horizontalAlignment: d.rightSide ? Text.AlignRight : Text.AlignLeft
+                        horizontalAlignment: d.mirroredInfo ? Text.AlignRight : Text.AlignLeft
                         color: liveView.th.textPrimary; font.bold: true
                         font.pixelSize: Math.max(11, artTile.height * 0.38)
                         elide: Text.ElideRight
@@ -1128,7 +1174,7 @@ Rectangle {
                     }
                     Text {
                         width: parent.width
-                        horizontalAlignment: d.rightSide ? Text.AlignRight : Text.AlignLeft
+                        horizontalAlignment: d.mirroredInfo ? Text.AlignRight : Text.AlignLeft
                         color: liveView.th.textMuted; font.pixelSize: 9
                         elide: Text.ElideRight
                         text: (d.track.decodeFailed ? "Decode failed · retry Play" : d.track.buffering && d.track.playing ? "Buffering audio" : !liveView.remote && !liveView.audioHardware.outputActive ? (liveView.audioHardware.outputError ? "No audio output" : (d.track.count ? "Ready · press Play" : "WAV / MP3")) : ((d.media && d.media.key) ? (d.media.key + (d.track.bpm > 0 ? " · orig " + d.track.bpm.toFixed(1) : "")) : (d.track.count ? "Local audio ready" : "WAV / MP3")))
@@ -1141,10 +1187,10 @@ Rectangle {
             Scope {
                 id: overviewScope
                 objectName: "phantomOverview" + d.index
-                x: d.rightSide ? d.halfW + 2 : 4
-                y: liveView.portrait ? 62 : Math.round(liveView.head * 0.62)
-                width: d.halfW - 6
-                height: Math.max(16, liveView.head - y - 1)
+                x: d.workstation ? d.wingX + 6 : (d.rightSide ? d.halfW + 2 : 4)
+                y: d.workstation ? liveView.desktopRail + 38 : (liveView.portrait ? 62 : Math.round(liveView.head * 0.62))
+                width: d.workstation ? d.wingW - 12 : d.halfW - 6
+                height: Math.max(d.workstation ? 15 : 16, liveView.head - y - 1)
                 deckId: d.index
                 dataNow: d.track
                 mediaNow: d.media
@@ -1160,10 +1206,10 @@ Rectangle {
             Item {
                 visible: !(liveView.touchMixer && liveView.hubOpen)
                 z: 2
-                x: d.rightSide ? liveView.width - width - 3 : 3
-                y: liveView.wheelY
+                x: d.workstation ? (d.rightSide ? liveView.waveX + liveView.waveW + 4 : liveView.waveX - 28) : (d.rightSide ? liveView.width - width - 3 : 3)
+                y: d.workstation ? liveView.waveY : liveView.wheelY
                 width: Math.max(liveView.meterW, liveView.touchMixer ? 38 : 26)
-                height: liveView.wheelH
+                height: d.workstation ? liveView.waveH : liveView.wheelH
                 // Reserve the full crate hit target within this wing and place
                 // its overlapping lower corner above the platter's touch area.
                 // The thin LED meter and platter geometry remain unchanged.
@@ -1213,31 +1259,58 @@ Rectangle {
                 accent: d.ink
                 synced: liveView.isSynced(d.index)
                 width: liveView.platterSize; height: width
-                x: d.rightSide ? (liveView.width - liveView.meterW - width - 8) : (liveView.meterW + 8)
-                y: liveView.wheelY + (liveView.wheelH - height) / 2
+                x: d.workstation ? d.wingX + 52 + Math.max(0, (d.wingW-liveView.desktopPadW-64-width)/2) : (d.rightSide ? (liveView.width - liveView.meterW - width - 8) : (liveView.meterW + 8))
+                y: d.workstation ? liveView.midY + 35 + Math.max(0,(liveView.midH-35-height)/2) : liveView.wheelY + (liveView.wheelH - height) / 2
                 onGesture: (frame,bend,drag) => liveView.sendWheel(d.index,frame,bend,drag)
             }
 
-            // ---------- BOTTOM SECTION: Transport Row + Mode Tile + 2x4 Dynamic Pads ----------
+            // Desktop tempo uses the existing coalesced, authoritative rate control.
             Item {
-                visible: !(liveView.touchMixer && liveView.hubOpen)
-                x: d.rightSide ? d.halfW + 2 : 4
-                y: liveView.height - liveView.bar - liveView.foot
-                width: d.halfW - 6
-                height: liveView.foot
+                objectName: "phantomDesktopTempoRegion" + d.index
+                visible: d.workstation && !liveView.hubOpen
+                x: d.wingX + 7; y: liveView.midY + 35
+                width: 42; height: Math.max(60,liveView.midH-40)
+                Column {
+                    anchors.fill: parent; spacing: 2
+                    Text { width: parent.width; text: "TEMPO"; color: liveView.th.textMuted; font.bold: true; font.pixelSize: 9; horizontalAlignment: Text.AlignHCenter }
+                    Text { width: parent.width; text: (100*(Number(d.track.baseSpeed || d.track.speed || 1)-1)).toFixed(1)+"%"; color: d.ink; font.pixelSize: 10; horizontalAlignment: Text.AlignHCenter }
+                    Slider {
+                        id: deskTempo
+                        objectName: "phantomDesktopTempo" + d.index
+                        width: parent.width; height: Math.max(24,parent.height-32)
+                        orientation: Qt.Vertical; from: 0.5; to: 2.0; stepSize: .001
+                        enabled: d.track.count > 0 && !studio.controlsLocked
+                        Accessible.name: "Tempo Deck " + (d.index===0 ? "A" : "B")
+                        readonly property real engineValue: Number(d.track.baseSpeed || d.track.speed || 1)
+                        onEngineValueChanged: if (!pressed) value = engineValue
+                        onPressedChanged: if (!pressed) value = engineValue
+                        Component.onCompleted: value = engineValue
+                        onMoved: d.cmd("tempo",0,value)
+                    }
+                }
+            }
 
-                readonly property int transH: liveView.portrait ? 42 : Math.round(height * 0.32)
+            // ---------- Transport and dynamic pads; desktop pads sit beside the wheel ----------
+            Item {
+                objectName: "phantomDeckControlRegion" + d.index
+                visible: !(liveView.touchMixer && liveView.hubOpen)
+                x: d.workstation ? d.wingX + 6 : (d.rightSide ? d.halfW + 2 : 4)
+                y: d.workstation ? liveView.midY + 2 : liveView.height - liveView.bar - liveView.foot
+                width: d.workstation ? d.wingW - 12 : d.halfW - 6
+                height: d.workstation ? liveView.midH - 3 : liveView.foot
+
+                readonly property int transH: d.workstation ? 29 : (liveView.portrait ? 42 : Math.round(height * 0.32))
                 readonly property int utilH: liveView.portrait ? 37 : 0
-                readonly property int padsY: transH + utilH + (liveView.portrait ? 8 : 3)
-                readonly property int padsH: Math.max(24, height - padsY - 2)
+                readonly property int padsY: d.workstation ? transH + 34 : transH + utilH + (liveView.portrait ? 8 : 3)
+                readonly property int padsH: d.workstation ? Math.max(30, Math.min(80, height-padsY-44)) : Math.max(24, height - padsY - 2)
                 readonly property int modeW: Math.max(44, Math.min(60, Math.round(width * 0.145)))
-                readonly property int gridW: Math.max(40, liveView.portrait ? width : width - modeW - 4)
+                readonly property int gridW: d.workstation ? liveView.desktopPadW : Math.max(40, liveView.portrait ? width : width - modeW - 4)
 
                 // Mirrored Transport Strip (outer Mix + rounded Play pill + Cue + Sync + Loop 4 + Expand)
                 Row {
                     x: 0; y: 0; width: parent.width; height: parent.transH
                     spacing: 3
-                    layoutDirection: d.rightSide && !liveView.portrait ? Qt.RightToLeft : Qt.LeftToRight
+                    layoutDirection: d.rightSide && !liveView.portrait && !d.workstation ? Qt.RightToLeft : Qt.LeftToRight
 
                     Key {
                         visible: !liveView.portrait
@@ -1310,14 +1383,14 @@ Rectangle {
                 // Outer Vertical Pad Mode Tile (cycles Hot Cues, Loops, Jump, Pad FX, Sampler)
                 Key {
                     objectName: "phantomPadModeBtn" + d.index
-                    x: liveView.portrait ? 0 : (d.rightSide ? parent.width - parent.modeW : 0)
-                    y: liveView.portrait ? parent.transH + 4 : parent.padsY
-                    width: liveView.portrait ? (parent.width - 8) * 0.52 : parent.modeW
-                    height: liveView.portrait ? parent.utilH : parent.padsH
+                    x: d.workstation ? parent.width-parent.gridW : (liveView.portrait ? 0 : (d.rightSide ? parent.width - parent.modeW : 0))
+                    y: d.workstation ? parent.transH+5 : (liveView.portrait ? parent.transH + 4 : parent.padsY)
+                    width: d.workstation ? parent.gridW : (liveView.portrait ? (parent.width - 8) * 0.52 : parent.modeW)
+                    height: d.workstation ? 25 : (liveView.portrait ? parent.utilH : parent.padsH)
                     rad: 6
                     tint: d.ink
                     fill: liveView.th.surface
-                    text: (liveView.portrait ? "" : "PADS\n") + ["CUES","LOOPS","JUMP","FX","SMPL"][d.mode]
+                    text: d.workstation ? ["HOT CUES","LOOPS","BEAT JUMP","PAD FX","SAMPLER"][d.mode] + "  ▾" : (liveView.portrait ? "" : "PADS\n") + ["CUES","LOOPS","JUMP","FX","SMPL"][d.mode]
                     onClicked: d.mode = (d.mode + 1) % 5
                 }
 
@@ -1339,7 +1412,8 @@ Rectangle {
 
                 // 2x4 Dynamic Performance Pad Grid
                 Grid {
-                    x: liveView.portrait ? 0 : (d.rightSide ? 0 : parent.modeW + 4)
+                    objectName: "phantomDesktopPadGrid" + d.index
+                    x: d.workstation ? parent.width-parent.gridW : (liveView.portrait ? 0 : (d.rightSide ? 0 : parent.modeW + 4))
                     y: parent.padsY
                     width: parent.gridW
                     height: parent.padsH
@@ -1391,6 +1465,21 @@ Rectangle {
                                 else if(d.mode === 3 && (index < 6 || index === 6 || index === 7)) d.cmd("padFx", index)
                                 else if(d.mode === 4) d.cmd("sampler", index)
                             }
+                        }
+                    }
+                }
+                Grid {
+                    visible: d.workstation && parent.height >= parent.padsY+parent.padsH+48
+                    x: parent.width-parent.gridW; y: parent.padsY+parent.padsH+6
+                    width: parent.gridW; height: 42; columns: 3; rows: 2; spacing: 3
+                    Repeater {
+                        model: [1,2,4,8,16,32]
+                        Key {
+                            required property int modelData
+                            width: (parent.width-6)/3; height: (parent.height-3)/2
+                            text: String(modelData); tint: liveView.th.loopActive
+                            enabled: d.track.count > 0 && d.track.bpm > 0
+                            onClicked: d.cmd("loop",modelData)
                         }
                     }
                 }

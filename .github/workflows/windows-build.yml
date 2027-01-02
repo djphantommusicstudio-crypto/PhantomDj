@@ -3,7 +3,7 @@ name: PHANTOM Windows Build
 on:
   workflow_dispatch:
   push:
-    branches: [main, compatibility-stabilization, audio-engine-stability, stability-integration, crash-recovery, android-tempo-anr, android-touch-mixer-redesign, bpm-analysis-stability, automate-deck-transition, local-music-discovery, android-anr-diagnostics, android-anr-async-recovery, android-background-playback, phantom-link-host-continuity, automate-control-safety, library-performance-stability, ui-performance-audit, bpm-display-audit, recording-lifecycle-stability, recording-drain-correctness, midi-profile-android-compatibility, phantom-link-transfer-safety, release-readiness-ui, bpm-sync-reliability, release-packaging-reliability, smart-waveform-desktop, transport-cue-completion, deck-echo-completion, deck-pad-fx-completion, deck-pad-fx-sweeps, deck-pad-back2b, deck-pad-half-speed, windows-output-refill, windows-waveform-performance, windows-event-output, vci300-plug-and-play, release-candidate-validation, vci300-compact-dj, ghost-mix-bpm-completion]
+    branches: [main, compatibility-stabilization, audio-engine-stability, stability-integration, crash-recovery, android-tempo-anr, android-touch-mixer-redesign, bpm-analysis-stability, automate-deck-transition, local-music-discovery, android-anr-diagnostics, android-anr-async-recovery, android-background-playback, phantom-link-host-continuity, automate-control-safety, library-performance-stability, ui-performance-audit, bpm-display-audit, recording-lifecycle-stability, recording-drain-correctness, midi-profile-android-compatibility, phantom-link-transfer-safety, release-readiness-ui, bpm-sync-reliability, release-packaging-reliability, smart-waveform-desktop, transport-cue-completion, deck-echo-completion, deck-pad-fx-completion, deck-pad-fx-sweeps, deck-pad-back2b, deck-pad-half-speed, windows-output-refill, windows-waveform-performance, windows-event-output, vci300-plug-and-play, release-candidate-validation, vci300-compact-dj, ghost-mix-bpm-completion, windows-workstation-layout]
     paths:
       - "fila-dj/**"
       - ".github/workflows/windows-build.yml"
@@ -111,6 +111,9 @@ jobs:
             }
             ffmpeg -version
             if ($LASTEXITCODE -ne 0) { throw "FFmpeg test fixture tool failed preflight." }
+            if ($env:GITHUB_REF_NAME -eq "windows-workstation-layout") {
+              $env:PHANTOM_DESKTOP_PREVIEW_DIR = Join-Path $env:GITHUB_WORKSPACE "fila-dj\dist"
+            }
             pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\test-windows.ps1
             if ($LASTEXITCODE -ne 0) { throw "scripts\test-windows.ps1 exited with $LASTEXITCODE" }
             $testsPassed = $true
@@ -164,6 +167,7 @@ jobs:
             fila-dj/dist/PHANTOM-Windows-x64.sha256
             fila-dj/dist/PHANTOM-Windows-x64.json
             fila-dj/dist/PHANTOM-startup-*.txt
+            fila-dj/dist/PHANTOM-desktop-preview-*.png
             fila-dj/build/native_app_windows_x64/qt-integration-results.txt
           if-no-files-found: error
           retention-days: 14
@@ -177,6 +181,7 @@ jobs:
             fila-dj/dist/PHANTOM-Windows-x64.json
             fila-dj/dist/PHANTOM-Windows-x64.sha256
             fila-dj/dist/PHANTOM-startup-*.txt
+            fila-dj/dist/PHANTOM-desktop-preview-*.png
             fila-dj/build/native_app_windows_x64/qt-integration-results.txt
             fila-dj/build/native_app_windows_x64/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
