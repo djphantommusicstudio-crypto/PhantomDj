@@ -73,6 +73,8 @@ public:
   void connectManual(const QString& hostIp, quint16 tcpPort, const QString& pin,
                      const QString& expectedFingerprint = QString(), int requestedMode = 1);
   void connectFromQrUri(const QString& qrUri, int requestedMode = 1);
+  void reconnectNow();
+  void notifyApplicationState(bool active);
   void sendCommand(const QVariantMap& cmd);
   void sendContinuousControl(const QVariantMap& cmd);
   void sendJogEvent(int deckIdx, bool touching, double velocity, double bend, qint64 gestureTimestampUs = 0);

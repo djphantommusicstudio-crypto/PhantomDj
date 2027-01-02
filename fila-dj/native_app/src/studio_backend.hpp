@@ -254,6 +254,7 @@ public:
   Q_INVOKABLE void linkConnectManual(const QString& ip, int port, const QString& pin,
                                      const QString& expectedFp = QString(), int mode = 1);
   Q_INVOKABLE void linkConnectQr(const QString& qrUri, int mode = 1);
+  Q_INVOKABLE void linkReconnect();
   Q_INVOKABLE void linkSendJog(int deckIdx, bool touching, double velocity, double bend = 0.0);
   Q_INVOKABLE void linkBrowseRemoteLibrary(const QString& query = QString(), int offset = 0, int limit = 50);
   Q_INVOKABLE void linkLoadRemoteTrack(int deckIdx, const QString& canonicalPath);

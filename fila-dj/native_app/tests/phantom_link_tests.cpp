@@ -544,6 +544,224 @@ private slots:
     QVERIFY(lat.value("medianMs").toDouble() < 50.0);
     io.stopStream();
   }
+
+  void testApplicationBackgroundReleasesGesturesAndAutoReconnects() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto hostStorage = std::make_unique<djfila::StudioBackend>();
+    auto& host = *hostStorage;
+    std::vector<float> signal(48000 * 30);
+    for (std::size_t i = 0; i < signal.size(); ++i) {
+      signal[i] = 0.25f * std::sin(2.0f * 3.14159265f * 220.0f * static_cast<float>(i) / 48000.0f);
+    }
+    host.audioEngine().loadDeckBuffer(0, signal, signal, 124.0f);
+    host.audioEngine().loadDeckBuffer(1, signal, signal, 124.0f);
+    host.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    host.perform({{"id", 1}, {"op", "play"}, {"value", 1}});
+    QVERIFY(host.state(0).value("playing").toBool());
+    QVERIFY(host.state(1).value("playing").toBool());
+
+    auto& io = host.audioIo();
+    io.startStream(256, 2);
+    struct IoGuard {
+      djfila::EngineAudioIoDevice& dev;
+      ~IoGuard() { dev.stopStream(); }
+    } ioGuard{io};
+
+    host.linkStartHost(static_cast<int>(djfila::LinkOperatingMode::RemoteController),
+                       QStringLiteral("BackgroundHost"), 0, false);
+    QTRY_VERIFY_WITH_TIMEOUT(host.linkState().value("tcpPort").toInt() > 0, 3000);
+    const int port = host.linkState().value("tcpPort").toInt();
+    const QString pin = host.linkPairingInfo().value("pin").toString();
+    const QString fp = host.linkState().value("fingerprint").toString();
+
+    djfila::PhantomLinkService client(tmp.filePath("bg-client.sqlite"), QStringLiteral("AndroidLockPhone"));
+    client.connectManual(QStringLiteral("127.0.0.1"), static_cast<quint16>(port), pin, fp, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(client.status().value("state").toInt(),
+                              static_cast<int>(djfila::LinkConnectionState::Connected), 3000);
+
+    // Hold a remote platter scratch on Deck A, then simulate Android locking/backgrounding.
+    client.sendJogEvent(0, true, 0.0, 0.0);
+    QTRY_VERIFY_WITH_TIMEOUT(host.audioEngine().deck(0).scratching, 2000);
+
+    const qint64 frameABefore = host.state(0).value("frame").toLongLong();
+    const qint64 frameBBefore = host.state(1).value("frame").toLongLong();
+
+    client.notifyApplicationState(false);
+    // Reliable TCP release must clear host scratch quickly without waiting for the 1500 ms watchdog.
+    QTRY_VERIFY_WITH_TIMEOUT(!host.audioEngine().deck(0).scratching, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(client.status().value("clientBackgrounded").toBool(), 1500);
+
+    for (int i = 0; i < 8; ++i) {
+      const QByteArray blk = io.read(256 * 2 * sizeof(float));
+      QCOMPARE(blk.size(), static_cast<qsizetype>(256 * 2 * sizeof(float)));
+    }
+    QVERIFY(host.state(0).value("playing").toBool());
+    QVERIFY(host.state(1).value("playing").toBool());
+    QVERIFY(host.state(0).value("frame").toLongLong() > frameABefore);
+    QVERIFY(host.state(1).value("frame").toLongLong() > frameBBefore);
+
+    // Simulate a Wi-Fi / host session drop while phone is locked, then host returns on the same port.
+    host.linkStopSession();
+    QTRY_VERIFY_WITH_TIMEOUT(client.status().value("state").toInt() !=
+                             static_cast<int>(djfila::LinkConnectionState::Connected), 3000);
+    // Host audio MUST still be playing uninterrupted through the Link drop!
+    for (int i = 0; i < 6; ++i) io.read(256 * 2 * sizeof(float));
+    QVERIFY(host.state(0).value("playing").toBool());
+    QVERIFY(host.state(1).value("playing").toBool());
+
+    host.linkStartHost(static_cast<int>(djfila::LinkOperatingMode::RemoteController),
+                       QStringLiteral("BackgroundHost"), port, false);
+    QTRY_COMPARE_WITH_TIMEOUT(host.linkState().value("tcpPort").toInt(), port, 3000);
+
+    // Returning Android to foreground must automatically reconnect with zero PIN.
+    client.notifyApplicationState(true);
+    QTRY_COMPARE_WITH_TIMEOUT(client.status().value("state").toInt(),
+                              static_cast<int>(djfila::LinkConnectionState::Connected), 5000);
+    QCOMPARE(host.linkConnectedControllers().size(), 1);
+    QVERIFY(!client.status().value("clientBackgrounded").toBool());
+    QVERIFY(host.state(0).value("playing").toBool());
+    QVERIFY(host.state(1).value("playing").toBool());
+    QCOMPARE(io.editConflicts.load(), quint64(0));
+  }
+
+  void testDuplicatePendingAndReconnectingSessionsCleanup() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto hostStorage = std::make_unique<djfila::StudioBackend>();
+    auto& host = *hostStorage;
+    QVERIFY(host.loadDemoTracks());
+    host.linkStartHost(static_cast<int>(djfila::LinkOperatingMode::RemoteController),
+                       QStringLiteral("DupAuditHost"), 0, true);
+    QTRY_VERIFY_WITH_TIMEOUT(host.linkState().value("tcpPort").toInt() > 0, 3000);
+    const int port = host.linkState().value("tcpPort").toInt();
+    const QString pin = host.linkPairingInfo().value("pin").toString();
+    const QString fp = host.linkState().value("fingerprint").toString();
+
+    const QString sharedDb = tmp.filePath("same-phone.sqlite");
+    djfila::PhantomLinkService pending1(sharedDb, QStringLiteral("SamePhone"));
+    pending1.connectManual(QStringLiteral("127.0.0.1"), static_cast<quint16>(port), pin, fp, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(host.linkPendingApprovals().size(), 1, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(pending1.status().value("pendingApproval").toBool(), 3000);
+    QCOMPARE(host.linkConnectedControllers().size(), 0);
+
+    // Second pending session from the exact same identity must cleanly evict the first.
+    djfila::PhantomLinkService pending2(sharedDb, QStringLiteral("SamePhone"));
+    pending2.connectManual(QStringLiteral("127.0.0.1"), static_cast<quint16>(port), pin, fp, 1);
+    QTRY_VERIFY_WITH_TIMEOUT(pending2.status().value("pendingApproval").toBool(), 3000);
+    QTest::qWait(150);
+    QCOMPARE(host.linkPendingApprovals().size(), 1);
+    QCOMPARE(host.linkConnectedControllers().size(), 0);
+
+    const QString devId = host.linkPendingApprovals().first().toMap().value("deviceId").toString();
+    host.linkApprovePending(devId, 0x0F, true, true, false);
+    QTRY_COMPARE_WITH_TIMEOUT(host.linkConnectedControllers().size(), 1, 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(pending2.status().value("state").toInt(),
+                              static_cast<int>(djfila::LinkConnectionState::Connected), 3000);
+    QCOMPARE(host.linkPendingApprovals().size(), 0);
+
+    // Hold a scratch on Deck A, then open a rapid duplicate trusted session with the same identity.
+    pending2.sendJogEvent(0, true, 0.0, 0.0);
+    QTRY_VERIFY_WITH_TIMEOUT(host.audioEngine().deck(0).scratching, 2000);
+
+    djfila::PhantomLinkService liveReconnect(sharedDb, QStringLiteral("SamePhone"));
+    liveReconnect.connectManual(QStringLiteral("127.0.0.1"), static_cast<quint16>(port), QString(), fp, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(liveReconnect.status().value("state").toInt(),
+                              static_cast<int>(djfila::LinkConnectionState::Connected), 3000);
+    // Late teardown of pending2's old socket must NOT erase liveReconnect from host peers
+    // and must release pending2's held scratch safely.
+    QTRY_VERIFY_WITH_TIMEOUT(!host.audioEngine().deck(0).scratching, 2000);
+    QTest::qWait(250);
+    QCOMPARE(host.linkConnectedControllers().size(), 1);
+    QCOMPARE(host.linkPendingApprovals().size(), 0);
+
+    liveReconnect.sendCommand({{"id", 0}, {"op", "tempo"}, {"value", 1.07}});
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(host.state(0).value("speed").toDouble() - 1.07) < 1e-3, 3000);
+  }
+
+  void testErrorClarityManualReconnectAndDiscoveryGoodbye() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    djfila::PhantomLinkService host(tmp.filePath("clarity-host.sqlite"), QStringLiteral("ClarityHost"));
+    auto clientStorage = std::make_unique<djfila::StudioBackend>();
+    auto& client = *clientStorage;
+
+    // 1. Invalid manual IP/port and invalid QR URI must report clear errors without locking client mode.
+    client.linkConnectManual(QString(), 0, QStringLiteral("123456"));
+    QTRY_COMPARE_WITH_TIMEOUT(client.linkState().value("lastErrorCode").toString(),
+                              QStringLiteral("INVALID_INPUT"), 3000);
+    QVERIFY(!client.linkState().value("lastError").toString().isEmpty());
+    QCOMPARE(client.linkState().value("role").toString(), QStringLiteral("standalone"));
+
+    client.linkConnectQr(QStringLiteral("http://not-a-phantomlink-uri"));
+    QTRY_COMPARE_WITH_TIMEOUT(client.linkState().value("lastErrorCode").toString(),
+                              QStringLiteral("INVALID_QR"), 3000);
+    QVERIFY(!client.linkState().value("lastError").toString().isEmpty());
+    QCOMPARE(client.linkState().value("role").toString(), QStringLiteral("standalone"));
+
+    // 2. Start Windows host and verify bad PIN yields clear BAD_PIN error in Disconnected state.
+    host.startHost(static_cast<int>(djfila::LinkOperatingMode::RemoteController),
+                   QStringLiteral("ClarityHost"), 0, false);
+    QTRY_VERIFY_WITH_TIMEOUT(host.status().value("tcpPort").toInt() > 0, 3000);
+    const int port = host.status().value("tcpPort").toInt();
+    const QString pin = host.pairingInfo().value("pin").toString();
+    const QString fp = host.status().value("fingerprint").toString();
+    const QString wrongPin = (pin == QStringLiteral("000000")) ? QStringLiteral("111111") : QStringLiteral("000000");
+
+    client.linkConnectManual(QStringLiteral("127.0.0.1"), port, wrongPin, fp, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(client.linkState().value("lastErrorCode").toString(),
+                              QStringLiteral("BAD_PIN"), 3000);
+    QCOMPARE(client.linkState().value("state").toInt(),
+             static_cast<int>(djfila::LinkConnectionState::Disconnected));
+    QVERIFY(client.linkState().value("lastError").toString().contains(QStringLiteral("PIN")));
+    QVERIFY(!client.linkState().value("canReconnect").toBool());
+    // Client safety invariant: remains in client role until explicit Return to Standalone.
+    QCOMPARE(client.linkState().value("role").toString(), QStringLiteral("client"));
+
+    // 3. Return to standalone, pair cleanly, then test host disconnect -> one-tap linkReconnect().
+    client.linkStopSession();
+    QTRY_COMPARE_WITH_TIMEOUT(client.linkState().value("role").toString(), QStringLiteral("standalone"), 3000);
+    client.linkConnectManual(QStringLiteral("127.0.0.1"), port, pin, fp, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(client.linkState().value("state").toInt(),
+                              static_cast<int>(djfila::LinkConnectionState::Connected), 3000);
+    QVERIFY(client.linkState().value("lastError").toString().isEmpty());
+    QVERIFY(!client.linkTrustedDevices().isEmpty());
+
+    const QString clientId = host.connectedControllers().first().toMap().value("deviceId").toString();
+    host.disconnectController(clientId);
+    QTRY_COMPARE_WITH_TIMEOUT(client.linkState().value("lastErrorCode").toString(),
+                              QStringLiteral("DISCONNECTED_BY_HOST"), 3000);
+    QCOMPARE(client.linkState().value("state").toInt(),
+             static_cast<int>(djfila::LinkConnectionState::Disconnected));
+    QVERIFY(client.linkState().value("canReconnect").toBool());
+    QCOMPARE(client.linkState().value("role").toString(), QStringLiteral("client"));
+
+    client.linkReconnect();
+    QTRY_COMPARE_WITH_TIMEOUT(client.linkState().value("state").toInt(),
+                              static_cast<int>(djfila::LinkConnectionState::Connected), 3000);
+    QCOMPARE(host.connectedControllers().size(), 1);
+
+    // 4. Discovery finds host with previouslyPaired=true and removes it immediately on host goodbye.
+    client.linkStopSession();
+    QTRY_COMPARE_WITH_TIMEOUT(client.linkState().value("role").toString(), QStringLiteral("standalone"), 3000);
+    client.linkStartDiscovery();
+    QTRY_VERIFY_WITH_TIMEOUT(!client.linkDiscoveredHosts().isEmpty(), 4000);
+    bool foundPairedHost = false;
+    for (const auto& entry : client.linkDiscoveredHosts()) {
+      const auto m = entry.toMap();
+      if (m.value("fingerprint").toString().compare(fp, Qt::CaseInsensitive) == 0) {
+        foundPairedHost = m.value("previouslyPaired").toBool();
+      }
+    }
+    QVERIFY2(foundPairedHost, "Expected discovered host to be flagged previouslyPaired after pairing");
+
+    host.stopSession();
+    QTRY_VERIFY_WITH_TIMEOUT(client.linkDiscoveredHosts().isEmpty(), 3000);
+    client.linkStopDiscovery();
+  }
 };
 
 int main(int argc, char** argv) {
