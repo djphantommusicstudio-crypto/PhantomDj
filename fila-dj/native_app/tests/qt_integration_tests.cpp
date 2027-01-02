@@ -5346,8 +5346,7 @@ private slots:
 
     auto* live = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomOriginalLive"));
     auto* prepareWs = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomPrepareWorkspace"));
-    auto* outputSelector = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomOutputSelector"));
-    auto* concertInput = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomConcertInputSelector"));
+    auto* outputMatrix = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomOutputMatrix"));
     auto* fourDeck = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomFourDeckView"));
     auto* overview0 = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomOverview0"));
     auto* libraryDrawer = window->findChild<QObject*>(QStringLiteral("phantomLibraryDrawer"));
@@ -5361,18 +5360,20 @@ private slots:
     auto* concertMicDlg = window->findChild<QObject*>(QStringLiteral("phantomConcertMicConfirmDialog"));
     auto* outputMicDlg = window->findChild<QObject*>(QStringLiteral("phantomOutputMicConfirmDialog"));
     auto* restoreAccessDlg = window->findChild<QObject*>(QStringLiteral("phantomRestoreAccessDialog"));
-    QVERIFY(live && prepareWs && outputSelector && concertInput && fourDeck && overview0 &&
+    QVERIFY(live && prepareWs && outputMatrix && fourDeck && overview0 &&
             libraryDrawer && historyDrawer && saveRuleDlg && editDlg && aboutDlg &&
             recoveryDlg && recoveryCopyBtn && renameDlg && concertMicDlg && outputMicDlg && restoreAccessDlg);
 
-    // 1. Hidden workspaces must defer startup library refreshes and OS device enumeration.
+    // 1. Hidden workspaces must defer startup library refreshes and OS audio format probes.
     QCOMPARE(prepareWs->property("refreshCount").toInt(), 0);
-    QCOMPARE(outputSelector->property("count").toInt(), 0);
-    QCOMPARE(concertInput->property("count").toInt(), 0);
+    QCOMPARE(outputMatrix->property("channelProbeCount").toInt(), 0);
 
-    // Opening Workspace 5 (Diagnostics) populates OutputMatrix on demand; Workspace 8 populates PrepareLibrary.
+    // Opening Workspace 5 (Diagnostics) probes channel options once and caches unchanged devices.
     window->setProperty("activeWorkspace", 5);
-    QTRY_VERIFY_WITH_TIMEOUT(outputSelector->property("count").toInt() > 0, 1500);
+    QTRY_COMPARE_WITH_TIMEOUT(outputMatrix->property("channelProbeCount").toInt(), 1, 1500);
+    studio.perform({{"id", 0}, {"op", "tempo"}, {"value", 1.05}});
+    QTest::qWait(450);
+    QCOMPARE(outputMatrix->property("channelProbeCount").toInt(), 1);
     window->setProperty("activeWorkspace", 8);
     QTRY_VERIFY_WITH_TIMEOUT(prepareWs->property("refreshCount").toInt() > 0, 1500);
     window->setProperty("activeWorkspace", 0);
@@ -5436,9 +5437,6 @@ private slots:
     QTest::qWait(40);
     QVERIFY(QMetaObject::invokeMethod(libraryDrawer, "open"));
     QTRY_VERIFY_WITH_TIMEOUT(libraryDrawer->property("opened").toBool(), 1500);
-    QCOMPARE(historyDrawer->property("y").toDouble(), libraryDrawer->property("y").toDouble());
-    QCOMPARE(historyDrawer->property("leftPadding").toDouble(), libraryDrawer->property("leftPadding").toDouble());
-    QCOMPARE(historyDrawer->property("rightPadding").toDouble(), libraryDrawer->property("rightPadding").toDouble());
 
     auto* bpmFilter = window->findChild<QObject*>(QStringLiteral("phantomLibraryBpmFilter"));
     QVERIFY(bpmFilter != nullptr);
@@ -5450,6 +5448,9 @@ private slots:
 
     QVERIFY(QMetaObject::invokeMethod(historyDrawer, "open"));
     QTRY_VERIFY_WITH_TIMEOUT(historyDrawer->property("opened").toBool(), 1500);
+    QCOMPARE(historyDrawer->property("y").toDouble(), libraryDrawer->property("y").toDouble());
+    QCOMPARE(historyDrawer->property("leftPadding").toDouble(), libraryDrawer->property("leftPadding").toDouble());
+    QCOMPARE(historyDrawer->property("rightPadding").toDouble(), libraryDrawer->property("rightPadding").toDouble());
     QVariant backRet;
     QVERIFY(QMetaObject::invokeMethod(window, "handleBackNavigation", Q_RETURN_ARG(QVariant, backRet)));
     QCOMPARE(backRet.toBool(), true);

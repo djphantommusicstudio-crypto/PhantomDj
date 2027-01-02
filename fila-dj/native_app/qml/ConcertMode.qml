@@ -108,7 +108,7 @@ ScrollView {
                 anchors.fill: parent; anchors.margins: 12; spacing: 8
                 Label { text: "NATIVE MICROPHONE MIXER"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
                 RowLayout {
-                    ComboBox { id: input; objectName: "phantomConcertInputSelector"; Layout.fillWidth: true; enabled: !root.liveInput; model: [] }
+                    ComboBox { id: input; objectName: "phantomConcertInputSelector"; Layout.fillWidth: true; enabled: !root.liveInput; model: studio.inputDevices() }
                     Button {
                         enabled: root.liveInput || input.count > 0
                         text: root.liveInput ? "Disconnect" : "Mic → Master"

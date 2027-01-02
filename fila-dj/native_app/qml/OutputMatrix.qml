@@ -10,6 +10,7 @@ ColumnLayout {
     property bool active: visible && appForeground
     property var hardware: ({outputChannels:0, outputActive:false, outputDevice:"", outputSampleRate:0, outputError:"", outputIndex:0, routeBuses:[0,0,0,0], routeLevels:[0,0,0,0]})
     property var channelChoices: []
+    property int channelProbeCount: 0
     property int probedDeviceIndex: -1
     property string probedDevicesKey: ""
     property int activePairs: Math.ceil((hardware.outputChannels || 0)/2)
@@ -53,6 +54,10 @@ ColumnLayout {
         onAccepted: root.commit(root.pendingPair,root.pendingBus,root.pendingLevel,true)
         onRejected: { root.hardware=studio.hardwareCapsMap() }
     }
+    function probeChannels(deviceIdx) {
+        root.channelProbeCount++
+        root.channelChoices = deviceIdx >= 0 ? studio.channelOptions(deviceIdx) : []
+    }
     function refreshDevices() {
         root.hardware = studio.hardwareCapsMap()
         if (output) {
@@ -66,7 +71,7 @@ ColumnLayout {
             if (listChanged || namesKey !== root.probedDevicesKey || output.currentIndex !== root.probedDeviceIndex) {
                 root.probedDevicesKey = namesKey
                 root.probedDeviceIndex = output.currentIndex
-                root.channelChoices = output.currentIndex >= 0 ? studio.channelOptions(output.currentIndex) : []
+                probeChannels(output.currentIndex)
             }
         }
     }
@@ -86,8 +91,9 @@ ColumnLayout {
         id: output
         objectName: "phantomOutputSelector"
         Layout.fillWidth: true
-        model: []
-        onActivated: if (root.active && currentIndex >= 0) root.channelChoices = studio.channelOptions(currentIndex)
+        model: studio.devices()
+        Component.onCompleted: currentIndex = count > 0 ? Math.max(0, Math.min(count - 1, root.hardware.outputIndex || 0)) : -1
+        onActivated: if (root.active && currentIndex >= 0) { root.probedDeviceIndex = currentIndex; root.probeChannels(currentIndex) }
     }
     RowLayout {
         ComboBox { id: channels; model: root.channelChoices; Layout.fillWidth: true; displayText: count ? currentText + " ch" : "Unavailable" }
