@@ -3192,6 +3192,35 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(studio.state(1).value("scratching").toBool(),1000);
     studio.disconnectMidi(); // even a stationary top touch must release
     QTRY_VERIFY_WITH_TIMEOUT(!studio.state(1).value("scratching").toBool(),1000);
+    // Native SX3 input is active without replacing the saved Vestax profile.
+    const auto preservedVestax=studio.exportMidiProfile();
+    const QString sx3=QStringLiteral("2- DDJ-SX3");
+    studio.injectMidiMessage(0xb6,0x1f,64,sx3);
+    studio.injectMidiMessage(0xb6,0x3f,0,sx3);
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.value(0)-.5)<.001,1000);
+    studio.injectMidiMessage(0xb0,0x00,127,sx3);
+    studio.injectMidiMessage(0xb0,0x20,127,sx3);
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("speed").toDouble()-1.08)<.001,1000);
+    studio.injectMidiMessage(0xb0,0x00,64,sx3);
+    studio.injectMidiMessage(0xb0,0x20,0,sx3);
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("speed").toDouble()-1.)<.001,1000);
+    // Real render-owned scratch on deck C and D, including deck-layer switch.
+    for(int d=2;d<4;++d) {
+      std::vector<float> samples(48000,.1f);
+      studio.audioIo().beginDeckChange();
+      studio.audioEngine().loadDeckBuffer(d,samples,samples,120.f);
+      studio.audioIo().endDeckChange();
+      studio.injectMidiMessage(0x90+d,0x36,127,sx3);
+      QTRY_VERIFY_WITH_TIMEOUT(studio.state(d).value("scratching").toBool(),1000);
+      studio.injectMidiMessage(0xb0+d,0x22,68,sx3);
+      studio.injectMidiMessage(0x90+(d^2),0x72,127,sx3);
+      QTRY_VERIFY_WITH_TIMEOUT(!studio.state(d).value("scratching").toBool(),1000);
+      studio.injectMidiMessage(0x90+d,0x36,127,sx3);
+      QTRY_VERIFY_WITH_TIMEOUT(studio.state(d).value("scratching").toBool(),1000);
+      studio.disconnectMidi();
+      QTRY_VERIFY_WITH_TIMEOUT(!studio.state(d).value("scratching").toBool(),1000);
+    }
+    QCOMPARE(studio.exportMidiProfile(),preservedVestax);
     studio.clearMidiMappings();
     QCOMPARE(studio.importMidiProfile(before),2);
   }

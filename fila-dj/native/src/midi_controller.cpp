@@ -195,6 +195,42 @@ bool MidiControllerManager::isVestaxVci300DeviceName(const std::string& name) {
   return key==instance;
 }
 
+bool MidiControllerManager::isPioneerDdjSx3DeviceName(const std::string& name) {
+  std::string key;
+  for (unsigned char c:name) if (std::isalnum(c)) key.push_back(char(std::tolower(c)));
+  const auto first=key.find_first_not_of("0123456789");
+  if(first==std::string::npos)return false;
+  key.erase(0,first);
+  if(key.starts_with("pioneerdj"))key.erase(0,9);
+  else if(key.starts_with("pioneer"))key.erase(0,7);
+  if(!key.starts_with("ddjsx3"))return false;
+  key.erase(0,6);
+  bool port=false;
+  if(key.starts_with("midi")){key.erase(0,4);port=true;}
+  if(key.starts_with("port")){key.erase(0,4);port=true;}
+  if(key.empty())return true;
+  if(key.find_first_not_of("0123456789")!=std::string::npos)return false;
+  if(port)return true;
+  const auto left=name.rfind('('),right=name.rfind(')');
+  if(left==std::string::npos || right==std::string::npos || right<=left)return false;
+  std::string instance;
+  for(size_t x=left+1;x<right;++x)if(std::isdigit(static_cast<unsigned char>(name[x])))instance.push_back(name[x]);
+  return key==instance;
+}
+
+int MidiControllerManager::preferredKnownInput(const std::vector<MidiDeviceInfo>& devices) {
+  int found=-1;
+  for(const auto& d:devices) {
+    if(!d.isInput)continue;
+    if(d.connected)return -1;
+    if(isVestaxVci300DeviceName(d.name)||isPioneerDdjSx3DeviceName(d.name)) {
+      if(found>=0)return -1;
+      found=d.id;
+    }
+  }
+  return found;
+}
+
 int MidiControllerManager::preferredVestaxVci300Input(const std::vector<MidiDeviceInfo>& devices) {
   int found=-1;
   for (const auto& d:devices) {
@@ -818,6 +854,104 @@ bool MidiControllerManager::decodeVestaxControlsLocked(uint8_t status,uint8_t da
   return false;
 }
 
+// DDJ-SX3 official MIDI Message List v1.00, pages 1-5:
+// https://downloads.support.alphatheta.com/software_info/dj-controllers/DDJ-SX3/DDJ-SX3_MIDI_Message_List_E1.pdf
+// Built-in input map is separate from the persisted user map and Vestax.
+// Only documented messages for supported functions are interpreted.
+bool MidiControllerManager::decodePioneerSx3ControlsLocked(uint8_t status,uint8_t data1,uint8_t data2,
+    uint64_t time,bool ignoreSavedVestax,MidiControlEvent& event) {
+  const auto kind=status&0xf0;
+  const int channel=status&0x0f;
+  if(data1>127||data2>127)return true;
+  auto overridden=[&](uint8_t st,uint8_t k) {
+    if(ignoreSavedVestax)return false;
+    return byKey_.contains(makeMidiKey(st,k)) ||
+      ((st&0xf0)==0x90 && byKey_.contains(makeMidiKey(0x80 | (st&0x0f),k)));
+  };
+  const bool note=kind==0x90||kind==0x80;
+  const bool pressed=kind==0x90&&data2>0;
+  auto prefix=[](int d){return std::string("deck")+char('A'+d)+".";};
+  auto emitNote=[&](int d,const std::string& action,MidiControlType type=MidiControlType::Button) {
+    event.target=prefix(d)+action;event.type=type;event.pressed=pressed;
+    event.normalizedValue=pressed?float(data2)/127.f:0.f;
+  };
+  auto fader=[&](int& msb,uint8_t high,const std::string& target,MidiControlType type) {
+    if(overridden(status,high)||overridden(status,high+32))return false;
+    if(data1==high) {msb=data2;return true;}
+    if(msb<0)return true;
+    const int value=(msb<<7)|data2;
+    event.target=target;event.type=type;
+    // Exact neutral for a physically centered 14-bit control.
+    event.normalizedValue=value<=8192 ? float(value)/16384.f : .5f+.5f*float(value-8192)/8191.f;
+    return true;
+  };
+  if(kind==0xb0&&channel==6&&(data1==0x1f||data1==0x3f))
+    return fader(sx3CrossMsb_,0x1f,"mixer.crossfader",MidiControlType::Fader);
+  if(note&&channel>=7&&channel<=10&&data1<8) {
+    if(overridden(0x90|channel,data1))return false;
+    emitNote(channel-7,"pad"+std::to_string(data1+1),MidiControlType::Pad);return true;
+  }
+  if(channel>=4)return false;
+  auto& d=sx3_[channel];
+  if(kind==0xb0) {
+    constexpr uint8_t high[]={0x00,0x04,0x07,0x0b,0x0f,0x13};
+    constexpr const char* targets[]={"vciTempo","trim","eqHigh","eqMid","eqLow","volume"};
+    for(size_t i=0;i<6;++i)if(data1==high[i]||data1==high[i]+32)
+      return fader(d.msb[i],high[i],prefix(channel)+targets[i],(i==0||i==5)?MidiControlType::Fader:MidiControlType::Knob);
+  }
+  const bool jogOverride=overridden(0xb0|channel,0x22)||overridden(0xb0|channel,0x23)||
+      overridden(0xb0|channel,0x21)||overridden(0x90|channel,0x36)||overridden(0x90|channel,0x67);
+  if(note&&(data1==0x36||data1==0x67)) {
+    if(jogOverride)return false;
+    // SHIFT touch is not scratch initiation; accept its release if the
+    // DJ pressed SHIFT while holding the platter.
+    if(data1==0x67&&pressed)return true;
+    if(d.touched==pressed)return true;
+    d.touched=pressed;d.lastMotion=0;d.interval=8;
+    emitNote(channel,"vciTouch");return true;
+  }
+  if(kind==0xb0&&(data1==0x21||data1==0x22||data1==0x23)) {
+    if(jogOverride)return false;
+    const int delta=int(data2)-64;
+    if(!delta)return true;
+    // Vinyl-off movement must not retain a previous vinyl touch hold.
+    if(data1==0x23&&d.touched) {
+      d.touched=false;d.lastMotion=0;
+      event.target=prefix(channel)+"vciTouch";event.type=MidiControlType::Button;event.pressed=false;
+      return true;
+    }
+    if(d.lastMotion&&time<d.lastMotion)return true;
+    if(d.lastMotion&&time>d.lastMotion)d.interval=std::clamp<uint64_t>(time-d.lastMotion,2,30);
+    d.lastMotion=time;
+    event.target=prefix(channel)+(d.touched&&data1==0x22?"vciScratch":"vciNudge");
+    event.type=MidiControlType::JogWheel;event.pressed=true;
+    event.relativeDelta=float(delta);
+    // Relative count rate has no documented physical RPM conversion;
+    // conservative bounded velocity until calibrated on the actual controller.
+    event.platterVelocity=std::clamp(float(delta)*.25f*8.f/float(d.interval),-4.f,4.f);
+    return true;
+  }
+  if(note&&data1==0x72) {
+    if(overridden(0x90|channel,data1))return false;
+    const int other=channel^2;
+    if(pressed&&sx3_[other].touched) {
+      sx3_[other].touched=false;sx3_[other].lastMotion=0;
+      event.target=prefix(other)+"vciTouch";event.type=MidiControlType::Button;event.pressed=false;
+    }
+    return true;
+  }
+  if(!note||overridden(0x90|channel,data1))return false;
+  switch(data1) {
+    case 0x0b:emitNote(channel,"play");return true;
+    case 0x0c:emitNote(channel,"vciTransportCue");return true;
+    case 0x5d:emitNote(channel,"sync");return true;
+    case 0x1a:emitNote(channel,"vciKeyLock");return true;
+    case 0x54:emitNote(channel,"vciPfl");return true;
+    case 0x14:emitNote(channel,"vciLoop");return true;
+    default:return false;
+  }
+}
+
 void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1, uint8_t data2,
                                                    const std::string& deviceName,
                                                    uint64_t timestampMs) {
@@ -841,6 +975,7 @@ void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1
     monCb = onMonitor_;
 
     const bool namedVciProfile=profileName_=="Vestax VCI-300 - Basic" && profileVendor_=="Vestax" && profileModel_=="VCI-300";
+    const bool sx3Device=isPioneerDdjSx3DeviceName(deviceName);
     const bool matchesProfile=!namedVciProfile || isVestaxVci300DeviceName(deviceName);
     if (matchesProfile && learning_ && channelMessage && !isNoteOff) {
       learnedEntry.midiKey = key;
@@ -851,7 +986,7 @@ void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1
       learnTarget_.clear();
       learnCb = onLearn_;
       didLearn = true;
-    } else if (matchesProfile && !learning_ && channelMessage) {
+    } else if ((matchesProfile||sx3Device) && !learning_ && channelMessage) {
       // Raw WinMM timestamps (including zero) are relative to the current
       // device open. Do not mix those with a wall-clock substitute.
 #ifdef _WIN32
@@ -859,11 +994,12 @@ void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1
 #else
       const auto controlTime=timestampMs?timestampMs:msg.timestampMs;
 #endif
-      if(isVestaxVci300DeviceName(deviceName) && decodeVestaxControlsLocked(status,data1,data2,controlTime,ctrlEvent)) {
+      if((sx3Device && decodePioneerSx3ControlsLocked(status,data1,data2,controlTime,namedVciProfile,ctrlEvent)) ||
+         (isVestaxVci300DeviceName(deviceName) && decodeVestaxControlsLocked(status,data1,data2,controlTime,ctrlEvent))) {
         if(!ctrlEvent.target.empty()) {
           ctrlEvent.deviceName=deviceName;ctrlCb=onControl_;emitCtrl=true;
         }
-      } else {
+      } else if(matchesProfile) {
       auto it = byKey_.find(key);
       if (it==byKey_.end() && msgType==0x80u)
         it=byKey_.find(makeMidiKey(static_cast<uint8_t>(0x90u | (status & 0x0Fu)),data1));

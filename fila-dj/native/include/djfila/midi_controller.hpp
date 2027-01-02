@@ -103,6 +103,8 @@ public:
 
   // Only the documented, identified hardware gets a factory profile.
   static bool isVestaxVci300DeviceName(const std::string& name);
+  static bool isPioneerDdjSx3DeviceName(const std::string& name);
+  static int preferredKnownInput(const std::vector<MidiDeviceInfo>& devices);
   static int preferredVestaxVci300Input(const std::vector<MidiDeviceInfo>& devices);
   bool installVestaxVci300BasicIfEmpty(const std::string& deviceName);
   void resetVestaxJogInput();
@@ -151,13 +153,22 @@ private:
   void appendMonitorLocked(const MidiMessage& msg);
   bool decodeVestaxControlsLocked(uint8_t status,uint8_t data1,uint8_t data2,
                              uint64_t timestampMs,MidiControlEvent& event);
+  bool decodePioneerSx3ControlsLocked(uint8_t status,uint8_t data1,uint8_t data2,
+                            uint64_t timestampMs,bool ignoreSavedVestax,MidiControlEvent& event);
+  struct Sx3State {
+    std::array<int,6> msb{{-1,-1,-1,-1,-1,-1}};
+    bool touched{};
+    uint64_t lastMotion{}, interval{8};
+  };
+  std::array<Sx3State,4> sx3_{};
+  int sx3CrossMsb_{-1};
   struct VestaxJogState {
     int high{-1}, position{-1}, pitchHigh{-1};
     uint64_t highTime{}, positionTime{}, pitchHighTime{}, lastInterval{4};
     bool scratchMode{true}, touched{}, scratchButtonDown{};
   };
   std::array<VestaxJogState,2> vestaxJogs_{};
-  void resetVestaxJogLocked() noexcept { vestaxJogs_={}; }
+  void resetVestaxJogLocked() noexcept { vestaxJogs_={}; sx3_={}; sx3CrossMsb_=-1; }
 
   mutable std::mutex mu_;
   std::vector<MidiDeviceInfo> inputs_;

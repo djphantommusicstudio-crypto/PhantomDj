@@ -1317,6 +1317,65 @@ void testVestaxVci300Platter() {
   std::cout<<"[VCI-300] cyclic platters, touch, rim nudge expiry, slider neutral, and manual profile precedence passed\\n";
 }
 
+void testPioneerDdjSx3NativeInput() {
+  MidiControllerManager midi;
+  const std::string name="2- PIONEER DDJ-SX3 MIDI";
+  for(const auto n:{"DDJ-SX3","2- DDJ-SX3","Pioneer DJ DDJ-SX3","DDJ-SX3 (2)","2- PIONEER DDJ-SX3 MIDI"})
+    assert(MidiControllerManager::isPioneerDdjSx3DeviceName(n));
+  for(const auto n:{"DDJ-SX","DDJ-SX2","DDJ-SX30","DDJ-SR3","Other DDJ-SX3"})
+    assert(!MidiControllerManager::isPioneerDdjSx3DeviceName(n));
+  assert(MidiControllerManager::preferredKnownInput({{8,name,true,false}})==8);
+  assert(MidiControllerManager::preferredKnownInput({{8,name,true,false},{9,"Vestax VCI-300",true,false}})==-1);
+  assert(MidiControllerManager::preferredKnownInput({{8,name,true,false},{9,"Other",true,true}})==-1);
+  std::vector<MidiControlEvent> ev;
+  midi.setControlCallback([&](const auto& e){ev.push_back(e);});
+  auto send=[&](int s,int k,int v,uint64_t time=100) {midi.processIncomingMessage(s,k,v,name,time);};
+  // Each physical deck has its own MIDI channel; pads use channels 8-11.
+  for(int d=0;d<4;++d) {
+    const std::string pfx=std::string("deck")+char('A'+d)+".";
+    send(0x90+d,0x0b,127);assert(ev.back().target==pfx+"play"&&ev.back().pressed);
+    send(0x80+d,0x0b,64);assert(!ev.back().pressed);
+    send(0x90+d,0x0c,127);assert(ev.back().target==pfx+"vciTransportCue");
+    send(0x80+d,0x0c,0);assert(!ev.back().pressed);
+    send(0x90+d,0x54,127);assert(ev.back().target==pfx+"vciPfl");
+    send(0x90+7+d,7,127);assert(ev.back().target==pfx+"pad8");
+    const auto before=ev.size();send(0x90+7+d,0x10,127);assert(ev.size()==before); // never mistake Roll for hot cue
+    send(0xb0+d,0x20,1);assert(ev.size()==before); // or a lone low byte
+    send(0xb0+d,0x00,64);assert(ev.size()==before);
+    send(0xb0+d,0x20,0);assert(ev.back().target==pfx+"vciTempo"&&ev.back().normalizedValue==.5f);
+    send(0xb0+d,0x20,1);assert(ev.back().normalizedValue>.5f);
+    send(0xb0+d,0x00,127);send(0xb0+d,0x20,127);assert(ev.back().normalizedValue==1.f);
+    for(const auto [cc,target]:std::initializer_list<std::pair<int,const char*>>{{4,"trim"},{7,"eqHigh"},{11,"eqMid"},{15,"eqLow"},{19,"volume"}}) {
+      send(0xb0+d,cc,0);send(0xb0+d,cc+32,0);assert(ev.back().target==pfx+target&&ev.back().normalizedValue==0.f);
+      send(0xb0+d,cc,127);send(0xb0+d,cc+32,127);assert(ev.back().normalizedValue==1.f);
+    }
+    send(0x90+d,0x36,127,110);assert(ev.back().target==pfx+"vciTouch"&&ev.back().pressed);
+    send(0xb0+d,0x22,68,118);assert(ev.back().target==pfx+"vciScratch"&&ev.back().platterVelocity>0);
+    send(0xb0+d,0x22,61,126);assert(ev.back().platterVelocity<0);
+    send(0x80+d,0x36,64,130);assert(ev.back().target==pfx+"vciTouch"&&!ev.back().pressed);
+    send(0xb0+d,0x21,67,140);assert(ev.back().target==pfx+"vciNudge");
+  }
+  send(0xb6,0x1f,127);send(0xb6,0x3f,127);assert(ev.back().target=="mixer.crossfader"&&ev.back().normalizedValue==1.f);
+  send(0x90,0x36,127);send(0x92,0x72,127);assert(ev.back().target=="deckA.vciTouch"&&!ev.back().pressed);
+  send(0x91,0x36,127);send(0xb1,0x23,65);assert(ev.back().target=="deckB.vciTouch"&&!ev.back().pressed);
+  const auto before=ev.size();
+  midi.processIncomingMessage(0x90,0x0b,127,"DDJ-SX2");assert(ev.size()==before);
+  midi.resetVestaxJogInput();send(0xb0,0x20,64);assert(ev.size()==before);
+  midi.addOrUpdateMapping({"90:1:11","deckB.play",MidiControlType::Button});
+  send(0x90,0x0b,127);assert(ev.back().target=="deckB.play"); // explicit user mapping wins
+  midi.addOrUpdateMapping({"b0:1:32","deckA.volume",MidiControlType::Fader});
+  send(0xb0,0x00,64);send(0xb0,0x20,127);assert(ev.back().target=="deckA.volume");
+  MidiControllerManager saved;
+  assert(saved.installVestaxVci300BasicIfEmpty("Vestax VCI-300"));
+  const auto oldProfile=saved.exportProfileJson();
+  saved.setControlCallback([&](const auto& e){ev.push_back(e);});
+  saved.processIncomingMessage(0x90,0x0b,127,name);
+  assert(ev.back().target=="deckA.play"&&saved.exportProfileJson()==oldProfile);
+  saved.processIncomingMessage(0x90,0x25,127,"Vestax VCI-300");
+  assert(ev.back().target=="deckA.play");
+  std::cout<<"[DDJ-SX3] four-deck input, high-resolution faders, jog safety, custom and Vestax preservation passed\n";
+}
+
 void testMidiControllerAndLearn() {
   MidiControllerManager midi;
   std::vector<MidiControlEvent> events;
@@ -2218,6 +2277,7 @@ int main(int argc,char** argv) {
   }
   testMidiControllerAndLearn();
   testVestaxVci300Platter();
+  testPioneerDdjSx3NativeInput();
   testPhantomLinkCryptoAndQr();
   testSoundboardEngine();
   testRecordingSegments();

@@ -143,8 +143,9 @@ Drawer {
             Layout.fillWidth: true
             wrapMode: Text.Wrap
             color: midiDrawer.tok("textSecondary", "#B5BDD0")
-            text: "Profile: " + (midiDrawer.statusData.profileName || "Default Controller")
+            text: (midiDrawer.statusData.sx3Native ? "Native profile: Pioneer DDJ-SX3\nSaved mappings: " : "Profile: ") + (midiDrawer.statusData.profileName || "Default Controller")
                 + " · " + (midiDrawer.statusData.mappingCount || 0) + " mapped controls"
+                + (midiDrawer.statusData.sx3Native ? "\nDDJ-SX3 native input active: four decks, jog/touch, high-resolution tempo and mixer, transport and hot cues. Custom mappings take priority; saved Vestax mapping stays separate. LED feedback, hardware FX and audio routing require separate validation." : "")
                 + (midiDrawer.statusData.profileName === "Vestax VCI-300 - Basic" ? "\nNative paired jog, touch and pitch decode; factory mixer and transport controls. Pitch Shift buttons use momentary bend. LED feedback not supported. Custom mappings take priority; remove only a conflicting jog/pitch mapping if needed." : "")
         }
         // Device selection
