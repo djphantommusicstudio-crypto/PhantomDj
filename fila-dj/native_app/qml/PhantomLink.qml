@@ -26,16 +26,34 @@ ScrollView {
         objectName: "phantomRestoreAccessDialog"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(360, parent ? parent.width - 32 : 320)
+        width: Math.min(360, Math.max(1, parent ? parent.width - 32 : 320))
         property string deviceId: ""
         property string deviceName: ""
         modal: true
         title: "Restore access?"
         standardButtons: Dialog.Ok | Dialog.Cancel
-        contentItem: Label {
-            text: "Allow " + restoreAccessDialog.deviceName + " to pair again? A fresh PIN and your approval will be required. Previous permissions will not be restored."
-            wrapMode: Text.WordWrap
-            color: root.tok("textPrimary", "#F1F3F7")
+        // Reserve independent content geometry: a wrapped Label used directly
+        // as the dialog's content item makes implicitHeight depend on the
+        // layout that the same implicitHeight is trying to determine.
+        contentItem: Item {
+            implicitWidth: 300
+            implicitHeight: 112
+            Flickable {
+                id: restoreMessageScroll
+                anchors.fill: parent
+                clip: true
+                contentWidth: width
+                contentHeight: restoreMessage.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                Label {
+                    id: restoreMessage
+                    width: Math.max(1, restoreMessageScroll.width - 12)
+                    text: "Allow " + restoreAccessDialog.deviceName + " to pair again? A fresh PIN and your approval will be required. Previous permissions will not be restored."
+                    wrapMode: Text.Wrap
+                    color: root.tok("textPrimary", "#F1F3F7")
+                }
+            }
         }
         onAccepted: {
             if (root.isHost && deviceId.length > 0) studio.linkRestoreDevice(deviceId)

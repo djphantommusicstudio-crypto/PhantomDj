@@ -5170,6 +5170,22 @@ private slots:
     QTRY_COMPARE_WITH_TIMEOUT(hostPinLabel->property("text").toString(), formattedPin, 2000);
     QVERIFY(stopBtn->isVisible());
 
+    // Restore Access confirmation must lay out independently of its wrapped
+    // message, even on narrow Android and short landscape viewports.
+    auto* restoreDialog = window->findChild<QObject*>(QStringLiteral("phantomRestoreAccessDialog"));
+    QVERIFY(restoreDialog);
+    for (const QSize size : {QSize(390,844), QSize(844,390), QSize(1200,760)}) {
+      window->resize(size);
+      QVERIFY(restoreDialog->setProperty("deviceName", QStringLiteral("A very long previously paired controller name")));
+      QVERIFY(QMetaObject::invokeMethod(restoreDialog, "open"));
+      QTRY_VERIFY_WITH_TIMEOUT(restoreDialog->property("opened").toBool(), 1500);
+      QVERIFY(restoreDialog->property("height").toDouble() > 0);
+      QVERIFY(restoreDialog->property("height").toDouble() <= window->height());
+      QVERIFY(restoreDialog->property("width").toDouble() <= window->width());
+      QVERIFY(QMetaObject::invokeMethod(restoreDialog, "reject"));
+      QTRY_VERIFY_WITH_TIMEOUT(!restoreDialog->property("opened").toBool(), 1500);
+    }
+
     // 3. Stopping Host and entering invalid connection triggers clear inline error banner.
     studio.linkStopSession();
     QTRY_COMPARE_WITH_TIMEOUT(studio.linkState().value(QStringLiteral("role")).toString(),
