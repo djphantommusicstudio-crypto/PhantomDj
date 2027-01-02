@@ -9,8 +9,17 @@ Drawer {
     property var rows: []
     property var haystacks: []
     property string appliedQuery: ""
+    property string appliedMinBpm: ""
+    property string appliedMinEnergy: ""
     property var rules: []
     property var plays: []
+    function closeTopOverlay() {
+        if (confirmReplace.visible) { confirmReplace.reject(); return true }
+        if (saveRule.visible) { saveRule.close(); return true }
+        if (edit.visible) { edit.close(); return true }
+        if (history.visible) { history.close(); return true }
+        return false
+    }
     function refreshRows() {
         const listRows = studio.libraryEntries() || []
         const hays = new Array(listRows.length)
@@ -51,9 +60,20 @@ Drawer {
         id: queryDebounce
         interval: 120
         repeat: false
-        onTriggered: drawer.appliedQuery = query.text
+        onTriggered: {
+            drawer.appliedQuery = query.text
+            drawer.appliedMinBpm = bpm.text
+            drawer.appliedMinEnergy = energy.text
+        }
     }
-    onOpened: { appliedQuery = query.text; refreshRows(); rules=studio.smartPlaylists(); mixButton.text=studio.automix() ? "Take over mix" : "Automix this list on A / B" }
+    onOpened: {
+        appliedQuery = query.text
+        appliedMinBpm = bpm.text
+        appliedMinEnergy = energy.text
+        refreshRows()
+        rules=studio.smartPlaylists()
+        mixButton.text=studio.automix() ? "Take over mix" : "Automix this list on A / B"
+    }
     onClosed: {
         catalogThrottle.stop()
         queryDebounce.stop()
@@ -69,7 +89,8 @@ Drawer {
         property string targetPath: ""
         property string targetLabel: ""
         property bool closeHistoryOnAccept: false
-        anchors.centerIn: Overlay.overlay
+        parent: Overlay.overlay
+        anchors.centerIn: parent
         width: Math.min(380, Math.max(240, drawer.width - 24))
         modal: true
         title: "Deck " + ("ABCD"[targetDeck] || "A") + " is playing"
@@ -99,11 +120,17 @@ Drawer {
     }
     Dialog {
         id: saveRule
+        objectName: "phantomLibrarySaveRuleDialog"
         title: "Save current filters"
-        anchors.centerIn: Overlay.overlay
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(360, Math.max(240, drawer.width - 24))
         modal: true
         standardButtons: Dialog.Save | Dialog.Cancel
-        TextField { id: ruleName; placeholderText: "New smart playlist name"; maximumLength: 100 }
+        background: Rectangle { radius: 10; color: drawer.tok("surface", "#12141E"); border.color: drawer.tok("borderStrong", "#3D4561") }
+        contentItem: ColumnLayout {
+            TextField { id: ruleName; Layout.fillWidth: true; placeholderText: "New smart playlist name"; maximumLength: 100 }
+        }
         onAccepted: {
             let ok=studio.saveSmartPlaylist(ruleName.text,{query:query.text,bpm:Number(bpm.text),energy:Number(energy.text),favorite:stars.checked,sort:sort.currentIndex})
             if (ok) { drawer.rules=studio.smartPlaylists(); ruleName.clear(); ruleNotice.text="" }
@@ -112,8 +139,12 @@ Drawer {
     }
     Drawer {
         id: history
+        objectName: "phantomLibraryHistoryDrawer"
+        y: drawer.y
         width: drawer.width
         height: drawer.height
+        leftPadding: drawer.leftPadding
+        rightPadding: drawer.rightPadding
         onOpened: drawer.plays=studio.performanceHistory()
         background: Rectangle { color: drawer.tok("surface", "#12141E") }
         ColumnLayout {
@@ -153,15 +184,20 @@ Drawer {
     }
     Dialog {
         id: edit
+        objectName: "phantomLibraryEditDialog"
         property string path
-        anchors.centerIn: Overlay.overlay
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(360, Math.max(240, drawer.width - 24))
         modal: true
         title: "Track details"
         standardButtons: Dialog.Save | Dialog.Cancel
-        ColumnLayout {
-            TextField { id: playlist; placeholderText: "Playlist name" }
-            Label { text: "Rating (0 clears)" }
-            SpinBox { id: rating; from: 0; to: 5 }
+        background: Rectangle { radius: 10; color: drawer.tok("surface", "#12141E"); border.color: drawer.tok("borderStrong", "#3D4561") }
+        contentItem: ColumnLayout {
+            spacing: 8
+            TextField { id: playlist; Layout.fillWidth: true; placeholderText: "Playlist name" }
+            Label { text: "Rating (0 clears)"; color: drawer.tok("textSecondary", "#B5BDD0") }
+            SpinBox { id: rating; Layout.fillWidth: true; from: 0; to: 5 }
         }
         onAccepted: {
             studio.updateTrack(path,"rating",rating.value)
@@ -238,12 +274,32 @@ Drawer {
         }
         RowLayout {
             CheckBox { id: stars; text: "★"; palette.windowText: drawer.tok("accentSecondary", "#DFC08E") }
-            TextField { id: bpm; placeholderText: "Min BPM"; Layout.fillWidth: true; validator: IntValidator { bottom: 0; top: 400 } }
+            TextField {
+                id: bpm
+                objectName: "phantomLibraryBpmFilter"
+                placeholderText: "Min BPM"
+                Layout.fillWidth: true
+                validator: IntValidator { bottom: 0; top: 400 }
+                onTextChanged: {
+                    if (text.length === 0) { drawer.appliedMinBpm = "" }
+                    else queryDebounce.restart()
+                }
+            }
             ComboBox { id: deck; model: ["Deck A","Deck B","Deck C","Deck D"] }
         }
         RowLayout {
             ComboBox { id: sort; model: ["All tracks","Recently played","Rated 4+"]; Layout.fillWidth: true }
-            TextField { id: energy; placeholderText: "Min energy"; Layout.fillWidth: true; validator: DoubleValidator { bottom: 0; top: 1 } }
+            TextField {
+                id: energy
+                objectName: "phantomLibraryEnergyFilter"
+                placeholderText: "Min energy"
+                Layout.fillWidth: true
+                validator: DoubleValidator { bottom: 0; top: 1 }
+                onTextChanged: {
+                    if (text.length === 0) { drawer.appliedMinEnergy = "" }
+                    else queryDebounce.restart()
+                }
+            }
         }
         RowLayout {
             ComboBox {
@@ -255,8 +311,13 @@ Drawer {
                 onActivated: {
                     if (currentIndex < 0 || currentIndex >= drawer.rules.length || !drawer.rules[currentIndex].filters) return
                     let r=drawer.rules[currentIndex].filters
-                    query.text=r.query || ""; queryDebounce.stop(); drawer.appliedQuery=query.text
-                    bpm.text=r.bpm ? String(r.bpm) : ""; energy.text=r.energy ? String(r.energy) : ""
+                    query.text=r.query || ""
+                    bpm.text=r.bpm ? String(r.bpm) : ""
+                    energy.text=r.energy ? String(r.energy) : ""
+                    queryDebounce.stop()
+                    drawer.appliedQuery=query.text
+                    drawer.appliedMinBpm=bpm.text
+                    drawer.appliedMinEnergy=energy.text
                     sort.currentIndex=r.sort || 0; stars.checked=!!r.favorite
                 }
             }
@@ -279,14 +340,15 @@ Drawer {
         }
         ListView {
             id: tracks
+            objectName: "phantomLibraryTracksList"
             Layout.fillHeight: true
             Layout.fillWidth: true
             clip: true
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
             model: {
                 const tokens = drawer.appliedQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
-                const minBpm = bpm.text.trim().length > 0 ? Number(bpm.text) : NaN
-                const minEnergy = energy.text.trim().length > 0 ? Number(energy.text) : NaN
+                const minBpm = drawer.appliedMinBpm.trim().length > 0 ? Number(drawer.appliedMinBpm) : NaN
+                const minEnergy = drawer.appliedMinEnergy.trim().length > 0 ? Number(drawer.appliedMinEnergy) : NaN
                 const rows = drawer.rows || []
                 const hays = drawer.haystacks || []
                 const out = []

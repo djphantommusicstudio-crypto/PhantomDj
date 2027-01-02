@@ -12,6 +12,8 @@ ColumnLayout {
     property bool seekUnlocked: false
     property real zoom: 1
     property int mediaMetaFetchCount: 0
+    property int pollCount: 0
+    property bool fastPoll: false
     readonly property var deckColors: tok("deckColors", ["#9B6DFF","#DFC08E","#4CC9F0","#34D399"])
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
     function deckBpmText(t) {
@@ -21,12 +23,34 @@ ColumnLayout {
         if (t.bpmState === "queued") return "BPM queued"
         return "BPM unknown"
     }
+    function updateFastPoll() {
+        let active = false
+        if (lanes) {
+            for (let i = 0; i < lanes.count; ++i) {
+                const laneItem = lanes.itemAt(i)
+                const tr = laneItem ? laneItem.track : null
+                if (tr && (tr.playing || tr.scratching || tr.buffering || tr.waveProvisional || tr.bpmPending)) {
+                    active = true
+                    break
+                }
+            }
+        }
+        root.fastPoll = active
+    }
     function refreshAllLanes(forceMedia = false) {
         if (!root.visible || !root.appForeground || !lanes) return
+        root.pollCount++
         for (let i=0;i<lanes.count;i++) if (lanes.itemAt(i)) lanes.itemAt(i).refresh(forceMedia)
+        updateFastPoll()
     }
-    onVisibleChanged: if (visible && appForeground) refreshAllLanes(true)
-    onAppForegroundChanged: if (visible && appForeground) refreshAllLanes(true)
+    onVisibleChanged: {
+        if (visible && appForeground) refreshAllLanes(true)
+        else changedThrottle.stop()
+    }
+    onAppForegroundChanged: {
+        if (visible && appForeground) refreshAllLanes(true)
+        else changedThrottle.stop()
+    }
     RowLayout {
         Layout.fillWidth: true
         Button { text: root.vertical ? "Vertical" : "Horizontal"; onClicked: root.vertical = !root.vertical }
@@ -37,6 +61,7 @@ ColumnLayout {
             text: "Controls locked"
             color: root.tok("warning", "#F59E0B")
             font.bold: true
+            elide: Text.ElideRight
             Layout.fillWidth: true
             horizontalAlignment: Text.AlignRight
         }
@@ -106,7 +131,7 @@ ColumnLayout {
                         }
                         Label {
                             readonly property string bpmLabel: root.deckBpmText(lane.track)
-                            visible: bpmLabel.length > 0
+                            visible: bpmLabel.length > 0 && (!root.vertical || lane.width >= 120)
                             text: bpmLabel + (lane.media && lane.media.key ? (" · " + lane.media.key) : "")
                             color: root.tok("textSecondary", "#B5BDD0")
                             font.pixelSize: 11
@@ -180,7 +205,7 @@ ColumnLayout {
                             ctx.fillStyle="rgba(255,255,255,0.06)"
                             rect(0,Math.floor(depth/2),length,1)
                             if (track.loop) {
-                                const lc=root.tok("loopActive", "#34D399")
+                                const lc=Qt.color(root.tok("loopActive", "#34D399"))
                                 ctx.fillStyle=Qt.rgba(lc.r, lc.g, lc.b, 0.25)
                                 rect((track.start-start)*length/span,0,(track.end-track.start)*length/span,depth)
                             }
@@ -265,7 +290,21 @@ ColumnLayout {
         }
     }
     Timer {
-        interval: 40; running: root.visible && root.appForeground; repeat: true
+        id: changedThrottle
+        interval: 60
+        repeat: false
+        onTriggered: root.refreshAllLanes()
+    }
+    Connections {
+        target: studio
+        function onChanged() {
+            if (root.visible && root.appForeground && !changedThrottle.running) changedThrottle.start()
+        }
+    }
+    Timer {
+        interval: root.fastPoll ? 40 : 250
+        running: root.visible && root.appForeground
+        repeat: true
         onTriggered: root.refreshAllLanes()
     }
 }

@@ -124,6 +124,10 @@ Rectangle {
                     if (s && s.repaintOverview) s.repaintOverview()
                 }
             }
+        } else {
+            if (waveA && waveA.stopMotionTimer) waveA.stopMotionTimer()
+            if (waveB && waveB.stopMotionTimer) waveB.stopMotionTimer()
+            if (phaseSeam && phaseSeam.stopMotionTimer) phaseSeam.stopMotionTimer()
         }
     }
     readonly property var emptyTrack: ({mediaRev:0, waveProvisional:false, count:0,
@@ -563,6 +567,7 @@ Rectangle {
                     vertical,waveFrameCount,logicalWaveBins,Number(mediaNow && mediaNow.mediaRev || 0),liveView.th.activeId].join("|")
         }
         Timer { id: motionPaintTimer; repeat: false; onTriggered: scope.safeRequestPaint() }
+        function stopMotionTimer() { if (motionPaintTimer && motionPaintTimer.running) motionPaintTimer.stop() }
         function safeRequestPaint() {
             if (motionPaintTimer && motionPaintTimer.running) motionPaintTimer.stop()
             if (liveView.visible && !liveView.coveredByOverlay && visible && available && width >= 1 && height >= 1 && liveView.appForeground) {
@@ -594,7 +599,10 @@ Rectangle {
             overviewColumns = []
             safeRequestPaint()
         }
-        onVisibleChanged: if(visible) safeRequestPaint()
+        onVisibleChanged: {
+            if (visible) safeRequestPaint()
+            else stopMotionTimer()
+        }
         onAvailableChanged: if(available) safeRequestPaint()
         onWidthChanged: safeRequestPaint()
         onHeightChanged: safeRequestPaint()
@@ -670,8 +678,8 @@ Rectangle {
             const maxBarH = Math.max(2, depth - 4)
             const cols = Math.ceil(len)
             // The full-track overview's spectral geometry/color never depends
-            // on the playhead. Cache the exact columns, not a lower-res image.
-            const cacheOverview = overview && desktopMotionBudget
+            // on the playhead. Cache exact columns on both desktop and Android.
+            const cacheOverview = overview
             const colKey = cacheOverview ? [t.count,len,depth,waveFrameCount,logicalWaveBins,
                 Number(mediaNow && mediaNow.mediaRev || 0),th.activeId,palR.join(","),palG.join(","),palB.join(",")].join("|") : ""
             const cachedOverview = cacheOverview && overviewColumnKey === colKey
@@ -879,6 +887,7 @@ Rectangle {
                             liveView.zoom,waveArena.vertical,liveView.desktopWorkstation,liveView.th.activeId].join("|")
                 }
                 Timer { id: seamMotionTimer; repeat: false; onTriggered: phaseSeam.safeRequestPaint() }
+                function stopMotionTimer() { if (seamMotionTimer && seamMotionTimer.running) seamMotionTimer.stop() }
                 readonly property string paintKey: {
                     const a = liveView.deckSnapshots[0] || liveView.emptyTrack
                     const b = liveView.deckSnapshots[1] || liveView.emptyTrack
@@ -927,7 +936,10 @@ Rectangle {
                 onStaticRenderKeyChanged: if (lastRequestedStaticKey !== staticRenderKey) safeRequestPaint()
                 onWidthChanged: safeRequestPaint()
                 onHeightChanged: safeRequestPaint()
-                onVisibleChanged: if(visible) safeRequestPaint()
+                onVisibleChanged: {
+                    if (visible) safeRequestPaint()
+                    else stopMotionTimer()
+                }
                 onAvailableChanged: if(available) safeRequestPaint()
                 onPaint: {
                     if(!liveView.appForeground || liveView.coveredByOverlay || !visible || width < 1 || height < 1) return
@@ -2230,10 +2242,16 @@ Rectangle {
     // ==================== RENAME OR CLEAR HOT CUE DIALOG ====================
     Dialog {
         id: rename; objectName: "phantomRenameDialog"; property var strip; property int pad
-        anchors.centerIn: parent; modal: true; title: "Hot Cue " + (pad + 1)
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(340, Math.max(220, liveView.width - 28))
+        modal: true; title: "Hot Cue " + (pad + 1)
         standardButtons: Dialog.Save | Dialog.Reset | Dialog.Cancel
+        background: Rectangle { radius: 10; color: liveView.th.surface; border.color: liveView.th.borderStrong; border.width: 1 }
         onClosed: strip = null
-        TextField { id: labelEdit; maximumLength: 12; placeholderText: "Intro, Drop, Break…" }
+        contentItem: ColumnLayout {
+            TextField { id: labelEdit; Layout.fillWidth: true; maximumLength: 12; placeholderText: "Intro, Drop, Break…" }
+        }
         onAccepted: {
             if(!strip) return
             let copy = Array.isArray(strip.labels) ? strip.labels.slice() : ["Intro","Build","Drop","Break","Outro","Cue 6","Cue 7","Cue 8"]

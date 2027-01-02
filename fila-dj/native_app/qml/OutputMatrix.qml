@@ -7,14 +7,23 @@ ColumnLayout {
     property var theme: null
     function tok(name, fallback) { return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback }
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
-    property var hardware: studio.hardwareCapsMap()
-    property int activePairs: Math.ceil(hardware.outputChannels/2)
+    property var hardware: ({outputChannels:0, outputActive:false, outputDevice:"", outputSampleRate:0, outputError:"", outputIndex:0, routeBuses:[0,0,0,0], routeLevels:[0,0,0,0]})
+    property var channelChoices: []
+    property int probedDeviceIndex: -1
+    property string probedDevicesKey: ""
+    property int activePairs: Math.ceil((hardware.outputChannels || 0)/2)
     property var busNames: ["Off","Master","Headphones","Booth","Stage"]
     property int pendingPair: -1
     property int pendingBus: 0
     property real pendingLevel: 0
     property var routes: hardware.routeBuses || [0,0,0,0]
     property var levels: hardware.routeLevels || [0,0,0,0]
+    Timer {
+        id: hwRefreshThrottle
+        interval: 400
+        repeat: false
+        onTriggered: if (root.visible && root.appForeground) root.refreshDevices()
+    }
     function commit(pair,bus,level,confirmed) {
         if (!studio.mapOutput(pair,bus,level,confirmed)) return
         root.hardware = studio.hardwareCapsMap()
@@ -29,12 +38,17 @@ ColumnLayout {
     }
     Dialog {
         id: confirm
+        objectName: "phantomOutputMicConfirmDialog"
         modal: true
         parent: Overlay.overlay
         anchors.centerIn: parent
+        width: Math.min(360, Math.max(240, parent ? parent.width - 28 : 320))
         title: "Live microphone route"
         standardButtons: Dialog.Yes | Dialog.Cancel
-        Label { text: "This output may carry microphone audio. Reduce speaker gain first. Continue?"; wrapMode: Text.Wrap; width: 245 }
+        background: Rectangle { radius: 10; color: root.tok("surface", "#12141E"); border.color: root.tok("warning", "#F59E0B") }
+        contentItem: ColumnLayout {
+            Label { Layout.fillWidth: true; text: "This output may carry microphone audio. Reduce speaker gain first. Continue?"; wrapMode: Text.Wrap; color: root.tok("textPrimary", "#F1F3F7") }
+        }
         onAccepted: root.commit(root.pendingPair,root.pendingBus,root.pendingLevel,true)
         onRejected: { root.hardware=studio.hardwareCapsMap() }
     }
@@ -42,26 +56,48 @@ ColumnLayout {
         root.hardware = studio.hardwareCapsMap()
         if (output) {
             const names = studio.devices()
-            if (!output.model || names.join("\u001f") !== output.model.join("\u001f"))
+            const namesKey = names.join("\u001f")
+            const listChanged = !output.model || namesKey !== output.model.join("\u001f")
+            if (listChanged) {
                 output.model = names
+                if (names.length > 0) output.currentIndex = Math.max(0, Math.min(names.length - 1, root.hardware.outputIndex || 0))
+            }
+            if (listChanged || namesKey !== root.probedDevicesKey || output.currentIndex !== root.probedDeviceIndex) {
+                root.probedDevicesKey = namesKey
+                root.probedDeviceIndex = output.currentIndex
+                root.channelChoices = output.currentIndex >= 0 ? studio.channelOptions(output.currentIndex) : []
+            }
         }
     }
+    Component.onCompleted: if (visible && appForeground) refreshDevices()
     onVisibleChanged: {
         if (visible && appForeground) refreshDevices()
-        else if (!visible && confirm && confirm.visible) confirm.close()
+        else {
+            hwRefreshThrottle.stop()
+            if (confirm && confirm.visible) confirm.close()
+        }
     }
-    onAppForegroundChanged: if (appForeground && visible) refreshDevices()
+    onAppForegroundChanged: {
+        if (appForeground && visible) refreshDevices()
+        else hwRefreshThrottle.stop()
+    }
     Connections {
         target: studio
         function onChanged() {
             if (!root.visible || !root.appForeground) return
-            root.refreshDevices()
+            if (!hwRefreshThrottle.running) hwRefreshThrottle.start()
         }
     }
     Label { text: "Output routing"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
-    ComboBox { id: output; objectName: "phantomOutputSelector"; Layout.fillWidth: true; model: studio.devices(); Component.onCompleted: currentIndex = count > 0 ? Math.max(0, Math.min(count - 1, root.hardware.outputIndex || 0)) : -1 }
+    ComboBox {
+        id: output
+        objectName: "phantomOutputSelector"
+        Layout.fillWidth: true
+        model: []
+        onActivated: if (root.visible && currentIndex >= 0) root.channelChoices = studio.channelOptions(currentIndex)
+    }
     RowLayout {
-        ComboBox { id: channels; model: studio.channelOptions(output.currentIndex); Layout.fillWidth: true; displayText: count ? currentText + " ch" : "Unavailable" }
+        ComboBox { id: channels; model: root.channelChoices; Layout.fillWidth: true; displayText: count ? currentText + " ch" : "Unavailable" }
         ComboBox { id: block; model: [128,256,512,1024,2048]; currentIndex: 1; displayText: currentText + " frames" }
         Button {
             text: "Apply"
@@ -92,9 +128,12 @@ ColumnLayout {
                 onActivated: root.request(mapping.index,currentIndex,mapping.levelVal)
             }
             Slider {
+                id: routeSlider
                 Layout.fillWidth: true
                 enabled: mapping.routeVal !== 0
-                value: mapping.levelVal
+                readonly property real engineVal: mapping.levelVal
+                Component.onCompleted: value = engineVal
+                onEngineValChanged: if (!pressed) value = engineVal
                 onPressedChanged: if (!pressed) root.request(mapping.index,mapping.routeVal,value)
                 onMoved: if (!pressed) root.request(mapping.index,mapping.routeVal,value)
             }

@@ -5269,6 +5269,235 @@ private slots:
     QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings across PhantomLink themes and viewports");
   }
 
+  void testIndependentReleaseReadinessAuditRegressions() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString trackA = dir.filePath(QStringLiteral("Audit_Kick_126.wav"));
+    const QString trackB = dir.filePath(QStringLiteral("Audit_Bass_126.wav"));
+    QVERIFY(writeBeatTrack(trackA, 126.0, 8.0, 48000));
+    QVERIFY(writeBeatTrack(trackB, 126.0, 8.0, 48000));
+
+    auto studioStorage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *studioStorage;
+    struct RestoreTheme {
+      QSettings& settings;
+      const bool had = settings.contains(QStringLiteral("screen/theme"));
+      const QVariant prior = settings.value(QStringLiteral("screen/theme"));
+      ~RestoreTheme() {
+        if (had) settings.setValue(QStringLiteral("screen/theme"), prior);
+        else settings.remove(QStringLiteral("screen/theme"));
+        settings.sync();
+      }
+    } restoreTheme{studio.settings_};
+    studio.setScreenValue(QStringLiteral("theme"), QStringLiteral("spectre"));
+
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+      warnings.append(w);
+    });
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "AppRoot.qml failed to load in final release-readiness audit test");
+    auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+    window->setProperty("splashVisible", false);
+    window->resize(1200, 780);
+    window->show();
+    QTest::qWait(60);
+
+    auto findVisual = [](auto&& self, QQuickItem* root, const QString& name) -> QQuickItem* {
+      if (!root) return nullptr;
+      if (root->objectName() == name) return root;
+      for (auto* child : root->childItems()) {
+        if (auto* found = self(self, child, name)) return found;
+      }
+      return nullptr;
+    };
+
+    auto* live = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomOriginalLive"));
+    auto* prepareWs = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomPrepareWorkspace"));
+    auto* outputSelector = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomOutputSelector"));
+    auto* concertInput = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomConcertInputSelector"));
+    auto* fourDeck = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomFourDeckView"));
+    auto* overview0 = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomOverview0"));
+    auto* libraryDrawer = window->findChild<QObject*>(QStringLiteral("phantomLibraryDrawer"));
+    auto* historyDrawer = window->findChild<QObject*>(QStringLiteral("phantomLibraryHistoryDrawer"));
+    auto* saveRuleDlg = window->findChild<QObject*>(QStringLiteral("phantomLibrarySaveRuleDialog"));
+    auto* editDlg = window->findChild<QObject*>(QStringLiteral("phantomLibraryEditDialog"));
+    auto* aboutDlg = window->findChild<QObject*>(QStringLiteral("phantomAboutDialog"));
+    auto* recoveryDlg = window->findChild<QObject*>(QStringLiteral("phantomRecoveryDialog"));
+    auto* recoveryCopyBtn = window->findChild<QObject*>(QStringLiteral("phantomRecoveryCopyButton"));
+    auto* renameDlg = window->findChild<QObject*>(QStringLiteral("phantomRenameDialog"));
+    auto* concertMicDlg = window->findChild<QObject*>(QStringLiteral("phantomConcertMicConfirmDialog"));
+    auto* outputMicDlg = window->findChild<QObject*>(QStringLiteral("phantomOutputMicConfirmDialog"));
+    auto* restoreAccessDlg = window->findChild<QObject*>(QStringLiteral("phantomRestoreAccessDialog"));
+    QVERIFY(live && prepareWs && outputSelector && concertInput && fourDeck && overview0 &&
+            libraryDrawer && historyDrawer && saveRuleDlg && editDlg && aboutDlg &&
+            recoveryDlg && recoveryCopyBtn && renameDlg && concertMicDlg && outputMicDlg && restoreAccessDlg);
+
+    // 1. Hidden workspaces must defer startup library refreshes and OS device enumeration.
+    QCOMPARE(prepareWs->property("refreshCount").toInt(), 0);
+    QCOMPARE(outputSelector->property("count").toInt(), 0);
+    QCOMPARE(concertInput->property("count").toInt(), 0);
+
+    // Opening Workspace 5 (Diagnostics) populates OutputMatrix on demand; Workspace 8 populates PrepareLibrary.
+    window->setProperty("activeWorkspace", 5);
+    QTRY_VERIFY_WITH_TIMEOUT(outputSelector->property("count").toInt() > 0, 1500);
+    window->setProperty("activeWorkspace", 8);
+    QTRY_VERIFY_WITH_TIMEOUT(prepareWs->property("refreshCount").toInt() > 0, 1500);
+    window->setProperty("activeWorkspace", 0);
+    QTest::qWait(40);
+
+    // 2. Mobile/Android (touchMixer=true) overview spectral column caching: 0 rebuilds during playback.
+    QSignalSpy loadedSpy(&studio, &djfila::StudioBackend::loaded);
+    QVERIFY(studio.openTrack(0, trackA));
+    QVERIFY(studio.openTrack(1, trackB));
+    QTRY_VERIFY_WITH_TIMEOUT(loadedSpy.count() >= 2, 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.deckTransportState(0).value(QStringLiteral("waveProvisional")).toBool() &&
+                             !studio.deckTransportState(1).value(QStringLiteral("waveProvisional")).toBool(), 10000);
+
+    QVERIFY(live->setProperty("touchMixer", true));
+    window->resize(390, 844);
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 1}});
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 1}});
+    auto& io = studio.audioIo();
+    io.startStream(256, 2);
+    io.setRealtimeActive(true);
+    std::atomic<bool> stopAudio{false};
+    std::atomic<int> blocksPulled{0};
+    std::thread audioPull([&] {
+      while (!stopAudio.load(std::memory_order_relaxed)) {
+        const QByteArray blk = io.read(256 * 2 * sizeof(float));
+        if (blk.size() == static_cast<qsizetype>(256 * 2 * sizeof(float))) ++blocksPulled;
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      }
+    });
+    struct PullGuard {
+      djfila::EngineAudioIoDevice& io;
+      std::atomic<bool>& stop;
+      std::thread& worker;
+      bool done = false;
+      void finish() {
+        if (done) return;
+        done = true;
+        stop.store(true, std::memory_order_relaxed);
+        if (worker.joinable()) worker.join();
+        io.setRealtimeActive(false);
+        io.stopStream();
+      }
+      ~PullGuard() { finish(); }
+    } pullGuard{io, stopAudio, audioPull};
+
+    QTest::qWait(120);
+    const bool canvasReady = overview0->property("available").toBool();
+    if (canvasReady) {
+      QTRY_VERIFY_WITH_TIMEOUT(overview0->property("overviewBuildCount").toInt() > 0, 1500);
+      const int mobileBuildsBefore = overview0->property("overviewBuildCount").toInt();
+      QTest::qWait(260);
+      QCOMPARE(overview0->property("overviewBuildCount").toInt(), mobileBuildsBefore);
+    }
+    QVERIFY(live->setProperty("touchMixer", false));
+
+    // 3. Library hierarchical Android Back dismissal, safe-inset propagation & debounced numeric filters.
+    window->setProperty("platformInsets", QVariantMap{{"top", 38}, {"bottom", 24}, {"left", 42}, {"right", 24}});
+    window->resize(844, 390);
+    QTest::qWait(40);
+    QVERIFY(QMetaObject::invokeMethod(libraryDrawer, "open"));
+    QTRY_VERIFY_WITH_TIMEOUT(libraryDrawer->property("opened").toBool(), 1500);
+    QCOMPARE(historyDrawer->property("y").toDouble(), libraryDrawer->property("y").toDouble());
+    QCOMPARE(historyDrawer->property("leftPadding").toDouble(), libraryDrawer->property("leftPadding").toDouble());
+    QCOMPARE(historyDrawer->property("rightPadding").toDouble(), libraryDrawer->property("rightPadding").toDouble());
+
+    auto* bpmFilter = window->findChild<QObject*>(QStringLiteral("phantomLibraryBpmFilter"));
+    QVERIFY(bpmFilter != nullptr);
+    bpmFilter->setProperty("text", QStringLiteral("120"));
+    QCOMPARE(libraryDrawer->property("appliedMinBpm").toString(), QString()); // debounced, not synchronous
+    QTRY_COMPARE_WITH_TIMEOUT(libraryDrawer->property("appliedMinBpm").toString(), QStringLiteral("120"), 1000);
+    bpmFilter->setProperty("text", QString());
+    QCOMPARE(libraryDrawer->property("appliedMinBpm").toString(), QString()); // immediate clear
+
+    QVERIFY(QMetaObject::invokeMethod(historyDrawer, "open"));
+    QTRY_VERIFY_WITH_TIMEOUT(historyDrawer->property("opened").toBool(), 1500);
+    QVariant backRet;
+    QVERIFY(QMetaObject::invokeMethod(window, "handleBackNavigation", Q_RETURN_ARG(QVariant, backRet)));
+    QCOMPARE(backRet.toBool(), true);
+    QTRY_VERIFY_WITH_TIMEOUT(!historyDrawer->property("visible").toBool(), 1500);
+    QVERIFY(libraryDrawer->property("visible").toBool()); // parent drawer stays open!
+
+    QVERIFY(QMetaObject::invokeMethod(saveRuleDlg, "open"));
+    QTRY_VERIFY_WITH_TIMEOUT(saveRuleDlg->property("opened").toBool(), 1500);
+    QVERIFY(QMetaObject::invokeMethod(window, "handleBackNavigation", Q_RETURN_ARG(QVariant, backRet)));
+    QCOMPARE(backRet.toBool(), true);
+    QTRY_VERIFY_WITH_TIMEOUT(!saveRuleDlg->property("visible").toBool(), 1500);
+    QVERIFY(libraryDrawer->property("visible").toBool());
+
+    QVERIFY(QMetaObject::invokeMethod(window, "handleBackNavigation", Q_RETURN_ARG(QVariant, backRet)));
+    QCOMPARE(backRet.toBool(), true);
+    QTRY_VERIFY_WITH_TIMEOUT(!libraryDrawer->property("visible").toBool(), 1500);
+
+    // 4. About, Recovery & Secondary Dialogs fit cleanly on narrow portrait & short landscape with insets.
+    for (const QSize& sz : {QSize(360, 640), QSize(844, 360), QSize(1200, 780)}) {
+      window->resize(sz);
+      QTest::qWait(30);
+      const double safeW = window->property("safeWidth").toDouble();
+      const double safeH = window->property("safeHeight").toDouble();
+      for (QObject* dlg : {aboutDlg, recoveryDlg, renameDlg, saveRuleDlg, editDlg, concertMicDlg, outputMicDlg}) {
+        QVERIFY(QMetaObject::invokeMethod(dlg, "open"));
+        QTRY_VERIFY_WITH_TIMEOUT(dlg->property("opened").toBool(), 1500);
+        QVERIFY(dlg->property("width").toDouble() <= window->width());
+        QVERIFY(dlg->property("height").toDouble() <= window->height());
+        if (dlg == aboutDlg) {
+          QVERIFY(dlg->property("width").toDouble() <= safeW);
+          QVERIFY(dlg->property("height").toDouble() <= safeH);
+        }
+        QVERIFY(QMetaObject::invokeMethod(dlg, "close"));
+        QTRY_VERIFY_WITH_TIMEOUT(!dlg->property("opened").toBool(), 1500);
+      }
+    }
+    window->setProperty("platformInsets", QVariantMap{{"top", 0}, {"bottom", 0}, {"left", 0}, {"right", 0}});
+
+    // PhantomLink restoreAccessDialog must close automatically when switching away from Workspace 7.
+    window->setProperty("activeWorkspace", 7);
+    QTest::qWait(40);
+    QVERIFY(QMetaObject::invokeMethod(restoreAccessDlg, "open"));
+    QTRY_VERIFY_WITH_TIMEOUT(restoreAccessDlg->property("opened").toBool(), 1500);
+    window->setProperty("activeWorkspace", 0);
+    QTRY_VERIFY_WITH_TIMEOUT(!restoreAccessDlg->property("visible").toBool(), 1500);
+
+    // 5. FourDeckView adaptive idle polling & null-theme loopActive safety.
+    pullGuard.finish();
+    QVERIFY(blocksPulled.load() > 15);
+    studio.perform({{"id", 0}, {"op", "play"}, {"value", 0}});
+    studio.perform({{"id", 1}, {"op", "play"}, {"value", 0}});
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.deckTransportState(0).value(QStringLiteral("playing")).toBool() &&
+                             !studio.deckTransportState(1).value(QStringLiteral("playing")).toBool(), 1500);
+
+    window->resize(390, 844);
+    window->setProperty("activeWorkspace", 6);
+    QTRY_COMPARE_WITH_TIMEOUT(fourDeck->property("fastPoll").toBool(), false, 1500);
+    const int idlePollsBefore = fourDeck->property("pollCount").toInt();
+    QTest::qWait(550);
+    const int idlePollsDelta = fourDeck->property("pollCount").toInt() - idlePollsBefore;
+    QVERIFY2(idlePollsDelta <= 5, qPrintable(QStringLiteral("Expected throttled idle polling (<=5), got %1").arg(idlePollsDelta)));
+
+    // Enable loop and vertical 4-column mode on narrow portrait phone + standalone theme:null check.
+    studio.perform({{"id", 0}, {"op", "loop"}, {"k", 4}});
+    fourDeck->setProperty("vertical", true);
+    QTest::qWait(60);
+    QQmlComponent fourComp(&engine, QUrl::fromLocalFile(
+        QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("FourDeckView.qml"))));
+    QVERIFY2(fourComp.isReady(), qPrintable(fourComp.errorString()));
+    std::unique_ptr<QObject> nullThemeFour(fourComp.create());
+    QVERIFY(nullThemeFour != nullptr);
+
+    if (!warnings.isEmpty()) {
+      for (const auto& w : warnings) qWarning() << "ReleaseReadinessFinalAudit QML warning:" << w.toString();
+    }
+    QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings across release-readiness final audit regressions");
+  }
+
 };
 
 QTEST_MAIN(DjFilaQtIntegrationTests)

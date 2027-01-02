@@ -10,7 +10,7 @@ ApplicationWindow {
     visible: true
     width: 1200
     height: 780
-    title: "PHANTOM 0.7.0 — Command the Sound"
+    title: "PHANTOM " + studio.version() + " — Command the Sound"
     color: phantomTheme.bg
 
     PhantomTheme {
@@ -125,7 +125,10 @@ ApplicationWindow {
         if (settingsDialog.visible) { settingsDialog.close(); return true }
         if (aboutDialog.visible) { aboutDialog.close(); return true }
         if (studioMenu.visible) { studioMenu.close(); return true }
-        if (library.visible) { library.close(); return true }
+        if (library.visible) {
+            if (library.closeTopOverlay && library.closeTopOverlay()) return true
+            library.close(); return true
+        }
         if (midiPanel.visible) { midiPanel.close(); return true }
         if (activeWorkspace === 0 && liveDesk && liveDesk.closeTopOverlay()) return true
         if (activeWorkspace !== 0) { selectWorkspace(0); return true }
@@ -176,6 +179,7 @@ ApplicationWindow {
         id: recoveryDialog
         objectName: "phantomRecoveryDialog"
         title: "Previous session recovery"
+        property bool reportCopied: false
         parent: Overlay.overlay
         modal: true
         closePolicy: Popup.NoAutoClose
@@ -183,12 +187,15 @@ ApplicationWindow {
         height: Math.min(480, Math.max(1, appWindow.safeHeight - 16))
         x: appWindow.mobileLeftInset + (appWindow.safeWidth-width)/2
         y: appWindow.mobileTopInset + (appWindow.safeHeight-height)/2
+        onOpened: reportCopied = false
+        onClosed: reportCopied = false
         background: Rectangle { color: phantomTheme.surface; border.color: phantomTheme.borderStrong; radius: 10 }
         contentItem: ColumnLayout {
             spacing: 8
             Label {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
+                color: phantomTheme.textPrimary
                 text: appWindow.recoveryState.status || "Last local recovery report. Nothing is sent automatically."
             }
             ScrollView {
@@ -198,12 +205,14 @@ ApplicationWindow {
                 TextArea {
                     readOnly: true
                     wrapMode: TextEdit.Wrap
+                    color: phantomTheme.textPrimary
                     text: appWindow.recoveryState.report || "No report available."
+                    background: Rectangle { color: phantomTheme.bg; border.color: phantomTheme.border; radius: 6 }
                 }
             }
             GridLayout {
                 Layout.fillWidth: true
-                columns: 2
+                columns: recoveryDialog.width < 340 ? 1 : 2
                 Button {
                     Layout.fillWidth: true
                     text: "Restore paused"
@@ -217,10 +226,11 @@ ApplicationWindow {
                     onClicked: studio.discardRecovery()
                 }
                 Button {
+                    objectName: "phantomRecoveryCopyButton"
                     Layout.fillWidth: true
-                    text: "Copy local report"
+                    text: recoveryDialog.reportCopied ? "Report copied" : "Copy local report"
                     enabled: !!appWindow.recoveryState.report
-                    onClicked: studio.copyRecoveryReport()
+                    onClicked: if (studio.copyRecoveryReport()) recoveryDialog.reportCopied = true
                 }
                 Button {
                     Layout.fillWidth: true
@@ -550,6 +560,7 @@ ApplicationWindow {
         property var rows: []
         property var haystacks: []
         property string appliedFilter: ""
+        property int refreshCount: 0
         signal closeRequested()
         color: phantomTheme.surface
         border.color: phantomTheme.border
@@ -567,6 +578,7 @@ ApplicationWindow {
             onTriggered: panel.appliedFilter = filter.text
         }
         function refresh() {
+            refreshCount++
             const listRows = studio.libraryEntries() || []
             const hays = new Array(listRows.length)
             for (let i = 0; i < listRows.length; ++i) {
@@ -576,7 +588,10 @@ ApplicationWindow {
             haystacks = hays
             rows = listRows
         }
-        Component.onCompleted: { appliedFilter = filter.text; refresh() }
+        Component.onCompleted: {
+            appliedFilter = filter.text
+            if (visible) refresh()
+        }
         onVisibleChanged: {
             if (visible) { appliedFilter = filter.text; refresh() }
             else { catalogThrottle.stop(); filterDebounce.stop() }
@@ -751,6 +766,7 @@ ApplicationWindow {
                 Layout.fillWidth:true; Layout.fillHeight:true; clip:true
                 ScrollBar.vertical: ScrollBar { id: prepareScroll; policy: ScrollBar.AsNeeded }
                 model: {
+                    if (!panel.visible) return []
                     const tokens = panel.appliedFilter.trim().toLowerCase().split(/\s+/).filter(Boolean)
                     const sortIdx = Math.max(0, Math.min(4, sortBy.currentIndex))
                     const sortField = ["name","artist","bpm","key","playlist"][sortIdx]
@@ -833,10 +849,12 @@ ApplicationWindow {
     Dialog {
         id: aboutDialog
         objectName: "phantomAboutDialog"
+        parent: Overlay.overlay
         modal: true
-        anchors.centerIn: Overlay.overlay
         width: Math.min(440, Math.max(240, appWindow.safeWidth - 32))
-        height: Math.min(implicitHeight, Math.max(180, appWindow.safeHeight - 24))
+        height: Math.min(420, Math.max(180, appWindow.safeHeight - 24))
+        x: appWindow.mobileLeftInset + (appWindow.safeWidth - width) / 2
+        y: appWindow.mobileTopInset + (appWindow.safeHeight - height) / 2
         title: "About PHANTOM"
         standardButtons: Dialog.Close
         background: Rectangle {
@@ -845,42 +863,50 @@ ApplicationWindow {
             border.color: phantomTheme.accent
         }
 
-        ColumnLayout {
-            width: parent.width
-            spacing: 8
-            Image {
-                Layout.alignment: Qt.AlignHCenter
-                Layout.preferredWidth: Math.min(156, Math.max(64, appWindow.safeHeight * 0.30))
-                Layout.preferredHeight: Layout.preferredWidth
-                source: "assets/Phantom_Logo.png"
-                fillMode: Image.PreserveAspectFit
-                smooth: true
-            }
-            Label {
-                Layout.alignment: Qt.AlignHCenter
-                objectName: "phantomAboutBuildIdentity"
-                Layout.fillWidth: true
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.Wrap
-                text: "PHANTOM " + studio.version() + " · Build " + studio.buildNumber() + "\n" + studio.buildIdentity()
-                color: phantomTheme.textPrimary
-                font.bold: true
-                font.pixelSize: 15
-            }
-            Label {
-                Layout.fillWidth: true
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.Wrap
-                text: "Phantom Core (C++20 Audio Engine) · Quantum DSP · Phantom FX · Phantom Link\n100% offline-first native DJ & live concert workstation."
-                color: phantomTheme.accent
-            }
-            Label {
-                Layout.fillWidth: true
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.Wrap
-                text: "Preserves existing DjFila libraries, cues, playlists, Concert Scenes, and preferences."
-                color: phantomTheme.textMuted
-                font.pixelSize: 12
+        ScrollView {
+            id: aboutScroll
+            anchors.fill: parent
+            clip: true
+            contentWidth: availableWidth
+            contentHeight: aboutCol.implicitHeight + 8
+            ColumnLayout {
+                id: aboutCol
+                width: Math.max(0, aboutScroll.availableWidth)
+                spacing: 8
+                Image {
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.preferredWidth: Math.min(148, Math.max(64, appWindow.safeHeight * 0.28))
+                    Layout.preferredHeight: Layout.preferredWidth
+                    source: "assets/Phantom_Logo.png"
+                    fillMode: Image.PreserveAspectFit
+                    smooth: true
+                }
+                Label {
+                    Layout.alignment: Qt.AlignHCenter
+                    objectName: "phantomAboutBuildIdentity"
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    text: "PHANTOM " + studio.version() + " · Build " + studio.buildNumber() + "\n" + studio.buildIdentity()
+                    color: phantomTheme.textPrimary
+                    font.bold: true
+                    font.pixelSize: 15
+                }
+                Label {
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    text: "Phantom Core (C++20 Audio Engine) · Quantum DSP · Phantom FX · Phantom Link\n100% offline-first native DJ & live concert workstation."
+                    color: phantomTheme.accent
+                }
+                Label {
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    text: "Preserves existing DjFila libraries, cues, playlists, Concert Scenes, and preferences."
+                    color: phantomTheme.textMuted
+                    font.pixelSize: 12
+                }
             }
         }
     }
@@ -1116,7 +1142,7 @@ ApplicationWindow {
             // 7: Native Offline Phantom Link
             PhantomLink { theme: phantomTheme }
             // 8: Full-window local library / track preparation without changing playback
-            PrepareLibrary { onCloseRequested: appWindow.selectWorkspace(0) }
+            PrepareLibrary { objectName: "phantomPrepareWorkspace"; onCloseRequested: appWindow.selectWorkspace(0) }
         }
 
         // Minimal non-blocking startup splash (below header toolbar so emergency controls stay accessible)
