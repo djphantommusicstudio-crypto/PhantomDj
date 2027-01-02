@@ -122,7 +122,7 @@ ScrollView {
         x: 12; y: 12; spacing: 12
 
         Label { text: "AUDIO ENGINE DIAGNOSTICS & MULTITRACK RECORDING"; color: root.tok("accent", "#9B6DFF"); font.bold: true; font.pixelSize: 18; Layout.fillWidth: true; wrapMode: Text.Wrap }
-        OutputMatrix { Layout.fillWidth: true; theme: root.theme }
+        OutputMatrix { Layout.fillWidth: true; theme: root.theme; active: root.visible && root.appForeground }
         Rectangle {
             Layout.fillWidth: true
             color: root.tok("surface", "#12141E"); radius: 10; border.color: root.tok("border", "#272C40")

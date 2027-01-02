@@ -7,6 +7,7 @@ ColumnLayout {
     property var theme: null
     function tok(name, fallback) { return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback }
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+    property bool active: visible && appForeground
     property var hardware: ({outputChannels:0, outputActive:false, outputDevice:"", outputSampleRate:0, outputError:"", outputIndex:0, routeBuses:[0,0,0,0], routeLevels:[0,0,0,0]})
     property var channelChoices: []
     property int probedDeviceIndex: -1
@@ -22,7 +23,7 @@ ColumnLayout {
         id: hwRefreshThrottle
         interval: 400
         repeat: false
-        onTriggered: if (root.visible && root.appForeground) root.refreshDevices()
+        onTriggered: if (root.active) root.refreshDevices()
     }
     function commit(pair,bus,level,confirmed) {
         if (!studio.mapOutput(pair,bus,level,confirmed)) return
@@ -69,22 +70,17 @@ ColumnLayout {
             }
         }
     }
-    Component.onCompleted: if (visible && appForeground) refreshDevices()
-    onVisibleChanged: {
-        if (visible && appForeground) refreshDevices()
+    onActiveChanged: {
+        if (active) refreshDevices()
         else {
             hwRefreshThrottle.stop()
             if (confirm && confirm.visible) confirm.close()
         }
     }
-    onAppForegroundChanged: {
-        if (appForeground && visible) refreshDevices()
-        else hwRefreshThrottle.stop()
-    }
     Connections {
         target: studio
         function onChanged() {
-            if (!root.visible || !root.appForeground) return
+            if (!root.active) return
             if (!hwRefreshThrottle.running) hwRefreshThrottle.start()
         }
     }
@@ -94,7 +90,7 @@ ColumnLayout {
         objectName: "phantomOutputSelector"
         Layout.fillWidth: true
         model: []
-        onActivated: if (root.visible && currentIndex >= 0) root.channelChoices = studio.channelOptions(currentIndex)
+        onActivated: if (root.active && currentIndex >= 0) root.channelChoices = studio.channelOptions(currentIndex)
     }
     RowLayout {
         ComboBox { id: channels; model: root.channelChoices; Layout.fillWidth: true; displayText: count ? currentText + " ch" : "Unavailable" }
