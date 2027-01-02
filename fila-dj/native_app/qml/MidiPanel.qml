@@ -13,7 +13,7 @@ Drawer {
 
     property var theme: null
     function tok(name, fallback) { return (midiDrawer.theme && midiDrawer.theme[name] !== undefined) ? midiDrawer.theme[name] : fallback }
-    property var statusData: ({})
+    property var statusData: ({learning:false, inputConnected:false, outputConnected:false, inputOpening:false, outputOpening:false, inputs:[], outputs:[]})
     property var mappingsData: []
     property var monitorData: []
     property string profileFeedback: ""
@@ -256,7 +256,7 @@ Drawer {
                     Button {
                         text: midiDrawer.statusData.learning ? "Cancel" : "Learn"
                         highlighted: true
-                        enabled: midiDrawer.statusData.learning || midiDrawer.statusData.inputConnected
+                        enabled: !!(midiDrawer.statusData.learning || midiDrawer.statusData.inputConnected)
                         onClicked: {
                             if (midiDrawer.statusData.learning) {
                                 studio.cancelMidiLearn()

@@ -7,8 +7,10 @@ ColumnLayout {
     property var theme: null
     function tok(name, fallback) { return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback }
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+    property bool active: visible && appForeground
     property var hardware: ({outputChannels:0, outputActive:false, outputDevice:"", outputSampleRate:0, outputError:"", outputIndex:0, routeBuses:[0,0,0,0], routeLevels:[0,0,0,0]})
     property var channelChoices: []
+    property int channelProbeCount: 0
     property int probedDeviceIndex: -1
     property string probedDevicesKey: ""
     property int activePairs: Math.ceil((hardware.outputChannels || 0)/2)
@@ -22,7 +24,7 @@ ColumnLayout {
         id: hwRefreshThrottle
         interval: 400
         repeat: false
-        onTriggered: if (root.visible && root.appForeground) root.refreshDevices()
+        onTriggered: if (root.active) root.refreshDevices()
     }
     function commit(pair,bus,level,confirmed) {
         if (!studio.mapOutput(pair,bus,level,confirmed)) return
@@ -52,6 +54,10 @@ ColumnLayout {
         onAccepted: root.commit(root.pendingPair,root.pendingBus,root.pendingLevel,true)
         onRejected: { root.hardware=studio.hardwareCapsMap() }
     }
+    function probeChannels(deviceIdx) {
+        root.channelProbeCount++
+        root.channelChoices = deviceIdx >= 0 ? studio.channelOptions(deviceIdx) : []
+    }
     function refreshDevices() {
         root.hardware = studio.hardwareCapsMap()
         if (output) {
@@ -65,26 +71,18 @@ ColumnLayout {
             if (listChanged || namesKey !== root.probedDevicesKey || output.currentIndex !== root.probedDeviceIndex) {
                 root.probedDevicesKey = namesKey
                 root.probedDeviceIndex = output.currentIndex
-                root.channelChoices = output.currentIndex >= 0 ? studio.channelOptions(output.currentIndex) : []
+                probeChannels(output.currentIndex)
             }
         }
     }
-    Component.onCompleted: if (visible && appForeground) refreshDevices()
-    onVisibleChanged: {
-        if (visible && appForeground) refreshDevices()
-        else {
-            hwRefreshThrottle.stop()
-            if (confirm && confirm.visible) confirm.close()
-        }
-    }
-    onAppForegroundChanged: {
-        if (appForeground && visible) refreshDevices()
-        else hwRefreshThrottle.stop()
+    function suspend() {
+        hwRefreshThrottle.stop()
+        if (confirm && confirm.visible) confirm.close()
     }
     Connections {
         target: studio
         function onChanged() {
-            if (!root.visible || !root.appForeground) return
+            if (!root.active) return
             if (!hwRefreshThrottle.running) hwRefreshThrottle.start()
         }
     }
@@ -93,8 +91,9 @@ ColumnLayout {
         id: output
         objectName: "phantomOutputSelector"
         Layout.fillWidth: true
-        model: []
-        onActivated: if (root.visible && currentIndex >= 0) root.channelChoices = studio.channelOptions(currentIndex)
+        model: studio.devices()
+        Component.onCompleted: currentIndex = count > 0 ? Math.max(0, Math.min(count - 1, root.hardware.outputIndex || 0)) : -1
+        onActivated: if (root.active && currentIndex >= 0) { root.probedDeviceIndex = currentIndex; root.probeChannels(currentIndex) }
     }
     RowLayout {
         ComboBox { id: channels; model: root.channelChoices; Layout.fillWidth: true; displayText: count ? currentText + " ch" : "Unavailable" }

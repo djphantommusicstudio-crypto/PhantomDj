@@ -41,14 +41,19 @@ ScrollView {
         }
     }
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
-    Component.onCompleted: if (visible && appForeground) refreshView()
+    property bool workspaceActive: visible
+    readonly property bool isActive: workspaceActive && visible && appForeground
+    Component.onCompleted: Qt.callLater(function() { if (root && root.isActive) root.refreshView() })
     function refreshView() {
         root.diag = studio.diagnosticsMap()
         root.rec = studio.recorderStatus()
         refreshRecordings()
+        if (outputMatrix) outputMatrix.refreshDevices()
     }
-    onVisibleChanged: if (visible && appForeground) refreshView()
-    onAppForegroundChanged: if (appForeground && visible) refreshView()
+    onIsActiveChanged: {
+        if (isActive) refreshView()
+        else if (outputMatrix) outputMatrix.suspend()
+    }
 
     FileDialog {
         id: source
@@ -87,13 +92,13 @@ ScrollView {
         function onExportResult(message) {
             root.exporting=false
             result.text=message
-            if (root.visible && root.appForeground) root.refreshRecordings()
+            if (root.isActive) root.refreshRecordings()
         }
         function onRecordingExportReady(path) {
             // A long export can finish after leaving Diagnostics/the app.
             // Keep the durable private result and select it on re-entry; never
             // surprise the user with an Android picker from the background.
-            if (!root.visible || !root.appForeground) {
+            if (!root.isActive) {
                 root.deferredPrivateExport=path
                 root.exporting=false
                 result.text="Private recording retained. Select Save WAV copy to export."
@@ -108,7 +113,7 @@ ScrollView {
     }
 
     Timer {
-        interval: 250; running: root.visible && root.appForeground; repeat: true
+        interval: 250; running: root.isActive; repeat: true
         onTriggered: {
             root.diag = studio.diagnosticsMap()
             var wasRecording = root.rec.active
@@ -122,7 +127,7 @@ ScrollView {
         x: 12; y: 12; spacing: 12
 
         Label { text: "AUDIO ENGINE DIAGNOSTICS & MULTITRACK RECORDING"; color: root.tok("accent", "#9B6DFF"); font.bold: true; font.pixelSize: 18; Layout.fillWidth: true; wrapMode: Text.Wrap }
-        OutputMatrix { Layout.fillWidth: true; theme: root.theme }
+        OutputMatrix { id: outputMatrix; Layout.fillWidth: true; theme: root.theme; active: root.isActive }
         Rectangle {
             Layout.fillWidth: true
             color: root.tok("surface", "#12141E"); radius: 10; border.color: root.tok("border", "#272C40")

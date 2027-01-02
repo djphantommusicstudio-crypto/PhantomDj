@@ -140,6 +140,7 @@ Drawer {
     Drawer {
         id: history
         objectName: "phantomLibraryHistoryDrawer"
+        parent: Overlay.overlay
         y: drawer.y
         width: drawer.width
         height: drawer.height
