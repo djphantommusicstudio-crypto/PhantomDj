@@ -1815,6 +1815,19 @@ private slots:
     QVERIFY(live->property("desktopWorkstation").toBool());
     // Calm beat-scaled workstation motion is independent of instantaneous
     // playback rate; the real transport frames determine movement.
+    QVariant spanResult;
+    auto viewSpan=[&](double bpm,double speed,bool beatScale) {
+      const QVariantMap transport{{"rate",48000.},{"bpm",bpm},{"speed",speed}};
+      return QMetaObject::invokeMethod(live,"waveSourceSpan",Q_RETURN_ARG(QVariant,spanResult),
+        Q_ARG(QVariant,QVariant(transport)),Q_ARG(QVariant,QVariant(beatScale)));
+    };
+    QVERIFY(viewSpan(100.,1.2,true)); const double span100=spanResult.toDouble();
+    QVERIFY(viewSpan(120.,1.,true)); const double span120=spanResult.toDouble();
+    // The same effective BPM must move the two beat-scaled lanes equally fast.
+    QVERIFY(std::abs(1.2/span100 - 1./span120)<1.e-10);
+    QVERIFY(viewSpan(100.,.8,true)); QCOMPARE(spanResult.toDouble(),span100);
+    QVERIFY(viewSpan(0.,1.4,true)); QCOMPARE(spanResult.toDouble(),16.*48000./live->property("zoom").toDouble());
+    QVERIFY(viewSpan(100.,1.2,false)); QCOMPARE(spanResult.toDouble(),10.*48000.*1.2/live->property("zoom").toDouble());
     const double bpmA = studio.deckTransportState(0).value("bpm").toDouble();
     QVERIFY(bpmA > 0);
     QTRY_VERIFY_WITH_TIMEOUT(std::abs(scope->property("sourceSpan").toDouble() - 32.0*48000.0*60.0/bpmA/live->property("zoom").toDouble()) < 1.0, 1000);
