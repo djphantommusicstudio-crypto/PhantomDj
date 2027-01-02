@@ -157,7 +157,7 @@ private:
                             uint64_t timestampMs,bool ignoreSavedVestax,MidiControlEvent& event);
   struct Sx3State {
     std::array<int,6> msb{{-1,-1,-1,-1,-1,-1}};
-    bool touched{};
+    bool touched{}, vinylMode{true}, vinylButtonDown{};
     uint64_t lastMotion{}, interval{8};
   };
   std::array<Sx3State,4> sx3_{};

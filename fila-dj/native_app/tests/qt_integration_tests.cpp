@@ -3219,6 +3219,12 @@ private slots:
       QTRY_VERIFY_WITH_TIMEOUT(studio.state(d).value("scratching").toBool(),1000);
       studio.disconnectMidi();
       QTRY_VERIFY_WITH_TIMEOUT(!studio.state(d).value("scratching").toBool(),1000);
+      // Holding CUE across a physical layer change must release ownership,
+      // even if no top-platter touch was made on that layer.
+      studio.injectMidiMessage(0x90+d,0x0c,127,sx3);
+      QTRY_VERIFY_WITH_TIMEOUT(studio.midiVciCueTokens_[d]!=0,1000);
+      studio.injectMidiMessage(0x90+(d^2),0x72,127,sx3);
+      QTRY_COMPARE_WITH_TIMEOUT(studio.midiVciCueTokens_[d],quint32(0),1000);
     }
     QCOMPARE(studio.exportMidiProfile(),preservedVestax);
     studio.clearMidiMappings();

@@ -1358,6 +1358,14 @@ void testPioneerDdjSx3NativeInput() {
   send(0xb6,0x1f,127);send(0xb6,0x3f,127);assert(ev.back().target=="mixer.crossfader"&&ev.back().normalizedValue==1.f);
   send(0x90,0x36,127);send(0x92,0x72,127);assert(ev.back().target=="deckA.vciTouch"&&!ev.back().pressed);
   send(0x91,0x36,127);send(0xb1,0x23,65);assert(ev.back().target=="deckB.vciTouch"&&!ev.back().pressed);
+  const auto off=ev.size();send(0x91,0x36,127);assert(ev.size()==off); // vinyl-off touch doesn't freeze playback
+  send(0xb1,0x23,65);assert(ev.back().target=="deckB.vciNudge");
+  send(0x91,0x17,127);send(0x81,0x17,0);send(0x91,0x36,127);
+  assert(ev.back().target=="deckB.vciTouch"&&ev.back().pressed);
+  send(0x91,0x17,127);assert(ev.back().target=="deckB.vciTouch"&&!ev.back().pressed);
+  send(0x81,0x17,0);
+  send(0x93,0x0c,127);send(0x91,0x72,127);
+  assert(ev.back().target=="deckD.vciTouch"&&!ev.back().pressed); // releases previous-layer CUE
   const auto before=ev.size();
   midi.processIncomingMessage(0x90,0x0b,127,"DDJ-SX2");assert(ev.size()==before);
   midi.resetVestaxJogInput();send(0xb0,0x20,64);assert(ev.size()==before);

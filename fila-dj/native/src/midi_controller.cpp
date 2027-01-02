@@ -900,12 +900,27 @@ bool MidiControllerManager::decodePioneerSx3ControlsLocked(uint8_t status,uint8_
       return fader(d.msb[i],high[i],prefix(channel)+targets[i],(i==0||i==5)?MidiControlType::Fader:MidiControlType::Knob);
   }
   const bool jogOverride=overridden(0xb0|channel,0x22)||overridden(0xb0|channel,0x23)||
-      overridden(0xb0|channel,0x21)||overridden(0x90|channel,0x36)||overridden(0x90|channel,0x67);
+      overridden(0xb0|channel,0x21)||overridden(0x90|channel,0x36)||overridden(0x90|channel,0x67)||overridden(0x90|channel,0x17);
+  // SHIFT + SLIP is the SX3 vinyl mode toggle (official hardware diagram).
+  // It is independent of a held touch and never starts a scratch implicitly.
+  if(note&&data1==0x17) {
+    if(jogOverride)return false;
+    const bool toggle=pressed&&!d.vinylButtonDown;
+    d.vinylButtonDown=pressed;
+    if(toggle) {
+      d.vinylMode=!d.vinylMode;
+      if(!d.vinylMode&&d.touched) {
+        d.touched=false;d.lastMotion=0;
+        event.target=prefix(channel)+"vciTouch";event.type=MidiControlType::Button;event.pressed=false;
+      }
+    }
+    return true;
+  }
   if(note&&(data1==0x36||data1==0x67)) {
     if(jogOverride)return false;
     // SHIFT touch is not scratch initiation; accept its release if the
     // DJ pressed SHIFT while holding the platter.
-    if(data1==0x67&&pressed)return true;
+    if(pressed&&(data1==0x67||!d.vinylMode))return true;
     if(d.touched==pressed)return true;
     d.touched=pressed;d.lastMotion=0;d.interval=8;
     emitNote(channel,"vciTouch");return true;
@@ -915,6 +930,8 @@ bool MidiControllerManager::decodePioneerSx3ControlsLocked(uint8_t status,uint8_
     const int delta=int(data2)-64;
     if(!delta)return true;
     // Vinyl-off movement must not retain a previous vinyl touch hold.
+    if(data1==0x23)d.vinylMode=false;
+    else if(data1==0x22)d.vinylMode=true;
     if(data1==0x23&&d.touched) {
       d.touched=false;d.lastMotion=0;
       event.target=prefix(channel)+"vciTouch";event.type=MidiControlType::Button;event.pressed=false;
@@ -934,7 +951,9 @@ bool MidiControllerManager::decodePioneerSx3ControlsLocked(uint8_t status,uint8_
   if(note&&data1==0x72) {
     if(overridden(0x90|channel,data1))return false;
     const int other=channel^2;
-    if(pressed&&sx3_[other].touched) {
+    // A deck-layer change also ends a held transport CUE or nudge on
+    // the previous layer, even when the platter was never touched.
+    if(pressed) {
       sx3_[other].touched=false;sx3_[other].lastMotion=0;
       event.target=prefix(other)+"vciTouch";event.type=MidiControlType::Button;event.pressed=false;
     }
