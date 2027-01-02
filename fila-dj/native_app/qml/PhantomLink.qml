@@ -32,6 +32,11 @@ ScrollView {
         modal: true
         title: "Restore access?"
         standardButtons: Dialog.Ok | Dialog.Cancel
+        background: Rectangle {
+            radius: 10
+            color: root.tok("surface", "#12141E")
+            border.color: root.tok("borderStrong", "#3D4561")
+        }
         // Reserve independent content geometry: a wrapped Label used directly
         // as the dialog's content item makes implicitHeight depend on the
         // layout that the same implicitHeight is trying to determine.
@@ -193,6 +198,7 @@ ScrollView {
 
     onVisibleChanged: {
         if (visible && appForeground) refreshAll()
+        else if (!visible && restoreAccessDialog && restoreAccessDialog.visible) restoreAccessDialog.close()
         syncAutoDiscovery()
     }
     onAppForegroundChanged: {

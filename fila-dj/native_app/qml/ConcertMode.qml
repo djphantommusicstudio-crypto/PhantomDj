@@ -12,16 +12,24 @@ ScrollView {
     property bool liveInput: false
     Dialog {
         id: confirmInput
+        objectName: "phantomConcertMicConfirmDialog"
         modal: true
-        anchors.centerIn: Overlay.overlay
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(360, Math.max(240, parent ? parent.width - 28 : 320))
         title: "Connect live microphone?"
         standardButtons: Dialog.Yes | Dialog.Cancel
-        Label { width: 260; wrapMode: Text.Wrap; text: "All active output pairs may carry this microphone. Lower speaker levels and point the microphone away from speakers first." }
+        background: Rectangle { radius: 10; color: root.tok("surface", "#12141E"); border.color: root.tok("warning", "#F59E0B") }
+        contentItem: ColumnLayout {
+            Label { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.tok("textPrimary", "#F1F3F7"); text: "All active output pairs may carry this microphone. Lower speaker levels and point the microphone away from speakers first." }
+        }
         onAccepted: root.liveInput = studio.enableMicrophone(true, input.currentIndex,true)
     }
     PluginEditor { id: editor; theme: root.theme }
     property var meters: ({})
     property string sceneFeedback: ""
+    property var presetList: []
+    property var builtInPluginList: []
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
     Timer {
         id: hwRefreshThrottle
@@ -33,8 +41,13 @@ ScrollView {
         root.liveInput = studio.micConnected()
         root.rackModel = studio.micRackSlots(root.activeMic)
         root.sceneList = studio.concertScenes()
+        if (!root.presetList || root.presetList.length === 0) root.presetList = studio.micPresets()
+        if (!root.builtInPluginList || root.builtInPluginList.length === 0) root.builtInPluginList = studio.builtInPlugins()
+        const m = studio.micMeters()
+        if (m.input !== undefined) root.meters = m
         root.refreshHardware()
     }
+    Component.onCompleted: if (visible && appForeground) refreshView()
     onVisibleChanged: {
         if (visible && appForeground) refreshView()
         else if (!visible) {
@@ -43,17 +56,26 @@ ScrollView {
             if (editor && editor.visible) editor.close()
         }
     }
-    onAppForegroundChanged: if (appForeground && visible) refreshView()
+    onAppForegroundChanged: {
+        if (appForeground && visible) refreshView()
+        else hwRefreshThrottle.stop()
+    }
+    onLiveInputChanged: {
+        if (visible && appForeground) {
+            const m = studio.micMeters()
+            if (m.input !== undefined) root.meters = m
+        }
+    }
     Timer {
-        interval: 80; running: root.visible && root.appForeground; repeat: true
+        interval: 80; running: root.visible && root.appForeground && root.liveInput; repeat: true
         onTriggered: {
             let m = studio.micMeters()
             if (m.input !== undefined) root.meters = m
         }
     }
-    property var rackModel: studio.micRackSlots(activeMic)
-    property var sceneList: studio.concertScenes()
-    property var hwCaps: studio.hardwareCapsMap()
+    property var rackModel: []
+    property var sceneList: []
+    property var hwCaps: ({outputDevice:"", outputChannels:0, inputDevice:"", hasBoothBus:false, hasStageBus:false})
     function refreshHardware() {
         root.hwCaps = studio.hardwareCapsMap()
         if (!root.liveInput && input) {
@@ -88,7 +110,7 @@ ScrollView {
                 anchors.fill: parent; anchors.margins: 12; spacing: 8
                 Label { text: "NATIVE MICROPHONE MIXER"; color: root.tok("accent", "#9B6DFF"); font.bold: true }
                 RowLayout {
-                    ComboBox { id: input; objectName: "phantomConcertInputSelector"; Layout.fillWidth: true; enabled: !root.liveInput; model: studio.inputDevices() }
+                    ComboBox { id: input; objectName: "phantomConcertInputSelector"; Layout.fillWidth: true; enabled: !root.liveInput; model: [] }
                     Button {
                         enabled: root.liveInput || input.count > 0
                         text: root.liveInput ? "Disconnect" : "Mic → Master"
@@ -120,7 +142,7 @@ ScrollView {
                     id: presetBox
                     enabled: !root.liveInput
                     Layout.fillWidth: true
-                    model: studio.micPresets()
+                    model: root.presetList
                     onActivated: {
                         if (editor.visible) editor.close()
                         if (currentText) studio.applyMicPreset(root.activeMic, currentText)
@@ -166,7 +188,7 @@ ScrollView {
                     ComboBox {
                         id: pluginPicker
                         Layout.fillWidth: true
-                        model: studio.builtInPlugins()
+                        model: root.builtInPluginList
                         textRole: "name"
                         valueRole: "id"
                     }
@@ -245,7 +267,7 @@ ScrollView {
                 }
                 GridLayout {
                     Layout.fillWidth: true
-                    columns: 4
+                    columns: root.width < 480 ? 2 : 4
                     columnSpacing: 4; rowSpacing: 4
                     Repeater {
                         model: ["Air Horn", "Sub Drop", "Siren", "Riser", "Scratch", "Clap", "Kick", "Hi-Hat"]

@@ -8,8 +8,8 @@ ScrollView {
     contentWidth: availableWidth
     property var theme: null
     function tok(name, fallback) { return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback }
-    property var diag: studio.diagnosticsMap()
-    property var rec: studio.recorderStatus()
+    property var diag: ({sampleRate:0, bufferSize:0, outputSampleRate:0, outputBufferFrames:0, outputBufferMs:0, lateRefills:0, maxRefillGapMicros:0, sinkUnderruns:0, estimatedLatencyMs:0, lastProcessMs:0, dspLoadPercent:0, peakProcessMs:0, callbackMisses:0, editConflicts:0, controlQueueRejected:0, inputStarved:0, inputDrops:0, indexPaused:false, decoderStalls:0, decoderErrors:0, underruns:0, overruns:0, clippingEvents:0, masterLufs:-96, masterTruePeak:0, activePlugins:0, safeMode:false})
+    property var rec: ({active:false, framesWritten:0, lastError:"", queuedFrames:0, droppedFrames:0, bytesWritten:0, folder:""})
     property bool exporting: false
     readonly property bool android: Qt.platform.os === "android"
     property var recordingChoices: []
@@ -41,7 +41,7 @@ ScrollView {
         }
     }
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
-    Component.onCompleted: refreshRecordings()
+    Component.onCompleted: if (visible && appForeground) refreshView()
     function refreshView() {
         root.diag = studio.diagnosticsMap()
         root.rec = studio.recorderStatus()

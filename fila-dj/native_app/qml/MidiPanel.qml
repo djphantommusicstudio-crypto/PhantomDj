@@ -13,9 +13,9 @@ Drawer {
 
     property var theme: null
     function tok(name, fallback) { return (midiDrawer.theme && midiDrawer.theme[name] !== undefined) ? midiDrawer.theme[name] : fallback }
-    property var statusData: studio.midiStatus()
-    property var mappingsData: studio.midiMappings()
-    property var monitorData: studio.midiMonitorLog()
+    property var statusData: ({})
+    property var mappingsData: []
+    property var monitorData: []
     property string profileFeedback: ""
 
     readonly property var learnPresets: [

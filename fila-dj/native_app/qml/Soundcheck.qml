@@ -9,9 +9,9 @@ ScrollView {
     property var theme: null
     function tok(name, fallback) { return (root.theme && root.theme[name] !== undefined) ? root.theme[name] : fallback }
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
-    property var scStatus: studio.soundcheckStatus()
-    property var hwCaps: studio.hardwareCapsMap()
-    property bool cueRouteAvailable: !!(hwCaps && (hwCaps.hasHeadphoneBus || hwCaps.splitCueRouted))
+    property var scStatus: ({testToneActive:false, testToneDb:-24, backgroundNoiseFloorDb:-96, feedbackRiskWarning:false, masterHeadroomDb:0, totalPluginLatencyMs:0, availableStorageMb:0, storageAdequate:true})
+    property var hwCaps: ({hasHeadphoneBus:false, splitCueRouted:false, hasBoothBus:false, hasStageBus:false})
+    property bool cueRouteAvailable: false
     property string venueFeedback: ""
 
     function refreshStatus() {
@@ -19,6 +19,7 @@ ScrollView {
         root.hwCaps = studio.hardwareCapsMap()
         root.cueRouteAvailable = !!(root.hwCaps && (root.hwCaps.hasHeadphoneBus || root.hwCaps.splitCueRouted))
     }
+    Component.onCompleted: if (visible && appForeground) refreshStatus()
     onVisibleChanged: if (visible && appForeground) refreshStatus()
     onAppForegroundChanged: if (visible && appForeground) refreshStatus()
     Timer {

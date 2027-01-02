@@ -32,11 +32,25 @@ Item {
         decks = nextD
         metas = nextM
     }
-    onVisibleChanged: if (visible && appForeground) refreshDecks()
-    onAppForegroundChanged: if (visible && appForeground) refreshDecks()
-    Component.onCompleted: refreshDecks()
+    readonly property bool anyActive: !!(decks[0] && (decks[0].playing || decks[0].waveProvisional || decks[0].bpmPending)) ||
+                                      !!(decks[1] && (decks[1].playing || decks[1].waveProvisional || decks[1].bpmPending))
+    onVisibleChanged: {
+        if (visible && appForeground) refreshDecks()
+        else stageRefreshThrottle.stop()
+    }
+    onAppForegroundChanged: {
+        if (visible && appForeground) refreshDecks()
+        else stageRefreshThrottle.stop()
+    }
+    Component.onCompleted: if (visible && appForeground) refreshDecks()
     Timer {
-        interval: 100
+        id: stageRefreshThrottle
+        interval: 60
+        repeat: false
+        onTriggered: if (root.visible && root.appForeground) root.refreshDecks()
+    }
+    Timer {
+        interval: root.anyActive ? 150 : 500
         running: root.visible && root.appForeground
         repeat: true
         onTriggered: root.refreshDecks()
@@ -44,7 +58,7 @@ Item {
     Connections {
         target: studio
         function onLoaded(deck) { if (root.visible && root.appForeground) root.refreshDecks() }
-        function onChanged() { if (root.visible && root.appForeground) root.refreshDecks() }
+        function onChanged() { if (root.visible && root.appForeground && !stageRefreshThrottle.running) stageRefreshThrottle.start() }
     }
 
     ColumnLayout {
