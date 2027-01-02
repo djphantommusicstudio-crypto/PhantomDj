@@ -5272,10 +5272,38 @@ private slots:
   void testIndependentReleaseReadinessAuditRegressions() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
+    auto writeWav = [](const QString& path, double seconds, double freqHz) -> bool {
+      const int rate = 48000;
+      const int frames = std::max(480, static_cast<int>(rate * seconds));
+      QFile f(path);
+      if (!f.open(QIODevice::WriteOnly)) return false;
+      const quint32 dataBytes = static_cast<quint32>(frames * 2 * sizeof(qint16));
+      const quint32 riffBytes = 36 + dataBytes;
+      QDataStream s(&f);
+      s.setByteOrder(QDataStream::LittleEndian);
+      s.writeRawData("RIFF", 4);
+      s << riffBytes;
+      s.writeRawData("WAVEfmt ", 8);
+      s << quint32(16) << quint16(1) << quint16(2) << quint32(rate)
+        << quint32(rate * 4) << quint16(4) << quint16(16);
+      s.writeRawData("data", 4);
+      s << dataBytes;
+      constexpr double kTwoPi = 6.28318530717958647692;
+      const double beatSamples = rate * 60.0 / 126.0;
+      for (int i = 0; i < frames; ++i) {
+        const double beatPhase = std::fmod(static_cast<double>(i), beatSamples) / rate;
+        const double kick = std::sin(kTwoPi * (55.0 + 115.0 * std::exp(-beatPhase * 36.0)) * beatPhase)
+                            * std::exp(-beatPhase * 16.0) * 0.78;
+        const double tone = std::sin(kTwoPi * freqHz * i / rate) * 0.16;
+        const auto pcm = static_cast<qint16>(std::clamp(kick + tone, -0.95, 0.95) * 28000.0);
+        s << pcm << pcm;
+      }
+      return f.flush();
+    };
     const QString trackA = dir.filePath(QStringLiteral("Audit_Kick_126.wav"));
     const QString trackB = dir.filePath(QStringLiteral("Audit_Bass_126.wav"));
-    QVERIFY(writeBeatTrack(trackA, 126.0, 8.0, 48000));
-    QVERIFY(writeBeatTrack(trackB, 126.0, 8.0, 48000));
+    QVERIFY(writeWav(trackA, 8.0, 220.0));
+    QVERIFY(writeWav(trackB, 8.0, 180.0));
 
     auto studioStorage = std::make_unique<djfila::StudioBackend>();
     auto& studio = *studioStorage;
