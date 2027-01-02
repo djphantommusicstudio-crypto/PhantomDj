@@ -113,6 +113,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "FFmpeg test fixture tool failed preflight." }
             if ($env:GITHUB_REF_NAME -eq "windows-workstation-layout") {
               $env:PHANTOM_DESKTOP_PREVIEW_DIR = Join-Path $env:GITHUB_WORKSPACE "fila-dj\dist"
+              # Qt offscreen uses a generic font database rather than the normal
+              # Windows platform plugin. Use the runner system fonts for review,
+              # without copying or redistributing them in the app package.
+              $env:QT_QPA_FONTDIR = Join-Path $env:WINDIR "Fonts"
             }
             pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\test-windows.ps1
             if ($LASTEXITCODE -ne 0) { throw "scripts\test-windows.ps1 exited with $LASTEXITCODE" }

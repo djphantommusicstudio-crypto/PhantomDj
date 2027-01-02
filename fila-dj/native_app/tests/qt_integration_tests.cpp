@@ -14,6 +14,8 @@
 #include "track_profile.hpp"
 #include <QQuickWindow>
 #include <QImage>
+#include <QFontDatabase>
+#include <QRawFont>
 #include <QTouchEvent>
 #include <QQuickItem>
 #include <QProcess>
@@ -65,6 +67,20 @@ class DjFilaQtIntegrationTests : public QObject {
 private slots:
   void initTestCase() {
     QQuickStyle::setStyle(QStringLiteral("Basic"));
+#ifdef Q_OS_WIN
+    if (!qEnvironmentVariableIsEmpty("PHANTOM_DESKTOP_PREVIEW_DIR")) {
+      // Offscreen screenshot verification must not silently accept tofu text.
+      const auto fontRoot=QDir(qEnvironmentVariable("WINDIR",QStringLiteral("C:/Windows"))).filePath("Fonts");
+      for (const auto name: {"segoeui.ttf","segoeuib.ttf","consola.ttf"}) {
+        const int id=QFontDatabase::addApplicationFont(QDir(fontRoot).filePath(QString::fromLatin1(name)));
+        QVERIFY2(id>=0,"Windows test font unavailable");
+      }
+      QGuiApplication::setFont(QFont(QStringLiteral("Segoe UI"),9));
+      const auto raw=QRawFont::fromFont(QGuiApplication::font());
+      QVERIFY2(raw.isValid() && raw.supportsCharacter(QChar('P')) &&
+          raw.supportsCharacter(QChar('1')),"Desktop review font cannot render Latin text");
+    }
+#endif
     QStandardPaths::setTestModeEnabled(true);
     QCoreApplication::setApplicationName("DjFilaTest-"+runId_);
   }
