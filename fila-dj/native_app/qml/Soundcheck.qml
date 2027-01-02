@@ -19,7 +19,7 @@ ScrollView {
         root.hwCaps = studio.hardwareCapsMap()
         root.cueRouteAvailable = !!(root.hwCaps && (root.hwCaps.hasHeadphoneBus || root.hwCaps.splitCueRouted))
     }
-    Component.onCompleted: if (visible && appForeground) refreshStatus()
+    Component.onCompleted: Qt.callLater(function() { if (root && root.visible && root.appForeground) root.refreshStatus() })
     onVisibleChanged: if (visible && appForeground) refreshStatus()
     onAppForegroundChanged: if (visible && appForeground) refreshStatus()
     Timer {

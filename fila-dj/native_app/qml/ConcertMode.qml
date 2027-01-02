@@ -47,7 +47,7 @@ ScrollView {
         if (m.input !== undefined) root.meters = m
         root.refreshHardware()
     }
-    Component.onCompleted: if (visible && appForeground) refreshView()
+    Component.onCompleted: Qt.callLater(function() { if (root && root.visible && root.appForeground) root.refreshView() })
     onVisibleChanged: {
         if (visible && appForeground) refreshView()
         else if (!visible) {

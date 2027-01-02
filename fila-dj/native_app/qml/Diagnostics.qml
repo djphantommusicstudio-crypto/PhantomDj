@@ -41,7 +41,7 @@ ScrollView {
         }
     }
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
-    Component.onCompleted: if (visible && appForeground) refreshView()
+    Component.onCompleted: Qt.callLater(function() { if (root && root.visible && root.appForeground) root.refreshView() })
     function refreshView() {
         root.diag = studio.diagnosticsMap()
         root.rec = studio.recorderStatus()

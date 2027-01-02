@@ -42,7 +42,7 @@ Item {
         if (visible && appForeground) refreshDecks()
         else stageRefreshThrottle.stop()
     }
-    Component.onCompleted: if (visible && appForeground) refreshDecks()
+    Component.onCompleted: Qt.callLater(function() { if (root && root.visible && root.appForeground) root.refreshDecks() })
     Timer {
         id: stageRefreshThrottle
         interval: 60
