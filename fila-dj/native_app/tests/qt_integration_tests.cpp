@@ -1832,7 +1832,11 @@ private slots:
     QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,p0);
     QTest::mouseMove(window,p1,40);
     QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,p1);
-    QTRY_VERIFY_WITH_TIMEOUT(tempoMoved.count()>0 && std::abs(studio.state(0).value("baseSpeed").toDouble()-beforeTempo)>.02,1500);
+    QVERIFY2(tempoMoved.count()>0,"Desktop tempo hit surface did not receive pointer input");
+    const double requestedRate=tempoSlider->property("localValue").toDouble();
+    QVERIFY2(std::abs(requestedRate-beforeTempo)>.02,"Pointer drag did not change requested rate");
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("baseSpeed").toDouble()-requestedRate)<.002,1500);
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(tempoSlider->property("shown").toDouble()-requestedRate)<.002,1500);
     studio.perform({{"id",0},{"op","tempo"},{"value",beforeTempo}});
     QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("baseSpeed").toDouble()-beforeTempo)<.002,1500);
 #endif

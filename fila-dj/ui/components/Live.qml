@@ -1273,19 +1273,98 @@ Rectangle {
                 Column {
                     anchors.fill: parent; spacing: 2
                     Text { width: parent.width; text: "TEMPO"; color: liveView.th.textMuted; font.bold: true; font.pixelSize: 9; horizontalAlignment: Text.AlignHCenter }
-                    Text { width: parent.width; text: (100*(Number(d.track.baseSpeed || d.track.speed || 1)-1)).toFixed(1)+"%"; color: d.ink; font.pixelSize: 10; horizontalAlignment: Text.AlignHCenter }
-                    Slider {
+                    Text { width: parent.width; text: (100*(deskTempo.shown-1)).toFixed(1)+"%"; color: d.ink; font.pixelSize: 10; horizontalAlignment: Text.AlignHCenter }
+                    // A dedicated vertical hit surface avoids style-dependent
+                    // Slider handle hit-testing and keeps the final rate visible
+                    // until the authoritative transport snapshot acknowledges it.
+                    Item {
                         id: deskTempo
                         objectName: "phantomDesktopTempo" + d.index
                         width: parent.width; height: Math.max(24,parent.height-32)
-                        orientation: Qt.Vertical; from: 0.5; to: 2.0; stepSize: .001
-                        enabled: d.track.count > 0 && !studio.controlsLocked
+                        enabled: d.track.count > 0 && !studio.controlsLocked &&
+                            liveView.appForeground && !liveView.coveredByOverlay
+                        activeFocusOnTab: enabled
+                        opacity: enabled ? 1 : .45
+                        Accessible.role: Accessible.Slider
                         Accessible.name: "Tempo Deck " + (d.index===0 ? "A" : "B")
+                        Accessible.description: ((shown-1)*100).toFixed(1) + " percent"
                         readonly property real engineValue: Number(d.track.baseSpeed || d.track.speed || 1)
-                        onEngineValueChanged: if (!pressed) value = engineValue
-                        onPressedChanged: if (!pressed) value = engineValue
-                        Component.onCompleted: value = engineValue
-                        onMoved: d.cmd("tempo",0,value)
+                        property real localValue: 1
+                        property real lastSent: -1
+                        property bool dragging: false
+                        property bool awaiting: false
+                        readonly property real shown: dragging || awaiting ? localValue : engineValue
+                        signal moved()
+                        function stage(y) {
+                            localValue = Math.round(Math.max(.5, Math.min(2, 2 - 1.5 * (y-rail.y)/rail.height))*1000)/1000
+                        }
+                        function flush() {
+                            if (!enabled || !visible || Math.abs(localValue-lastSent)<.0005) return
+                            lastSent=localValue
+                            d.cmd("tempo",0,localValue)
+                            moved()
+                        }
+                        function finish() {
+                            flush()
+                            awaiting=Math.abs(engineValue-localValue)>.001
+                            dragging=false
+                            if (awaiting) tempoAck.restart()
+                        }
+                        function cancel() {
+                            dragging=false; awaiting=false; lastSent=-1
+                            tempoAck.stop()
+                        }
+                        function nudge(delta) {
+                            if (!enabled || !visible) return
+                            localValue=Math.round(Math.max(.5,Math.min(2,shown+delta))*1000)/1000
+                            lastSent=-1; finish()
+                        }
+                        onEngineValueChanged: if (!dragging && awaiting && Math.abs(engineValue-localValue)<=.001) { awaiting=false; tempoAck.stop() }
+                        onEnabledChanged: if (!enabled) cancel()
+                        onVisibleChanged: if (!visible) cancel()
+                        Connections { target: liveView; function onMixerGestureEpochChanged() { deskTempo.cancel() } }
+                        Keys.onUpPressed: event => { deskTempo.nudge(.01); event.accepted=true }
+                        Keys.onDownPressed: event => { deskTempo.nudge(-.01); event.accepted=true }
+                        Timer { interval: 34; repeat: true; running: deskTempo.dragging; onTriggered: deskTempo.flush() }
+                        Timer { id: tempoAck; interval: 600; onTriggered: deskTempo.awaiting=false }
+                        Rectangle {
+                            id: rail
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            y: 8; width: 5; height: Math.max(1,parent.height-16)
+                            radius: 2; color: liveView.th.borderStrong
+                            Rectangle {
+                                width: 16; height: 2; radius: 1
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                y: parent.height*2/3-1; color: liveView.th.textSecondary
+                            }
+                            Rectangle {
+                                width: 24; height: 13; radius: 3
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                y: parent.height*(2-deskTempo.shown)/1.5-height/2
+                                color: liveView.th.surfaceRaised
+                                border.width: 2; border.color: d.ink
+                            }
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            preventStealing: true
+                            acceptedButtons: Qt.LeftButton
+                            onPressed: m => {
+                                deskTempo.forceActiveFocus()
+                                tempoAck.stop()
+                                deskTempo.lastSent=-1
+                                deskTempo.dragging=true
+                                deskTempo.stage(m.y)
+                                deskTempo.flush()
+                            }
+                            onPositionChanged: m => { if (pressed && deskTempo.dragging) deskTempo.stage(m.y) }
+                            onReleased: m => {
+                                if (!deskTempo.dragging) return
+                                deskTempo.stage(m.y)
+                                deskTempo.finish()
+                            }
+                            onCanceled: deskTempo.cancel()
+                        }
                     }
                 }
             }
