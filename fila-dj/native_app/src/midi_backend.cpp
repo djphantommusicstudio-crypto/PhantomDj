@@ -126,7 +126,7 @@ void StudioBackend::initMidi() {
     midi_.loadProfileFromFile(path.toStdString());
   }
 
-  for(int d=0;d<2;++d) {
+  for(int d=0;d<4;++d) {
     auto* idle=new QTimer(this);
     idle->setTimerType(Qt::PreciseTimer);idle->setSingleShot(true);idle->setInterval(45);
     midiVciScratchIdle_[d]=idle;
@@ -225,14 +225,26 @@ void StudioBackend::initMidi() {
   connect(devicePoll,&QTimer::timeout,this,[this] {
     const auto next=androidMidiState();
     if (next==midiAndroidState_) return;
-    const bool lostInput=midiAndroidState_.value("inputConnected").toBool() &&
-                         !next.value("inputConnected").toBool();
+    const bool wasConnected=midiAndroidState_.value("inputConnected").toBool();
+    const bool nowConnected=next.value("inputConnected").toBool();
+    const bool lostInput=wasConnected && !nowConnected;
     const bool lostPackets=next.value("droppedPackets").toULongLong()!=midiAndroidState_.value("droppedPackets").toULongLong();
     midiAndroidState_=next;
-    if (lostInput || lostPackets) releaseMidiJogs();
+    if (lostInput || lostPackets) {
+      releaseMidiJogs();
+      if (lostInput) midiAutoAttempted_=false;
+    }
+    if (!wasConnected && nowConnected) {
+      const QString devName=next.value("inputName").toString();
+      if (midi_.installRecognizedPresetIfEmpty(devName.toStdString())) {
+        midi_.saveProfileToFile(midiProfilePath().toStdString());
+      }
+    }
+    maybeAutoConnectKnownMidi();
     emit midiUpdated();
   });
   devicePoll->start(250);
+  maybeAutoConnectKnownMidi();
 
   // Java never holds a native pointer; queued opens are invalidated at shutdown.
   connect(this,&QObject::destroyed,[] {
@@ -242,15 +254,53 @@ void StudioBackend::initMidi() {
 }
 
 void StudioBackend::maybeAutoConnectKnownMidi() {
+  if (midiAutoSuppressed_) return;
 #ifdef Q_OS_WIN
-  if (midiAutoSuppressed_ || midi_.hasOpenInput()) return;
+  if (midi_.hasOpenInput()) return;
   const auto devices=midi_.inputDevices();
-  const int deviceId=MidiControllerManager::preferredVestaxVci300Input(devices);
+  const int deviceId=MidiControllerManager::preferredKnownControllerInput(devices);
   if(deviceId<0) { midiAutoAttempted_=false; return; }
+  std::string matchedName;
+  for (const auto& d : devices) {
+    if (d.isInput && d.id == deviceId) { matchedName = d.name; break; }
+  }
+  const std::string presetId = MidiControllerManager::detectPresetIdForDeviceName(matchedName);
   const auto profile=midi_.activeProfile();
-  if(!profile.mappings.empty() && profile.name!="Vestax VCI-300 - Basic") return;
+  if(!profile.mappings.empty()) {
+    bool matchesBuiltIn = false;
+    for (const auto& p : MidiControllerManager::builtInPresets()) {
+      if (p.id == presetId && p.name == profile.name) { matchesBuiltIn = true; break; }
+    }
+    if (!matchesBuiltIn) return;
+  }
   if(midiAutoAttempted_) return;
   midiAutoAttempted_=true;
+  connectMidiInput(deviceId);
+#elif defined(Q_OS_ANDROID)
+  if (midiAndroidState_.value("inputConnected").toBool() ||
+      midiAndroidState_.value("inputOpening").toBool()) return;
+  std::vector<MidiDeviceInfo> devices;
+  for (const auto& v : midiAndroidState_.value("inputs").toList()) {
+    const auto m = v.toMap();
+    devices.push_back({m.value("id", -1).toInt(), m.value("name").toString().toStdString(), true, m.value("connected").toBool()});
+  }
+  const int deviceId = MidiControllerManager::preferredKnownControllerInput(devices);
+  if (deviceId < 0) { midiAutoAttempted_ = false; return; }
+  std::string matchedName;
+  for (const auto& d : devices) {
+    if (d.id == deviceId) { matchedName = d.name; break; }
+  }
+  const std::string presetId = MidiControllerManager::detectPresetIdForDeviceName(matchedName);
+  const auto profile = midi_.activeProfile();
+  if (!profile.mappings.empty()) {
+    bool matchesBuiltIn = false;
+    for (const auto& p : MidiControllerManager::builtInPresets()) {
+      if (p.id == presetId && p.name == profile.name) { matchesBuiltIn = true; break; }
+    }
+    if (!matchesBuiltIn) return;
+  }
+  if (midiAutoAttempted_) return;
+  midiAutoAttempted_ = true;
   connectMidiInput(deviceId);
 #endif
 }
@@ -261,7 +311,7 @@ bool StudioBackend::midiVciLocalAllowed() const {
 }
 
 void StudioBackend::releaseMidiVciDeck(int deck) {
-  if(deck<0 || deck>=2)return;
+  if(deck<0 || deck>=4)return;
   if(midiVciScratchIdle_[deck])midiVciScratchIdle_[deck]->stop();
   if(midiVciScratchActive_[deck]) {
     midiVciScratchActive_[deck]=false;
@@ -358,6 +408,57 @@ void StudioBackend::handleMidiControl(const MidiControlEvent& ev) {
     return;
   }
 
+  // Universal 4-deck capacitive platter touch, top scratch, and outer-rim bend
+  // (used by Pioneer DDJ-SX3 / DDJ-FLX4 / DDJ-400 / SB3 / SR2 and custom Learn profiles).
+  if (action == QLatin1String("jogTouch") || action == QLatin1String("jogScratch") ||
+      action == QLatin1String("jogBend")) {
+    if (action == QLatin1String("jogTouch") && !ev.pressed) {
+      releaseMidiVciDeck(deck);
+      return;
+    }
+    if (!midiVciLocalAllowed()) {
+      releaseMidiVciDeck(deck);
+      return;
+    }
+    const auto d = deckSnapshot(deck);
+    if (action == QLatin1String("jogTouch")) {
+      if (midiVciScratchActive_[deck] || !d.frames() || d.scratching ||
+          d.transportCueDown || d.transportCueHeld || d.cuePreviewOnly) return;
+      releaseMidiVciDeck(deck);
+      midiVciScratchEpoch_[deck] = d.transportCueEpoch;
+      if (submitManualControl({AudioControlOp::ControllerScratch, deck, 0.0,
+                               double(d.transportCueEpoch), 0, 0, true, true})) {
+        midiVciScratchActive_[deck] = true;
+      }
+      return;
+    }
+    if (action == QLatin1String("jogScratch") && midiVciScratchActive_[deck]) {
+      if (d.transportCueEpoch != midiVciScratchEpoch_[deck]) {
+        releaseMidiVciDeck(deck);
+        return;
+      }
+      const double velocity = std::clamp(static_cast<double>(ev.relativeDelta) * 0.25, -4.0, 4.0);
+      if (submitManualControl({AudioControlOp::ControllerScratch, deck, velocity,
+                               double(midiVciScratchEpoch_[deck]), 0, 0, true})) {
+        midiVciScratchIdle_[deck]->start();
+      } else {
+        releaseMidiVciDeck(deck);
+      }
+      return;
+    }
+    // Rim bend (or platter turn while Vinyl/touch is not engaged)
+    if (midiVciScratchActive_[deck] || !d.frames() || !d.playing || d.scratching ||
+        d.reverse || d.halfSpeedBusy() || d.cuePreviewOnly || d.transportCueDown ||
+        d.transportCueHeld || d.backJumpPending) return;
+    const double bend = std::clamp(static_cast<double>(ev.relativeDelta) * 0.015, -0.08, 0.08);
+    if (std::abs(bend) < 1e-4) return;
+    midiVciNudgeEpoch_[deck] = d.transportCueEpoch;
+    if (submitManualControl({AudioControlOp::ControllerNudge, deck, bend, double(d.transportCueEpoch)})) {
+      midiVciNudgeActive_[deck] = true;
+    }
+    return;
+  }
+
   if (action == QLatin1String("play")) {
     if (ev.pressed) {
       const bool nowPlaying = !state(deck).value(QStringLiteral("playing")).toBool();
@@ -376,6 +477,49 @@ void StudioBackend::handleMidiControl(const MidiControlEvent& ev) {
     if (ev.pressed) {
       perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("match")}, {QStringLiteral("value"), 1}});
       midi_.sendLedFeedback(ev.target, state(deck).value(QStringLiteral("syncState")).toInt()>=2);
+    }
+    return;
+  }
+  if (action == QLatin1String("keyLock")) {
+    if (ev.pressed) {
+      const bool next = !state(deck).value(QStringLiteral("keyLock")).toBool();
+      perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("keyLock")}, {QStringLiteral("value"), next ? 1 : 0}});
+      midi_.sendLedFeedback(ev.target, state(deck).value(QStringLiteral("keyLock")).toBool());
+    }
+    return;
+  }
+  if (action == QLatin1String("pfl")) {
+    if (ev.pressed) {
+      const bool next = !state(deck).value(QStringLiteral("pfl")).toBool();
+      perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("pfl")}, {QStringLiteral("value"), next ? 1 : 0}});
+      midi_.sendLedFeedback(ev.target, state(deck).value(QStringLiteral("pfl")).toBool());
+    }
+    return;
+  }
+  if (action == QLatin1String("loopToggle")) {
+    if (ev.pressed) {
+      perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("loop")}, {QStringLiteral("k"), 4}});
+      midi_.sendLedFeedback(ev.target, deckSnapshot(deck).loopEnabled);
+    }
+    return;
+  }
+  if (action == QLatin1String("loopHalve") || action == QLatin1String("loopDouble")) {
+    if (ev.pressed && midiVciLocalAllowed()) {
+      const auto d = deckSnapshot(deck);
+      if (d.loopEnabled && d.loopEnd > d.loopStart + 64.0 && d.frames() > 0) {
+        const double factor = (action == QLatin1String("loopHalve")) ? 0.5 : 2.0;
+        const double len = std::clamp((d.loopEnd - d.loopStart) * factor, 256.0,
+                                      std::max(256.0, double(d.frames()) - d.loopStart));
+        const double nextEnd = std::min(double(d.frames()), d.loopStart + len);
+        if (nextEnd > d.loopStart + 64.0) {
+          auto updated = d;
+          updated.loopEnd = nextEnd;
+          if (submitManualControl({AudioControlOp::LoopSet, deck, updated.loopStart, updated.loopEnd, 0, 0, true})) {
+            saveCues(deck, &updated);
+            emit changed();
+          }
+        }
+      }
     }
     return;
   }
@@ -399,6 +543,10 @@ void StudioBackend::handleMidiControl(const MidiControlEvent& ev) {
   }
   if (action == QLatin1String("volume")) {
     perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("level")}, {QStringLiteral("k"), 2 + deck * 4}, {QStringLiteral("value"), v}});
+    return;
+  }
+  if (action == QLatin1String("trim")) {
+    perform({{QStringLiteral("id"), deck}, {QStringLiteral("op"), QStringLiteral("trim")}, {QStringLiteral("value"), v * 2.0}});
     return;
   }
   if (action == QLatin1String("eqLow")) {
@@ -472,15 +620,45 @@ QVariantMap StudioBackend::midiStatus() const {
   status["learnTarget"]=QString::fromStdString(midi_.learnTarget());
   status["mappingCount"]=static_cast<int>(prof.mappings.size());
   status["profileName"]=QString::fromStdString(prof.name);
+  status["profileVendor"]=QString::fromStdString(prof.vendor);
+  status["profileModel"]=QString::fromStdString(prof.model);
   return status;
+}
+
+QVariantList StudioBackend::midiPresets() const {
+  QVariantList out;
+  for (const auto& p : MidiControllerManager::builtInPresets()) {
+    out.append(QVariantMap{
+      {QStringLiteral("id"), QString::fromStdString(p.id)},
+      {QStringLiteral("name"), QString::fromStdString(p.name)},
+      {QStringLiteral("vendor"), QString::fromStdString(p.vendor)},
+      {QStringLiteral("model"), QString::fromStdString(p.model)},
+      {QStringLiteral("summary"), QString::fromStdString(p.summary)},
+      {QStringLiteral("decks"), p.decks}
+    });
+  }
+  return out;
+}
+
+bool StudioBackend::applyMidiPreset(const QString& presetId) {
+  releaseMidiJogs();
+  const bool ok = midi_.installBuiltInPreset(presetId.toStdString(), true);
+  if (ok) {
+    midi_.saveProfileToFile(midiProfilePath().toStdString());
+    emit midiUpdated();
+  }
+  return ok;
 }
 
 void StudioBackend::refreshMidiDevices() {
 #ifdef Q_OS_ANDROID
   const auto next=androidMidiState();
-  if (midiAndroidState_.value("inputConnected").toBool() && !next.value("inputConnected").toBool())
+  if (midiAndroidState_.value("inputConnected").toBool() && !next.value("inputConnected").toBool()) {
     releaseMidiJogs();
+    midiAutoAttempted_=false;
+  }
   midiAndroidState_=next;
+  maybeAutoConnectKnownMidi();
 #else
   const bool hadInput=midi_.hasOpenInput();
   midi_.refreshDevices();
@@ -492,6 +670,7 @@ void StudioBackend::refreshMidiDevices() {
 
 bool StudioBackend::connectMidiInput(int deviceId) {
 #ifdef Q_OS_ANDROID
+  midiAutoSuppressed_=false;
   releaseMidiJogs();
   const bool ok=QJniObject::callStaticMethod<jboolean>(kAndroidMidiBridge,"openInput","(I)Z",static_cast<jint>(deviceId));
   refreshMidiDevices();
@@ -502,7 +681,9 @@ bool StudioBackend::connectMidiInput(int deviceId) {
   const bool ok = midi_.openInputDevice(deviceId);
   if(ok) {
     for(const auto& d:midi_.inputDevices()) if(d.connected) {
-      midi_.installVestaxVci300BasicIfEmpty(d.name);
+      if (midi_.installRecognizedPresetIfEmpty(d.name)) {
+        midi_.saveProfileToFile(midiProfilePath().toStdString());
+      }
       break;
     }
   } else if(!midi_.inputError().empty()) emit problem(QString::fromStdString(midi_.inputError()));
@@ -532,7 +713,7 @@ bool StudioBackend::connectMidiOutput(int deviceId) {
 
 void StudioBackend::releaseMidiJogs() {
   midi_.resetVestaxJogInput();
-  for(int d=0;d<2;++d)releaseMidiVciDeck(d);
+  for(int d=0;d<4;++d)releaseMidiVciDeck(d);
   for (int d=0;d<4;++d) {
     ++midiJogGeneration_[d];
     if (!midiJogActive_[d]) continue;
@@ -547,11 +728,11 @@ void StudioBackend::releaseMidiJogs() {
 }
 
 void StudioBackend::disconnectMidi() {
+  midiAutoSuppressed_=true;
 #ifdef Q_OS_ANDROID
   QJniObject::callStaticMethod<void>(kAndroidMidiBridge,"closePorts","()V");
   midiAndroidState_=androidMidiState();
 #else
-  midiAutoSuppressed_=true;
   midi_.closeAllDevices();
 #endif
   releaseMidiJogs();
@@ -577,10 +758,22 @@ QVariantList StudioBackend::midiMappings() const {
       {QStringLiteral("target"), QString::fromStdString(m.target)},
       {QStringLiteral("type"), QString::fromLatin1(MidiControllerManager::controlTypeName(m.type))},
       {QStringLiteral("invert"), m.invert},
+      {QStringLiteral("highRes14Bit"), m.highRes14Bit},
+      {QStringLiteral("jogEncoding"), QString::fromLatin1(MidiControllerManager::jogEncodingName(m.jogEncoding))},
       {QStringLiteral("sensitivity"), static_cast<double>(m.sensitivity)}
     });
   }
   return out;
+}
+
+bool StudioBackend::setMidiMappingInvert(const QString& midiKey, bool invert) {
+  releaseMidiJogs();
+  const bool updated = midi_.setMappingInvert(midiKey.toStdString(), invert);
+  if (updated) {
+    midi_.saveProfileToFile(midiProfilePath().toStdString());
+    emit midiUpdated();
+  }
+  return updated;
 }
 
 bool StudioBackend::removeMidiMapping(const QString& midiKey) {

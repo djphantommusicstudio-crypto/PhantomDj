@@ -336,6 +336,8 @@ public:
 
   // ---- Native MIDI Controller & MIDI Learn API ----
   Q_INVOKABLE QVariantMap midiStatus() const;
+  Q_INVOKABLE QVariantList midiPresets() const;
+  Q_INVOKABLE bool applyMidiPreset(const QString& presetId);
   Q_INVOKABLE void refreshMidiDevices();
   Q_INVOKABLE bool connectMidiInput(int deviceId);
   Q_INVOKABLE bool connectMidiOutput(int deviceId);
@@ -343,6 +345,7 @@ public:
   Q_INVOKABLE void startMidiLearn(const QString& target, const QString& type = QStringLiteral("knob"));
   Q_INVOKABLE void cancelMidiLearn();
   Q_INVOKABLE QVariantList midiMappings() const;
+  Q_INVOKABLE bool setMidiMappingInvert(const QString& midiKey, bool invert);
   Q_INVOKABLE bool removeMidiMapping(const QString& midiKey);
   Q_INVOKABLE void clearMidiMappings();
   Q_INVOKABLE QString exportMidiProfile() const;
@@ -434,11 +437,11 @@ private:
   bool midiAutoAttempted_{false};
   std::array<std::uint64_t,4> midiJogGeneration_{};
   std::array<bool,4> midiJogActive_{};
-  // Native VCI-300 top-touch gesture and rim nudge are separate from Learn's
-  // generic timed relative jog. Timers are owned by the Qt backend.
-  std::array<QTimer*,2> midiVciScratchIdle_{};
-  std::array<quint32,2> midiVciScratchEpoch_{}, midiVciNudgeEpoch_{};
-  std::array<bool,2> midiVciScratchActive_{}, midiVciNudgeActive_{};
+  // Native top-touch gesture and rim nudge (shared by VCI-300 and universal
+  // 4-deck capacitive platters such as Pioneer DDJ-SX3/FLX4). Timers owned by Qt backend.
+  std::array<QTimer*,4> midiVciScratchIdle_{};
+  std::array<quint32,4> midiVciScratchEpoch_{}, midiVciNudgeEpoch_{};
+  std::array<bool,4> midiVciScratchActive_{}, midiVciNudgeActive_{};
   bool midiVciLocalAllowed() const;
   void releaseMidiVciDeck(int deck);
 #ifdef Q_OS_ANDROID

@@ -18,6 +18,12 @@ enum class MidiControlType : uint8_t {
   Pad = 4
 };
 
+enum class MidiJogEncoding : uint8_t {
+  Auto = 0,           // Handles both 64-centered offset binary (Pioneer/Denon/Numark) and 7-bit two's complement (Traktor/Reloop)
+  OffsetBinary64 = 1, // 65=+1, 63=-1
+  TwosComplement = 2  // 1=+1, 127=-1
+};
+
 struct MidiDeviceInfo {
   int id{-1};
   std::string name;
@@ -42,6 +48,17 @@ struct MidiMappingEntry {
   float sensitivity{1.0f}; // Used for relative JogWheel / encoder scaling
   uint8_t ledOnVelocity{127};
   uint8_t ledOffVelocity{0};
+  bool highRes14Bit{false}; // When true on CC 0..31, pairs with CC (data1 + 32) LSB for 14-bit precision
+  MidiJogEncoding jogEncoding{MidiJogEncoding::Auto};
+};
+
+struct MidiPresetInfo {
+  std::string id;
+  std::string name;
+  std::string vendor;
+  std::string model;
+  std::string summary;
+  int decks{2};
 };
 
 struct MidiControlEvent {
@@ -64,6 +81,7 @@ struct MidiProfile {
 
 // Modular, cross-platform C++20 MIDI controller manager.
 // Uses native Windows Multimedia MIDI API (winmm: midiInOpen / midiOutOpen) on WIN32,
+// Android MidiManager via PlatformSendCallback/JNI bridge on Android,
 // and exposes deterministic message injection for headless/Linux/automated testing.
 class MidiControllerManager {
 public:
@@ -82,6 +100,8 @@ public:
   static bool parseMidiKey(const std::string& key, uint8_t& statusOut, uint8_t& data1Out);
   static const char* controlTypeName(MidiControlType t) noexcept;
   static MidiControlType parseControlType(const std::string& s) noexcept;
+  static const char* jogEncodingName(MidiJogEncoding e) noexcept;
+  static MidiJogEncoding parseJogEncoding(const std::string& s) noexcept;
 
   // Hardware discovery & connection (Windows winmm on WIN32; safe no-op enumeration elsewhere)
   void refreshDevices();
@@ -100,6 +120,13 @@ public:
   std::uint64_t receivedInputPackets() const noexcept;
   std::uint64_t droppedInputPackets() const noexcept;
   std::string inputError() const;
+
+  // Built-in controller presets & hardware recognition (Windows + Android).
+  static std::vector<MidiPresetInfo> builtInPresets();
+  static std::string detectPresetIdForDeviceName(const std::string& name);
+  static int preferredKnownControllerInput(const std::vector<MidiDeviceInfo>& devices);
+  bool installBuiltInPreset(const std::string& presetId, bool replaceExisting = true);
+  bool installRecognizedPresetIfEmpty(const std::string& deviceName);
 
   // Only the documented, identified hardware gets a factory profile.
   static bool isVestaxVci300DeviceName(const std::string& name);
@@ -122,6 +149,7 @@ public:
 
   // Mapping management
   void addOrUpdateMapping(const MidiMappingEntry& entry);
+  bool setMappingInvert(const std::string& midiKey, bool invert);
   bool removeMapping(const std::string& midiKey);
   void clearMappings();
   std::vector<MidiMappingEntry> mappings() const;
@@ -151,13 +179,33 @@ private:
   void appendMonitorLocked(const MidiMessage& msg);
   bool decodeVestaxControlsLocked(uint8_t status,uint8_t data1,uint8_t data2,
                              uint64_t timestampMs,MidiControlEvent& event);
+  bool installBuiltInPresetLocked(const std::string& presetId, bool replaceExisting);
   struct VestaxJogState {
     int high{-1}, position{-1}, pitchHigh{-1};
     uint64_t highTime{}, positionTime{}, pitchHighTime{};
     bool scratchMode{true}, touched{}, scratchButtonDown{};
   };
+  struct Cc14State {
+    int msb{-1};
+    int lsb{0};
+    uint64_t msbTime{0};
+    uint64_t lastLsbTime{0};
+    bool seenLsb{false};
+  };
+  struct Learn14BitHint {
+    std::string midiKey;
+    uint8_t status{0};
+    uint8_t msbCc{0};
+    uint64_t timestampMs{0};
+  };
   std::array<VestaxJogState,2> vestaxJogs_{};
-  void resetVestaxJogLocked() noexcept { vestaxJogs_={}; }
+  std::unordered_map<uint16_t, Cc14State> cc14State_;
+  std::unordered_map<uint16_t, uint64_t> recentMsbTime_;
+  Learn14BitHint lastLearned14Bit_;
+  void resetVestaxJogLocked() noexcept {
+    vestaxJogs_ = {};
+    cc14State_.clear();
+  }
 
   mutable std::mutex mu_;
   std::vector<MidiDeviceInfo> inputs_;

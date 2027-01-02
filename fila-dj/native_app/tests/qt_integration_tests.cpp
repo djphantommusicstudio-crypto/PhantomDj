@@ -4754,6 +4754,96 @@ private slots:
     QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings in release-readiness UI audit");
   }
 
+  void testUniversalMidiControllerAndDdjSx3() {
+    auto studioStorage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *studioStorage;
+    struct MidiCleanup {
+      djfila::StudioBackend& s;
+      ~MidiCleanup() { s.clearMidiMappings(); }
+    } cleanup{studio};
+
+    QVERIFY(studio.loadDemoTracks());
+    std::vector<float> deckBuf(48000 * 6, 0.2f);
+    studio.audioEngine().loadDeckBuffer(2, deckBuf, deckBuf, 124.0f);
+    studio.audioEngine().loadDeckBuffer(3, deckBuf, deckBuf, 124.0f);
+
+    // 1. Built-in preset list includes Pioneer DDJ-SX3, Pioneer DDJ 2-deck, Vestax VCI-300, and Default.
+    const QVariantList presets = studio.midiPresets();
+    QVERIFY(presets.size() >= 4);
+    QVERIFY(studio.applyMidiPreset(QStringLiteral("pioneer-ddj-sx3")));
+    QVERIFY(studio.midiStatus().value(QStringLiteral("profileName")).toString().contains(QStringLiteral("DDJ-SX3")));
+    QVERIFY(studio.midiMappings().size() > 70);
+
+    // 2. DDJ-SX3 14-bit pitch fader on Deck A, Play on Deck C, Key Lock on Deck A, 14-bit crossfader.
+    studio.injectMidiMessage(0xB0, 0x00, 96, QStringLiteral("Pioneer DJ DDJ-SX3"));
+    studio.injectMidiMessage(0xB0, 0x20, 0, QStringLiteral("Pioneer DJ DDJ-SX3"));
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value(QStringLiteral("speed")).toDouble() > 1.03, 2000);
+
+    studio.injectMidiMessage(0x92, 0x0B, 127, QStringLiteral("Pioneer DJ DDJ-SX3"));
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(2).value(QStringLiteral("playing")).toBool(), 2000);
+
+    studio.injectMidiMessage(0x90, 0x1A, 127, QStringLiteral("Pioneer DJ DDJ-SX3"));
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value(QStringLiteral("keyLock")).toBool(), 2000);
+
+    studio.injectMidiMessage(0xB6, 0x1F, 0, QStringLiteral("Pioneer DJ DDJ-SX3"));
+    studio.injectMidiMessage(0xB6, 0x3F, 0, QStringLiteral("Pioneer DJ DDJ-SX3"));
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.value(0)) < 0.02, 2000);
+
+    // 3. Invert crossfader via StudioBackend API -> 0 now maps to 1.0, and survives JSON export/import.
+    QVERIFY(studio.setMidiMappingInvert(QStringLiteral("b6:7:31"), true));
+    studio.injectMidiMessage(0xB6, 0x1F, 0, QStringLiteral("Pioneer DJ DDJ-SX3"));
+    studio.injectMidiMessage(0xB6, 0x3F, 0, QStringLiteral("Pioneer DJ DDJ-SX3"));
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.value(0) - 1.0) < 0.02, 2000);
+    const QString exported = studio.exportMidiProfile();
+    QVERIFY(exported.contains(QStringLiteral("\"highRes14Bit\":true")));
+
+    // 4. DDJ-SX3 capacitive platter touch -> scratch -> release keeps playback continuous.
+    studio.perform({{QStringLiteral("id"), 0}, {QStringLiteral("op"), QStringLiteral("play")}, {QStringLiteral("value"), 1}});
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value(QStringLiteral("playing")).toBool(), 1500);
+    studio.injectMidiMessage(0x90, 0x36, 127, QStringLiteral("Pioneer DJ DDJ-SX3"));
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value(QStringLiteral("scratching")).toBool(), 1500);
+    studio.injectMidiMessage(0xB0, 0x22, 68, QStringLiteral("Pioneer DJ DDJ-SX3"));
+    QTest::qWait(20);
+    studio.injectMidiMessage(0x90, 0x36, 0, QStringLiteral("Pioneer DJ DDJ-SX3"));
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0).value(QStringLiteral("scratching")).toBool(), 1500);
+    QVERIFY(studio.state(0).value(QStringLiteral("playing")).toBool());
+
+    // 5. MidiPanel.qml renders cleanly with preset selector and 4-deck Learn scope without QML warnings.
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+      warnings.append(w);
+    });
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "AppRoot.qml failed to load in universal MIDI test");
+    auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+    window->setProperty("splashVisible", false);
+    window->resize(1200, 760);
+    window->show();
+
+    auto* midiDrawer = window->findChild<QObject*>(QStringLiteral("phantomMidiDrawer"));
+    QVERIFY(midiDrawer);
+    QVERIFY(QMetaObject::invokeMethod(midiDrawer, "open"));
+    QTRY_VERIFY_WITH_TIMEOUT(midiDrawer->property("opened").toBool(), 1500);
+    QVERIFY(window->findChild<QObject*>(QStringLiteral("phantomMidiPresetBox")) != nullptr);
+    QVERIFY(window->findChild<QObject*>(QStringLiteral("phantomMidiApplyPresetBtn")) != nullptr);
+    QVERIFY(window->findChild<QObject*>(QStringLiteral("phantomMidiScopeBox")) != nullptr);
+    QVERIFY(window->findChild<QObject*>(QStringLiteral("phantomMidiTargetBox")) != nullptr);
+
+    QVERIFY(studio.applyMidiPreset(QStringLiteral("pioneer-ddj-2deck")));
+    auto* summary = window->findChild<QObject*>(QStringLiteral("phantomMidiProfileSummary"));
+    QVERIFY(summary);
+    QTRY_VERIFY_WITH_TIMEOUT(summary->property("text").toString().contains(QStringLiteral("FLX4")), 1500);
+
+    if (!warnings.isEmpty()) {
+      for (const auto& w : warnings) qWarning() << "Universal MIDI QML warning:" << w.toString();
+    }
+    QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings in universal MIDI drawer");
+  }
+
 };
 
 QTEST_MAIN(DjFilaQtIntegrationTests)

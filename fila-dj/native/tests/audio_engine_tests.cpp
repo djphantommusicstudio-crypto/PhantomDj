@@ -1274,6 +1274,70 @@ void testMidiControllerAndLearn() {
   assert(custom.mappings().size()==1 && custom.mappings().front().target=="mixer.master");
   std::cout << "[VCI-300] recognized factory layout, input-only mapping and custom preservation passed\n";
 
+  // Universal controller support: Pioneer DDJ-SX3 4-deck, DDJ 2-deck, Auto 14-bit Learn,
+  // Auto jog wheel decoding (offset-64 + two's complement), invert, and JSON portability.
+  assert(MidiControllerManager::builtInPresets().size() >= 4);
+  assert(MidiControllerManager::detectPresetIdForDeviceName("Pioneer DJ DDJ-SX3") == "pioneer-ddj-sx3");
+  assert(MidiControllerManager::detectPresetIdForDeviceName("DDJ-FLX4") == "pioneer-ddj-2deck");
+  assert(MidiControllerManager::detectPresetIdForDeviceName("VCI 300 DJ Controller") == "vestax-vci-300");
+  assert(MidiControllerManager::detectPresetIdForDeviceName("Unknown Generic Pad").empty());
+  assert(MidiControllerManager::preferredKnownControllerInput({{3, "Pioneer DJ DDJ-SX3", true, false}}) == 3);
+  assert(MidiControllerManager::preferredKnownControllerInput({{3, "DDJ-SX3", true, false}, {4, "DDJ-FLX4", true, false}}) == -1);
+
+  MidiControllerManager sx3;
+  assert(sx3.installRecognizedPresetIfEmpty("Pioneer DJ DDJ-SX3"));
+  assert(sx3.activeProfile().model == "DDJ-SX3");
+  std::vector<MidiControlEvent> sx3Events;
+  sx3.setControlCallback([&](const MidiControlEvent& e) { sx3Events.push_back(e); });
+  // 14-bit Deck A tempo: MSB=64, LSB=64 -> (8192 + 64) / 16383.0f
+  sx3.processIncomingMessage(0xB0, 0x00, 64, "Pioneer DJ DDJ-SX3", 100);
+  sx3.processIncomingMessage(0xB0, 0x20, 64, "Pioneer DJ DDJ-SX3", 101);
+  assert(!sx3Events.empty() && sx3Events.back().target == "deckA.tempo");
+  assert(std::abs(sx3Events.back().normalizedValue - (8256.0f / 16383.0f)) < 1e-4f);
+  // Deck C rim bend (offset-64: 61 = -3) and Deck D Pad 8
+  sx3.processIncomingMessage(0xB2, 0x21, 61, "Pioneer DJ DDJ-SX3", 110);
+  assert(sx3Events.back().target == "deckC.jogBend" && std::abs(sx3Events.back().relativeDelta - (-3.0f)) < 1e-4f);
+  sx3.processIncomingMessage(0x9D, 0x07, 127, "Pioneer DJ DDJ-SX3", 120);
+  assert(sx3Events.back().target == "deckD.pad8" && sx3Events.back().pressed);
+  // Crossfader invert & JSON cross-platform round-trip
+  assert(sx3.setMappingInvert("b6:7:31", true));
+  const std::string sx3Json = sx3.exportProfileJson();
+  MidiControllerManager sx3Restored;
+  assert(sx3Restored.importProfileJson(sx3Json) == static_cast<int>(sx3.mappings().size()));
+  std::vector<MidiControlEvent> sx3RestoredEvents;
+  sx3Restored.setControlCallback([&](const MidiControlEvent& e) { sx3RestoredEvents.push_back(e); });
+  sx3Restored.processIncomingMessage(0xB6, 0x1F, 0, "Android-OTG-MIDI", 200);
+  sx3Restored.processIncomingMessage(0xB6, 0x3F, 0, "Android-OTG-MIDI", 201);
+  assert(!sx3RestoredEvents.empty() && sx3RestoredEvents.back().target == "mixer.crossfader");
+  assert(std::abs(sx3RestoredEvents.back().normalizedValue - 1.0f) < 1e-4f);
+
+  // Universal Auto 14-bit MIDI Learn + Auto jog wheel (both offset-64 and two's complement)
+  MidiControllerManager anyCtrl;
+  std::vector<MidiControlEvent> anyEvents;
+  anyCtrl.setControlCallback([&](const MidiControlEvent& e) { anyEvents.push_back(e); });
+  anyCtrl.startLearn("deckA.tempo", MidiControlType::Fader);
+  anyCtrl.processIncomingMessage(0xB0, 0x05, 80, "AnyBrand Controller", 500);
+  anyCtrl.processIncomingMessage(0xB0, 0x25, 100, "AnyBrand Controller", 502); // paired LSB auto-upgrades to 14-bit!
+  bool foundHighRes = false;
+  for (const auto& m : anyCtrl.mappings()) {
+    if (m.midiKey == "b0:1:5" && m.target == "deckA.tempo" && m.highRes14Bit) foundHighRes = true;
+  }
+  assert(foundHighRes);
+  anyCtrl.processIncomingMessage(0xB0, 0x05, 64, "AnyBrand Controller", 520);
+  anyCtrl.processIncomingMessage(0xB0, 0x25, 0, "AnyBrand Controller", 521);
+  assert(!anyEvents.empty() && anyEvents.back().target == "deckA.tempo");
+  assert(std::abs(anyEvents.back().normalizedValue - (8192.0f / 16383.0f)) < 1e-4f);
+
+  anyCtrl.startLearn("deckB.jog", MidiControlType::JogWheel);
+  anyCtrl.processIncomingMessage(0xB1, 0x10, 65, "AnyBrand Controller", 600);
+  anyCtrl.processIncomingMessage(0xB1, 0x10, 67, "AnyBrand Controller", 610); // offset-64: +3
+  assert(anyEvents.back().target == "deckB.jog" && std::abs(anyEvents.back().relativeDelta - 3.0f) < 1e-4f);
+  anyCtrl.processIncomingMessage(0xB1, 0x10, 2, "AnyBrand Controller", 620); // two's complement: +2
+  assert(std::abs(anyEvents.back().relativeDelta - 2.0f) < 1e-4f);
+  anyCtrl.processIncomingMessage(0xB1, 0x10, 126, "AnyBrand Controller", 630); // two's complement: -2
+  assert(std::abs(anyEvents.back().relativeDelta - (-2.0f)) < 1e-4f);
+  std::cout << "[UNIVERSAL-MIDI] DDJ-SX3 4-deck, DDJ 2-deck, Auto 14-bit Learn, Auto Jog & JSON portability passed\n";
+
   std::cout << "[MIDI-CONTROLLER] Learn, Fader, JogWheel, Pad/Button, LED Feedback & JSON Profile I/O OK ("
             << midi.backendName() << ")\n";
 }

@@ -96,6 +96,32 @@ bool extractJsonFloat(const std::string& obj, const std::string& field, float& o
   return true;
 }
 
+std::string normalizeDeviceKey(const std::string& name) {
+  std::string key;
+  key.reserve(name.size());
+  for (unsigned char c : name) {
+    if (std::isalnum(c)) key.push_back(static_cast<char>(std::tolower(c)));
+  }
+  return key;
+}
+
+int decodeRelativeJogDelta(uint8_t data2, MidiJogEncoding encoding) noexcept {
+  switch (encoding) {
+    case MidiJogEncoding::OffsetBinary64:
+      return static_cast<int>(data2) - 64;
+    case MidiJogEncoding::TwosComplement:
+      return (data2 < 64) ? static_cast<int>(data2) : static_cast<int>(data2) - 128;
+    case MidiJogEncoding::Auto:
+    default:
+      // Pioneer / Denon / Numark use 64-centered offset binary (65=+1, 63=-1).
+      if (data2 >= 48 && data2 <= 80) return static_cast<int>(data2) - 64;
+      // Traktor / Behringer / Akai / Reloop encoders often use 7-bit two's complement (1=+1, 127=-1).
+      if (data2 >= 1 && data2 <= 32) return static_cast<int>(data2);
+      if (data2 >= 96 && data2 <= 127) return static_cast<int>(data2) - 128;
+      return static_cast<int>(data2) - 64;
+  }
+}
+
 } // namespace
 
 struct MidiControllerManager::PlatformHandles {
@@ -167,10 +193,78 @@ MidiControllerManager::~MidiControllerManager() {
 }
 
 bool MidiControllerManager::isVestaxVci300DeviceName(const std::string& name) {
-  std::string key;
-  for (unsigned char c:name) if (std::isalnum(c)) key.push_back(char(std::tolower(c)));
+  const std::string key = normalizeDeviceKey(name);
   return key=="vci300djcontroller" || key=="vci300" || key=="vestaxvci300" ||
          key=="vci300mkii" || key=="vci300mkiidjcontroller" || key=="vestaxvci300mkii";
+}
+
+std::vector<MidiPresetInfo> MidiControllerManager::builtInPresets() {
+  return {
+    {
+      "pioneer-ddj-sx3",
+      "Pioneer DJ DDJ-SX3 / SX2 / 4-Deck",
+      "Pioneer DJ",
+      "DDJ-SX3",
+      "4-deck Pioneer Serato/DDJ layout (DDJ-SX3, SX2, SX, 1000, FLX6, FLX10): 14-bit pitch/faders/EQ/filters, touch platters, loops, 8 pads/deck, LED feedback.",
+      4
+    },
+    {
+      "pioneer-ddj-2deck",
+      "Pioneer DJ DDJ-400 / FLX4 / SB3 / SR2 (2-Deck)",
+      "Pioneer DJ",
+      "DDJ-2Deck",
+      "2-deck Pioneer DDJ layout (DDJ-400, FLX4, SB2/SB3, SR/SR2, RB, REV1): 14-bit pitch/faders/EQ/filters, touch platters, loops, 8 pads/deck, LED feedback.",
+      2
+    },
+    {
+      "vestax-vci-300",
+      "Vestax VCI-300 - Basic",
+      "Vestax",
+      "VCI-300",
+      "Vestax VCI-300 / MKII with high-resolution platter touch/scratch/nudge, 9-bit pitch faders, mixer, play, sync, and hot cues.",
+      2
+    },
+    {
+      "generic-default",
+      "Default Controller (Universal MIDI Learn)",
+      "",
+      "",
+      "Clean profile for any USB-MIDI DJ controller (Numark, Denon, Hercules, Traktor, Reloop, Akai, Roland). Supports auto 14-bit Learn and Auto jog wheels.",
+      4
+    }
+  };
+}
+
+std::string MidiControllerManager::detectPresetIdForDeviceName(const std::string& name) {
+  if (isVestaxVci300DeviceName(name)) return "vestax-vci-300";
+  const std::string key = normalizeDeviceKey(name);
+  if (key.empty()) return {};
+  // 4-deck Pioneer DJ / AlphaTheta controllers
+  if (key.find("ddjsx3") != std::string::npos ||
+      key.find("ddjsx2") != std::string::npos ||
+      key.find("ddjsx") != std::string::npos ||
+      key.find("ddj1000") != std::string::npos ||
+      key.find("ddjflx10") != std::string::npos ||
+      key.find("ddjflx6") != std::string::npos ||
+      key.find("ddjrx") != std::string::npos ||
+      key.find("ddjrz") != std::string::npos) {
+    return "pioneer-ddj-sx3";
+  }
+  // 2-deck Pioneer DJ / AlphaTheta controllers
+  if (key.find("ddjflx4") != std::string::npos ||
+      key.find("ddj400") != std::string::npos ||
+      key.find("ddjsb3") != std::string::npos ||
+      key.find("ddjsb2") != std::string::npos ||
+      key.find("ddjsb") != std::string::npos ||
+      key.find("ddjsr2") != std::string::npos ||
+      key.find("ddjsr") != std::string::npos ||
+      key.find("ddjrb") != std::string::npos ||
+      key.find("ddjrev1") != std::string::npos ||
+      key.find("ddj200") != std::string::npos ||
+      key.find("ddjrr") != std::string::npos) {
+    return "pioneer-ddj-2deck";
+  }
+  return {};
 }
 
 int MidiControllerManager::preferredVestaxVci300Input(const std::vector<MidiDeviceInfo>& devices) {
@@ -186,36 +280,153 @@ int MidiControllerManager::preferredVestaxVci300Input(const std::vector<MidiDevi
   return found;
 }
 
+int MidiControllerManager::preferredKnownControllerInput(const std::vector<MidiDeviceInfo>& devices) {
+  int found = -1;
+  for (const auto& d : devices) {
+    if (!d.isInput) continue;
+    if (d.connected) return -1; // never replace an open input
+    if (!detectPresetIdForDeviceName(d.name).empty()) {
+      if (found >= 0) return -1; // ambiguous multiple controllers attached
+      found = d.id;
+    }
+  }
+  return found;
+}
+
+bool MidiControllerManager::installBuiltInPresetLocked(const std::string& presetId, bool replaceExisting) {
+  if (!replaceExisting && !byKey_.empty()) return false;
+  using T = MidiControlType;
+  using E = MidiJogEncoding;
+
+  if (presetId == "generic-default") {
+    resetVestaxJogLocked();
+    byKey_.clear();
+    profileName_ = "Default Controller";
+    profileVendor_.clear();
+    profileModel_.clear();
+    learning_ = false;
+    learnTarget_.clear();
+    return true;
+  }
+
+  if (presetId == "vestax-vci-300") {
+    resetVestaxJogLocked();
+    byKey_.clear();
+    profileName_ = "Vestax VCI-300 - Basic";
+    profileVendor_ = "Vestax";
+    profileModel_ = "VCI-300";
+    learning_ = false;
+    learnTarget_.clear();
+    // Factory MIDI data, independently mapped to PHANTOM's existing actions.
+    // Reference: https://github.com/mixxxdj/mixxx/wiki/Vestax-Vci-300
+    auto add = [&](uint8_t status, uint8_t number, std::string target, T type) {
+      const auto key = makeMidiKey(status, number);
+      byKey_[key] = {key, std::move(target), type, false, 1.f, 0, 0, false, E::Auto};
+    };
+    add(0xb0, 0x18, "mixer.crossfader", T::Fader);
+    for (int i = 0; i < 2; ++i) {
+      const std::string deck = i == 0 ? "deckA." : "deckB.";
+      const uint8_t volume = i == 0 ? 0x0c : 0x12, eq = i == 0 ? 0x0f : 0x15;
+      const uint8_t play = i == 0 ? 0x25 : 0x38, sync = i == 0 ? 0x29 : 0x3c, pad = i == 0 ? 0x2a : 0x3d;
+      add(0xb0, volume, deck + "volume", T::Fader);
+      add(0xb0, eq, deck + "eqHigh", T::Knob);
+      add(0xb0, eq + 1, deck + "eqMid", T::Knob);
+      add(0xb0, eq + 2, deck + "eqLow", T::Knob);
+      add(0x90, play, deck + "play", T::Button);
+      add(0x90, sync, deck + "sync", T::Button);
+      for (int j = 0; j < 3; ++j) add(0x90, pad + j, deck + "pad" + std::to_string(j + 1), T::Pad);
+    }
+    return true;
+  }
+
+  if (presetId == "pioneer-ddj-sx3" || presetId == "pioneer-ddj-2deck") {
+    const bool fourDeck = (presetId == "pioneer-ddj-sx3");
+    const int numDecks = fourDeck ? 4 : 2;
+    resetVestaxJogLocked();
+    byKey_.clear();
+    profileName_ = fourDeck ? "Pioneer DJ DDJ-SX3 / SX2 / 4-Deck"
+                            : "Pioneer DJ DDJ-400 / FLX4 / SB3 / SR2 (2-Deck)";
+    profileVendor_ = "Pioneer DJ";
+    profileModel_ = fourDeck ? "DDJ-SX3" : "DDJ-2Deck";
+    learning_ = false;
+    learnTarget_.clear();
+
+    auto add = [&](uint8_t status, uint8_t number, std::string target, T type,
+                   bool highRes = false, E jogEnc = E::Auto, uint8_t ledOn = 127) {
+      const auto key = makeMidiKey(status, number);
+      byKey_[key] = {key, std::move(target), type, false, 1.f, ledOn, 0, highRes, jogEnc};
+    };
+
+    // Pioneer DDJ Mixer channel (MIDI Ch 7 -> status 0xB6)
+    add(0xB6, 0x1F, "mixer.crossfader", T::Fader, true);
+    add(0xB6, 0x08, "mixer.master", T::Knob, true);
+
+    static constexpr const char* kDeckPrefix[4] = {"deckA.", "deckB.", "deckC.", "deckD."};
+    // Pioneer pads use alternating channels: Deck1=Ch8(0x97), Deck2=Ch10(0x99), Deck3=Ch12(0x9B), Deck4=Ch14(0x9D)
+    static constexpr uint8_t kPadStatus[4] = {0x97, 0x99, 0x9B, 0x9D};
+    static constexpr uint8_t kFilterCc[4] = {0x17, 0x18, 0x19, 0x1A};
+
+    for (int d = 0; d < numDecks; ++d) {
+      const std::string deck = kDeckPrefix[d];
+      const uint8_t noteSt = static_cast<uint8_t>(0x90 + d);
+      const uint8_t ccSt = static_cast<uint8_t>(0xB0 + d);
+
+      // Transport & beat controls
+      add(noteSt, 0x0B, deck + "play", T::Button);
+      add(noteSt, 0x0C, deck + "cue", T::Button);
+      add(noteSt, 0x58, deck + "sync", T::Button);
+      add(noteSt, 0x1A, deck + "keyLock", T::Button);
+      if (fourDeck) {
+        add(noteSt, 0x14, deck + "loopToggle", T::Button);
+        add(noteSt, 0x12, deck + "loopHalve", T::Button);
+        add(noteSt, 0x13, deck + "loopDouble", T::Button);
+      } else {
+        add(noteSt, 0x4D, deck + "loopToggle", T::Button);
+        add(noteSt, 0x51, deck + "loopHalve", T::Button);
+        add(noteSt, 0x53, deck + "loopDouble", T::Button);
+      }
+
+      // Capacitive platter touch + 64-centered relative scratch / rim bend
+      add(noteSt, 0x36, deck + "jogTouch", T::Button, false, E::Auto, 0);
+      add(ccSt, 0x22, deck + "jogScratch", T::JogWheel, false, E::OffsetBinary64, 0);
+      add(ccSt, 0x21, deck + "jogBend", T::JogWheel, false, E::OffsetBinary64, 0);
+      add(ccSt, 0x23, deck + "jogBend", T::JogWheel, false, E::OffsetBinary64, 0);
+
+      // 14-bit high-resolution pitch, channel fader, 3-band EQ, and channel filter
+      add(ccSt, 0x00, deck + "tempo", T::Fader, true);
+      add(ccSt, 0x13, deck + "volume", T::Fader, true);
+      add(ccSt, 0x07, deck + "eqHigh", T::Knob, true);
+      add(ccSt, 0x0B, deck + "eqMid", T::Knob, true);
+      add(ccSt, 0x0F, deck + "eqLow", T::Knob, true);
+      add(0xB6, kFilterCc[d], deck + "filter", T::Knob, true);
+
+      // 8 Hot Cue Performance Pads per deck
+      for (int p = 0; p < 8; ++p) {
+        add(kPadStatus[d], static_cast<uint8_t>(p), deck + "pad" + std::to_string(p + 1), T::Pad);
+      }
+    }
+    return true;
+  }
+
+  return false;
+}
+
+bool MidiControllerManager::installBuiltInPreset(const std::string& presetId, bool replaceExisting) {
+  std::lock_guard<std::mutex> lock(mu_);
+  return installBuiltInPresetLocked(presetId, replaceExisting);
+}
+
+bool MidiControllerManager::installRecognizedPresetIfEmpty(const std::string& deviceName) {
+  const std::string presetId = detectPresetIdForDeviceName(deviceName);
+  if (presetId.empty()) return false;
+  std::lock_guard<std::mutex> lock(mu_);
+  return installBuiltInPresetLocked(presetId, false);
+}
+
 bool MidiControllerManager::installVestaxVci300BasicIfEmpty(const std::string& deviceName) {
   if (!isVestaxVci300DeviceName(deviceName)) return false;
   std::lock_guard<std::mutex> lock(mu_);
-  if (!byKey_.empty()) return false;
-  resetVestaxJogLocked();
-  profileName_="Vestax VCI-300 - Basic";
-  profileVendor_="Vestax";
-  profileModel_="VCI-300";
-  learning_=false;learnTarget_.clear();
-  // Factory MIDI data, independently mapped to PHANTOM's existing actions.
-  // Reference: https://github.com/mixxxdj/mixxx/wiki/Vestax-Vci-300
-  auto add=[&](uint8_t status,uint8_t number,std::string target,MidiControlType type) {
-    const auto key=makeMidiKey(status,number);
-    byKey_[key]={key,std::move(target),type,false,1.f,0,0};
-  };
-  using T=MidiControlType;
-  add(0xb0,0x18,"mixer.crossfader",T::Fader);
-  for (int i=0;i<2;++i) {
-    const std::string deck=i==0?"deckA.":"deckB.";
-    const uint8_t volume=i==0?0x0c:0x12, eq=i==0?0x0f:0x15;
-    const uint8_t play=i==0?0x25:0x38, sync=i==0?0x29:0x3c, pad=i==0?0x2a:0x3d;
-    add(0xb0,volume,deck+"volume",T::Fader);
-    add(0xb0,eq,deck+"eqHigh",T::Knob);
-    add(0xb0,eq+1,deck+"eqMid",T::Knob);
-    add(0xb0,eq+2,deck+"eqLow",T::Knob);
-    add(0x90,play,deck+"play",T::Button);
-    add(0x90,sync,deck+"sync",T::Button);
-    for(int j=0;j<3;++j) add(0x90,pad+j,deck+"pad"+std::to_string(j+1),T::Pad);
-  }
-  return true;
+  return installBuiltInPresetLocked("vestax-vci-300", false);
 }
 
 std::uint64_t MidiControllerManager::receivedInputPackets() const noexcept {
@@ -274,6 +485,21 @@ MidiControlType MidiControllerManager::parseControlType(const std::string& s) no
   if (s == "jog")    return MidiControlType::JogWheel;
   if (s == "pad")    return MidiControlType::Pad;
   return MidiControlType::Knob;
+}
+
+const char* MidiControllerManager::jogEncodingName(MidiJogEncoding e) noexcept {
+  switch (e) {
+    case MidiJogEncoding::Auto:           return "auto";
+    case MidiJogEncoding::OffsetBinary64: return "offset64";
+    case MidiJogEncoding::TwosComplement: return "twos";
+  }
+  return "auto";
+}
+
+MidiJogEncoding MidiControllerManager::parseJogEncoding(const std::string& s) noexcept {
+  if (s == "offset64") return MidiJogEncoding::OffsetBinary64;
+  if (s == "twos")     return MidiJogEncoding::TwosComplement;
+  return MidiJogEncoding::Auto;
 }
 
 void MidiControllerManager::refreshDevices() {
@@ -535,6 +761,14 @@ void MidiControllerManager::addOrUpdateMapping(const MidiMappingEntry& entry) {
   byKey_[entry.midiKey] = entry;
 }
 
+bool MidiControllerManager::setMappingInvert(const std::string& midiKey, bool invert) {
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = byKey_.find(midiKey);
+  if (it == byKey_.end()) return false;
+  it->second.invert = invert;
+  return true;
+}
+
 bool MidiControllerManager::removeMapping(const std::string& midiKey) {
   std::lock_guard<std::mutex> lock(mu_);
   resetVestaxJogLocked();
@@ -596,7 +830,9 @@ std::string MidiControllerManager::exportProfileJson() const {
         << ",\"sensitivity\":" << m.sensitivity
         << ",\"ledOn\":" << static_cast<int>(m.ledOnVelocity)
         << ",\"ledOff\":" << static_cast<int>(m.ledOffVelocity)
-        << "}" << (i + 1 < p.mappings.size() ? "," : "") << "\n";
+        << ",\"highRes14Bit\":" << (m.highRes14Bit ? "true" : "false")
+        << ",\"jogEncoding\":\"" << jogEncodingName(m.jogEncoding)
+        << "\"}" << (i + 1 < p.mappings.size() ? "," : "") << "\n";
   }
   oss << "  ]\n}\n";
   return oss.str();
@@ -623,10 +859,13 @@ int MidiControllerManager::importProfileJson(const std::string& json) {
 
       MidiMappingEntry e;
       std::string typeStr;
+      std::string jogEncStr;
       if (extractJsonString(obj, "midiKey", e.midiKey) && extractJsonString(obj, "target", e.target)) {
         if (extractJsonString(obj, "type", typeStr)) e.type = parseControlType(typeStr);
         extractJsonBool(obj, "invert", e.invert);
         extractJsonFloat(obj, "sensitivity", e.sensitivity);
+        extractJsonBool(obj, "highRes14Bit", e.highRes14Bit);
+        if (extractJsonString(obj, "jogEncoding", jogEncStr)) e.jogEncoding = parseJogEncoding(jogEncStr);
         float ledOn = 127.0f, ledOff = 0.0f;
         if (extractJsonFloat(obj, "ledOn", ledOn)) {
           e.ledOnVelocity = static_cast<uint8_t>(std::clamp(ledOn, 0.0f, 127.0f));
@@ -798,18 +1037,63 @@ void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1
     appendMonitorLocked(msg);
     monCb = onMonitor_;
 
+    const uint64_t wallNow = msg.timestampMs;
+    if (msgType == 0xB0u && data1 < 32u) {
+      const uint16_t msbTag = static_cast<uint16_t>((static_cast<uint16_t>(status & 0x0Fu) << 8) | data1);
+      recentMsbTime_[msbTag] = wallNow;
+    }
+
     const bool namedVciProfile=profileName_=="Vestax VCI-300 - Basic" && profileVendor_=="Vestax" && profileModel_=="VCI-300";
     const bool matchesProfile=!namedVciProfile || isVestaxVci300DeviceName(deviceName);
     if (matchesProfile && learning_ && channelMessage && !isNoteOff) {
-      learnedEntry.midiKey = key;
+      std::string learnKey = key;
+      bool autoHighRes = false;
+      // If a 14-bit controller sends MSB (CC 0..31) followed immediately by LSB (CC 32..63),
+      // prefer learning the MSB CC with highRes14Bit enabled instead of latching onto the noisy LSB.
+      if (msgType == 0xB0u && data1 >= 32u && data1 < 64u &&
+          (learnType_ == MidiControlType::Fader || learnType_ == MidiControlType::Knob)) {
+        const uint8_t msbCc = static_cast<uint8_t>(data1 - 32u);
+        const uint16_t msbTag = static_cast<uint16_t>((static_cast<uint16_t>(status & 0x0Fu) << 8) | msbCc);
+        const auto msbIt = recentMsbTime_.find(msbTag);
+        if (msbIt != recentMsbTime_.end() && wallNow >= msbIt->second && (wallNow - msbIt->second) <= 40u) {
+          learnKey = makeMidiKey(status, msbCc);
+          autoHighRes = true;
+        }
+      }
+      learnedEntry.midiKey = learnKey;
       learnedEntry.target = learnTarget_;
       learnedEntry.type = learnType_;
-      byKey_[key] = learnedEntry;
+      learnedEntry.highRes14Bit = autoHighRes;
+      learnedEntry.jogEncoding = MidiJogEncoding::Auto;
+      byKey_[learnKey] = learnedEntry;
+      if (msgType == 0xB0u && data1 < 32u &&
+          (learnType_ == MidiControlType::Fader || learnType_ == MidiControlType::Knob)) {
+        lastLearned14Bit_ = {learnKey, status, data1, wallNow};
+      } else {
+        lastLearned14Bit_ = {};
+      }
       learning_ = false;
       learnTarget_.clear();
       learnCb = onLearn_;
       didLearn = true;
     } else if (matchesProfile && !learning_ && channelMessage) {
+      // Auto-upgrade a just-learned CC 0..31 mapping to 14-bit when its paired LSB (CC + 32) arrives immediately after.
+      if (msgType == 0xB0u && data1 >= 32u && data1 < 64u &&
+          !lastLearned14Bit_.midiKey.empty() &&
+          status == lastLearned14Bit_.status &&
+          data1 == static_cast<uint8_t>(lastLearned14Bit_.msbCc + 32u) &&
+          wallNow >= lastLearned14Bit_.timestampMs &&
+          (wallNow - lastLearned14Bit_.timestampMs) <= 40u) {
+        auto upgraded = byKey_.find(lastLearned14Bit_.midiKey);
+        if (upgraded != byKey_.end()) {
+          upgraded->second.highRes14Bit = true;
+          learnedEntry = upgraded->second;
+          learnCb = onLearn_;
+          didLearn = true;
+        }
+        lastLearned14Bit_ = {};
+      }
+
       // Raw WinMM timestamps (including zero) are relative to the current
       // device open. Do not mix those with a wall-clock substitute.
 #ifdef _WIN32
@@ -822,42 +1106,92 @@ void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1
           ctrlEvent.deviceName=deviceName;ctrlCb=onControl_;emitCtrl=true;
         }
       } else {
-      auto it = byKey_.find(key);
-      if (it==byKey_.end() && msgType==0x80u)
-        it=byKey_.find(makeMidiKey(static_cast<uint8_t>(0x90u | (status & 0x0Fu)),data1));
-      if (it==byKey_.end() && msgType==0xE0u) {
-        // Accept older profiles which captured a pitch-bend low byte as a key.
-        char oldKey[32];
-        std::snprintf(oldKey,sizeof(oldKey),"%x:%d:%u",static_cast<unsigned>(status),
-            static_cast<int>(status & 0x0Fu)+1,static_cast<unsigned>(data1));
-        it=byKey_.find(oldKey);
-      }
-      if (it != byKey_.end()) {
-        const auto& m = it->second;
-        ctrlEvent.target = m.target;
-        ctrlEvent.type = m.type;
-        ctrlEvent.deviceName = deviceName;
-
-        float norm = msgType==0xE0u ? static_cast<float>((data2 << 7) | data1)/16383.f
-                                   : static_cast<float>(data2)/127.f;
-        if (m.invert) norm = 1.0f - norm;
-
-        if (m.type == MidiControlType::JogWheel) {
-          // Standard DJ controller relative jog encoding: 64-centered offset binary (65=+1, 63=-1)
-          const int centered = static_cast<int>(data2) - 64;
-          ctrlEvent.relativeDelta = static_cast<float>(centered) * m.sensitivity * (m.invert ? -1.0f : 1.0f);
-          ctrlEvent.normalizedValue = norm;
-          ctrlEvent.pressed = (centered != 0);
-        } else if (m.type == MidiControlType::Button || m.type == MidiControlType::Pad) {
-          ctrlEvent.pressed = !isNoteOff && (data2 > 0);
-          ctrlEvent.normalizedValue = ctrlEvent.pressed ? norm : 0.0f;
-        } else {
-          ctrlEvent.normalizedValue = norm;
-          ctrlEvent.pressed = (data2 > 0);
+        // 14-bit CC LSB path (CC 32..63 paired with an existing highRes14Bit mapping on CC 0..31)
+        bool handled14Bit = false;
+        if (msgType == 0xB0u && data1 >= 32u && data1 < 64u) {
+          const uint8_t msbCc = static_cast<uint8_t>(data1 - 32u);
+          const auto msbIt = byKey_.find(makeMidiKey(status, msbCc));
+          if (msbIt != byKey_.end() && msbIt->second.highRes14Bit &&
+              (msbIt->second.type == MidiControlType::Fader || msbIt->second.type == MidiControlType::Knob)) {
+            const uint16_t tag = static_cast<uint16_t>((static_cast<uint16_t>(status & 0x0Fu) << 8) | msbCc);
+            auto& st14 = cc14State_[tag];
+            if (st14.msb >= 0) {
+              st14.lsb = data2;
+              st14.seenLsb = true;
+              st14.lastLsbTime = wallNow;
+              const auto& m = msbIt->second;
+              float norm = static_cast<float>((st14.msb << 7) | st14.lsb) / 16383.0f;
+              if (m.invert) norm = 1.0f - norm;
+              ctrlEvent.target = m.target;
+              ctrlEvent.type = m.type;
+              ctrlEvent.deviceName = deviceName;
+              ctrlEvent.normalizedValue = norm;
+              ctrlEvent.pressed = (st14.msb > 0 || st14.lsb > 0);
+              ctrlCb = onControl_;
+              emitCtrl = true;
+            }
+            handled14Bit = true;
+          }
         }
-        ctrlCb = onControl_;
-        emitCtrl = true;
-      }
+
+        if (!handled14Bit) {
+          auto it = byKey_.find(key);
+          if (it==byKey_.end() && msgType==0x80u)
+            it=byKey_.find(makeMidiKey(static_cast<uint8_t>(0x90u | (status & 0x0Fu)),data1));
+          if (it==byKey_.end() && msgType==0xE0u) {
+            // Accept older profiles which captured a pitch-bend low byte as a key.
+            char oldKey[32];
+            std::snprintf(oldKey,sizeof(oldKey),"%x:%d:%u",static_cast<unsigned>(status),
+                static_cast<int>(status & 0x0Fu)+1,static_cast<unsigned>(data1));
+            it=byKey_.find(oldKey);
+          }
+          if (it != byKey_.end()) {
+            const auto& m = it->second;
+            // 14-bit CC MSB path: buffer MSB for incoming LSB; still emit immediately if 7-bit-only hardware.
+            if (msgType == 0xB0u && data1 < 32u && m.highRes14Bit &&
+                (m.type == MidiControlType::Fader || m.type == MidiControlType::Knob)) {
+              const uint16_t tag = static_cast<uint16_t>((static_cast<uint16_t>(status & 0x0Fu) << 8) | data1);
+              auto& st14 = cc14State_[tag];
+              st14.msb = data2;
+              st14.msbTime = wallNow;
+              const bool expectLsb = st14.seenLsb && wallNow >= st14.lastLsbTime && (wallNow - st14.lastLsbTime) <= 200u;
+              if (!expectLsb) {
+                float norm = static_cast<float>(data2) / 127.0f;
+                if (m.invert) norm = 1.0f - norm;
+                ctrlEvent.target = m.target;
+                ctrlEvent.type = m.type;
+                ctrlEvent.deviceName = deviceName;
+                ctrlEvent.normalizedValue = norm;
+                ctrlEvent.pressed = (data2 > 0);
+                ctrlCb = onControl_;
+                emitCtrl = true;
+              }
+            } else {
+              ctrlEvent.target = m.target;
+              ctrlEvent.type = m.type;
+              ctrlEvent.deviceName = deviceName;
+
+              float norm = msgType==0xE0u ? static_cast<float>((data2 << 7) | data1)/16383.f
+                                         : static_cast<float>(data2)/127.f;
+              if (m.invert) norm = 1.0f - norm;
+
+              if (m.type == MidiControlType::JogWheel) {
+                const int delta = decodeRelativeJogDelta(data2, m.jogEncoding);
+                ctrlEvent.relativeDelta = static_cast<float>(delta) * m.sensitivity * (m.invert ? -1.0f : 1.0f);
+                ctrlEvent.normalizedValue = norm;
+                ctrlEvent.pressed = (delta != 0);
+              } else if (m.type == MidiControlType::Button || m.type == MidiControlType::Pad) {
+                ctrlEvent.pressed = !isNoteOff && (data2 > 0);
+                ctrlEvent.normalizedValue = ctrlEvent.pressed ? norm : 0.0f;
+              } else {
+                ctrlEvent.normalizedValue = norm;
+                ctrlEvent.pressed = (data2 > 0);
+              }
+              ctrlCb = onControl_;
+              emitCtrl = true;
+            }
+          }
+        }
       }
     }
   }
@@ -876,6 +1210,7 @@ bool MidiControllerManager::sendLedFeedback(const std::string& targetAction, boo
     bool found = false;
     for (const auto& kv : byKey_) {
       if (kv.second.target == targetAction) {
+        if (kv.second.ledOnVelocity == 0 && kv.second.ledOffVelocity == 0) continue;
         if (parseMidiKey(kv.second.midiKey, status, data1)) {
           velocity = active ? kv.second.ledOnVelocity : kv.second.ledOffVelocity;
           found = true;

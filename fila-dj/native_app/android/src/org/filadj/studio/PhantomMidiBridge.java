@@ -38,7 +38,7 @@ public final class PhantomMidiBridge {
     private static volatile int inputGeneration;
     private static int outputGeneration;
     private static String inputName = "", outputName = "", inputError = "", outputError = "";
-    private static long dropped;
+    private static long received, dropped;
 
     private PhantomMidiBridge() {}
 
@@ -131,14 +131,15 @@ public final class PhantomMidiBridge {
                         }
                     }
                 }
-                long loss;
-                synchronized (QUEUE_LOCK) { loss = dropped; }
+                long rx, loss;
+                synchronized (QUEUE_LOCK) { rx = received; loss = dropped; }
                 return new JSONObject().put("available",manager != null)
                     .put("inputs",ins).put("outputs",outs)
                     .put("inputConnected",input != null).put("outputConnected",output != null)
                     .put("inputOpening",inputOpening).put("outputOpening",outputOpening)
                     .put("inputName",inputName).put("outputName",outputName)
                     .put("inputError",inputError).put("outputError",outputError)
+                    .put("receivedPackets",rx)
                     .put("droppedPackets",loss).toString();
             } catch (Exception e) {
                 return "{\"available\":false,\"inputs\":[],\"outputs\":[],\"inputConnected\":false,\"outputConnected\":false,\"inputError\":\"MIDI enumeration failed.\"}";
@@ -256,6 +257,7 @@ public final class PhantomMidiBridge {
                     if (got==0) d1=b;
                     if (++got == needed) {
                         int packed=running | (d1<<8) | ((needed==1 ? 0 : b)<<16);
+                        ++received;
                         if (incoming.size()>=MAX_QUEUE) { incoming.removeFirst(); ++dropped; }
                         incoming.addLast(packed);
                         got=0;
@@ -300,7 +302,7 @@ public final class PhantomMidiBridge {
         closeQuietly(input); input=null;
         closeQuietly(inputDevice); inputDevice=null;
         inputPortId=-1; inputName=""; inputOpening=false;
-        synchronized (QUEUE_LOCK) { incoming.clear(); }
+        synchronized (QUEUE_LOCK) { incoming.clear(); received=0; dropped=0; }
     }
     private static void closeOutputLocked() {
         ++outputGeneration;
