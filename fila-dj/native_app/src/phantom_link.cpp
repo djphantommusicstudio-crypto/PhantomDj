@@ -26,6 +26,8 @@
 #include <cstring>
 #include <map>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace djfila {
 
@@ -38,6 +40,116 @@ constexpr int kPairingTtlSeconds = 120;
 constexpr qint64 kScratchWatchdogMs = 150;
 constexpr qint64 kHeartbeatIntervalMs = 500;
 constexpr qint64 kPeerTimeoutMs = 4500;
+constexpr qint64 kHandshakeTimeoutMs = 5000;
+constexpr qint64 kDiscoveryStaleMs = 8000;
+constexpr std::size_t kMaxPendingHandshakes = 16;
+constexpr int kMaxReconnectAttempts = 6;
+
+QString friendlyLinkError(const QString& code, const QString& fallback = QString()) {
+  if (code == QLatin1String("BAD_PIN")) {
+    return QStringLiteral("Incorrect 6-digit PIN. Check the PIN shown on your Windows host and try again.");
+  }
+  if (code == QLatin1String("PIN_EXPIRED")) {
+    return QStringLiteral("That pairing PIN expired. Tap Refresh PIN on your Windows host and enter the new PIN.");
+  }
+  if (code == QLatin1String("RATE_LIMITED")) {
+    return QStringLiteral("Too many incorrect PIN attempts. Wait 60 seconds and try again.");
+  }
+  if (code == QLatin1String("REVOKED")) {
+    return QStringLiteral("This device's access was revoked by the host.");
+  }
+  if (code == QLatin1String("REJECTED")) {
+    return QStringLiteral("The host declined this pairing request.");
+  }
+  if (code == QLatin1String("BAD_SIG") || code == QLatin1String("FP_MISMATCH")) {
+    return QStringLiteral("Host identity verification failed. Confirm you selected the right Windows host.");
+  }
+  if (code == QLatin1String("INVALID_INPUT")) {
+    return QStringLiteral("Enter a valid local IP address and port before connecting.");
+  }
+  if (code == QLatin1String("UNREACHABLE")) {
+    return QStringLiteral("Could not reach the Windows host on local Wi-Fi. Confirm both devices are on the same network and Host Session is active.");
+  }
+  if (code == QLatin1String("CONNECTION_LOST")) {
+    return QStringLiteral("Connection to the Windows host was lost. Host audio continues uninterrupted — tap Reconnect when back on Wi-Fi.");
+  }
+  if (code == QLatin1String("DISCONNECTED_BY_HOST")) {
+    return QStringLiteral("Disconnected by the Windows host. Local phone audio stays paused until you reconnect or return to Standalone.");
+  }
+  return fallback;
+}
+
+bool isVirtualInterfaceName(const QString& name) {
+  const QString lower = name.toLower();
+  static const char* const kVirtualTokens[] = {
+    "vethernet", "wsl", "hyper-v", "docker", "vmnet", "vbox", "virtual",
+    "tailscale", "zerotier", "hamachi", "tun", "tap", "wg", "loopback", "utun", "awdl"
+  };
+  for (const char* tok : kVirtualTokens) {
+    if (lower.contains(QLatin1String(tok))) return true;
+  }
+  return false;
+}
+
+int scoreLanIpv4(const QNetworkInterface& iface, const QHostAddress& ip) {
+  if (ip.protocol() != QAbstractSocket::IPv4Protocol || ip.isLoopback()) return -1000;
+  const quint32 v = ip.toIPv4Address();
+  const quint8 a = static_cast<quint8>((v >> 24) & 0xff);
+  const quint8 b = static_cast<quint8>((v >> 16) & 0xff);
+  if (a == 127 || a == 0) return -1000;
+
+  int score = 0;
+  const bool linkLocal = (a == 169 && b == 254);
+  const bool rfc1918 = (a == 192 && b == 168) || (a == 10) || (a == 172 && b >= 16 && b <= 31);
+  if (rfc1918) score += 60;
+  else if (!linkLocal) score += 20;
+  else score -= 40;
+
+  const auto type = iface.type();
+  if (type == QNetworkInterface::Wifi) score += 50;
+  else if (type == QNetworkInterface::Ethernet) score += 45;
+  else if (type == QNetworkInterface::Virtual) score -= 70;
+
+  if (isVirtualInterfaceName(iface.name()) || isVirtualInterfaceName(iface.humanReadableName())) {
+    score -= 80;
+  }
+  if (iface.flags() & QNetworkInterface::CanBroadcast) score += 10;
+  return score;
+}
+
+QString normalizeIpv4Address(const QHostAddress& addr) {
+  if (addr.isNull()) return {};
+  bool ok = false;
+  const quint32 v4 = addr.toIPv4Address(&ok);
+  if (ok && v4 != 0) return QHostAddress(v4).toString();
+  if (addr.protocol() == QAbstractSocket::IPv4Protocol) return addr.toString();
+  return {};
+}
+
+QList<QHostAddress> collectLanBroadcastTargets() {
+  QList<QHostAddress> out;
+  auto appendUnique = [&](const QHostAddress& target) {
+    if (target.isNull() || target.protocol() != QAbstractSocket::IPv4Protocol) return;
+    if (!out.contains(target)) out.append(target);
+  };
+  for (const auto& iface : QNetworkInterface::allInterfaces()) {
+    if (!(iface.flags() & QNetworkInterface::IsUp) ||
+        !(iface.flags() & QNetworkInterface::IsRunning) ||
+        (iface.flags() & QNetworkInterface::IsLoopBack) ||
+        !(iface.flags() & QNetworkInterface::CanBroadcast)) {
+      continue;
+    }
+    if (isVirtualInterfaceName(iface.name()) || isVirtualInterfaceName(iface.humanReadableName())) {
+      continue;
+    }
+    for (const auto& entry : iface.addressEntries()) {
+      if (entry.ip().protocol() != QAbstractSocket::IPv4Protocol || entry.ip().isLoopback()) continue;
+      if (!entry.broadcast().isNull()) appendUnique(entry.broadcast());
+    }
+  }
+  appendUnique(QHostAddress::Broadcast);
+  return out;
+}
 
 qint64 monoUs() noexcept {
   return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -126,9 +238,10 @@ QByteArray packEncryptedJson(const std::array<std::uint8_t, 32>& key,
   return QByteArray(reinterpret_cast<const char*>(pkt.data()), static_cast<int>(pkt.size()));
 }
 
-// Pick best local LAN IPv4 (prefer non-loopback private Wi-Fi/Ethernet/Hotspot/USB tether).
+// Pick best local LAN IPv4 (prefer real Wi-Fi/Ethernet private LAN over WSL/Hyper-V/Docker/VPN).
 QString detectLocalLanIp() {
-  QString fallback = QStringLiteral("127.0.0.1");
+  QString bestIp = QStringLiteral("127.0.0.1");
+  int bestScore = -999;
   for (const auto& iface : QNetworkInterface::allInterfaces()) {
     if (!(iface.flags() & QNetworkInterface::IsUp) ||
         !(iface.flags() & QNetworkInterface::IsRunning) ||
@@ -137,12 +250,14 @@ QString detectLocalLanIp() {
     }
     for (const auto& entry : iface.addressEntries()) {
       const auto ip = entry.ip();
-      if (ip.protocol() == QAbstractSocket::IPv4Protocol && !ip.isLoopback()) {
-        return ip.toString();
+      const int score = scoreLanIpv4(iface, ip);
+      if (score > bestScore) {
+        bestScore = score;
+        bestIp = ip.toString();
       }
     }
   }
-  return fallback;
+  return bestIp;
 }
 
 // Encode DNS label sequence e.g. "_phantomlink._tcp.local"
@@ -334,6 +449,7 @@ public slots:
     auto it = peersById_.find(deviceId);
     if (it == peersById_.end()) return;
     auto& peer = it->second;
+    if (role_ != Role::Host || !peer->pendingApproval || peer->authorized) return;
     peer->pendingApproval = false;
     peer->authorized = true;
     peer->deckMask = std::clamp(deckMask, 0, 15);
@@ -359,10 +475,12 @@ public slots:
 
   void setControllerAssignment(const QString& deviceId, int deckMask, bool allowMixer, bool allowLibrary, bool allowTransfer) {
     Q_UNUSED(allowTransfer);
+    if (role_ != Role::Host) return;
     const int mask = std::clamp(deckMask, 0, 15);
-    if (mode_ == LinkOperatingMode::Collaborative) enforceExclusiveDeckMask(deviceId, mask);
     if (auto it = peersById_.find(deviceId); it != peersById_.end()) {
       auto& p = *it->second;
+      if (!p.authorized || p.pendingApproval) return;
+      if (mode_ == LinkOperatingMode::Collaborative) enforceExclusiveDeckMask(deviceId, mask);
       p.deckMask = mask;
       p.allowMixer = allowMixer;
       p.allowLibrary = allowLibrary;
@@ -370,6 +488,7 @@ public slots:
       saveTrustedDevice(p.deviceId, p.name, p.pubEd, p.deckMask, p.allowMixer, p.allowLibrary, p.allowTransfer, false);
       sendPeerOwnership(p);
     } else if (auto tr = trusted_.find(deviceId); tr != trusted_.end()) {
+      if (tr->second.revoked) return;
       tr->second.deckMask = mask;
       tr->second.allowMixer = allowMixer;
       tr->second.allowLibrary = allowLibrary;
@@ -389,8 +508,10 @@ public slots:
   }
 
   void revokeDevice(const QString& deviceId) {
+    if (role_ != Role::Host) return;
     if (auto tr = trusted_.find(deviceId); tr != trusted_.end()) {
       tr->second.revoked = true;
+      tr->second.restorePending = false;
       saveTrustedDevice(tr->second.deviceId, tr->second.name, tr->second.pubEd,
                         tr->second.deckMask, tr->second.allowMixer, tr->second.allowLibrary,
                         tr->second.allowTransfer, true);
@@ -403,13 +524,53 @@ public slots:
     emitSnapshot();
   }
 
+  void restoreDevice(const QString& deviceId) {
+    // Only the local host operator can make a revoked device eligible to pair again.
+    if (role_ != Role::Host) return;
+    auto it = trusted_.find(deviceId);
+    if (it == trusted_.end() || !it->second.revoked || it->second.restorePending) return;
+    sqlite3_stmt* stmt = nullptr;
+    const QByteArray id = deviceId.toUtf8();
+    // State 2 allows a *new* PIN-authenticated request, but never old grants.
+    // Persist before changing memory: a write failure must leave access revoked.
+    const bool saved = db_ && sqlite3_prepare_v2(db_,
+      "UPDATE phantom_link_trusted_v1 SET revoked=2, deck_mask=0, allow_mixer=0, allow_library=0, allow_transfer=0 WHERE device_id=? AND revoked=1",
+      -1, &stmt, nullptr) == SQLITE_OK &&
+      sqlite3_bind_text(stmt, 1, id.constData(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+      sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db_) == 1;
+    sqlite3_finalize(stmt);
+    if (!saved) {
+      emit notice(QStringLiteral("Could not restore device access. The device remains revoked."));
+      return;
+    }
+    auto& rec = it->second;
+    rec.restorePending = true;
+    rec.deckMask = 0;
+    rec.allowMixer = rec.allowLibrary = rec.allowTransfer = false;
+    // Discard any held prior session. Re-pairing never adopts old permissions.
+    if (auto peer = peersById_.find(deviceId); peer != peersById_.end())
+      closeHostPeer(peer->second->socket, false);
+    refreshPairingPin();
+    emit notice(QStringLiteral("Device may pair again. Enter the new PIN and approve the request on the host."));
+    emitSnapshot();
+  }
+
   // ---- Client / Mobile Controller Slots ----
   void startDiscovery() {
     if (role_ == Role::Host) return;
+    if (role_ == Role::Client &&
+        (state_ == LinkConnectionState::Connected ||
+         state_ == LinkConnectionState::Pairing ||
+         state_ == LinkConnectionState::Synchronizing ||
+         state_ == LinkConnectionState::Reconnecting)) {
+      return;
+    }
     discovered_.clear();
+    clientLastError_.clear();
+    clientLastErrorCode_.clear();
     startDiscoverySockets(false);
     state_ = LinkConnectionState::Discovering;
-    sendDiscoveryProbes();
+    if (!clientBackgrounded_) sendDiscoveryProbes();
     emitSnapshot();
   }
 
@@ -423,17 +584,85 @@ public slots:
 
   void connectManual(const QString& hostIp, quint16 tcpPort, const QString& pin,
                      const QString& expectedFingerprint, int requestedMode) {
+    const QString trimmedIp = hostIp.trimmed();
+    if (trimmedIp.isEmpty() || tcpPort == 0) {
+      clientLastErrorCode_ = QStringLiteral("INVALID_INPUT");
+      clientLastError_ = friendlyLinkError(clientLastErrorCode_);
+      emit notice(clientLastError_);
+      emitSnapshot();
+      return;
+    }
     stopAllInternal();
     role_ = Role::Client;
     mode_ = static_cast<LinkOperatingMode>(std::clamp(requestedMode, 1, 3));
-    targetIp_ = hostIp.trimmed();
+    targetIp_ = trimmedIp;
     targetPort_ = tcpPort;
     clientPin_ = pin.trimmed();
     expectedHostFp_ = expectedFingerprint.trimmed().toUpper();
     reconnectAttempts_ = 0;
     autoReconnect_ = true;
+    clientLastError_.clear();
+    clientLastErrorCode_.clear();
     latency_.reset();
     startClientSocket();
+  }
+
+  void reportClientError(const QString& code, const QString& message) {
+    clientLastErrorCode_ = code;
+    clientLastError_ = message.isEmpty() ? friendlyLinkError(code) : message;
+    emit notice(clientLastError_);
+    emitSnapshot();
+  }
+
+  void reconnectNow() {
+    if (role_ != Role::Client || targetIp_.isEmpty() || targetPort_ == 0) return;
+    if (clientLastErrorCode_ == QLatin1String("REVOKED") ||
+        clientLastErrorCode_ == QLatin1String("REJECTED") ||
+        clientLastErrorCode_ == QLatin1String("FP_MISMATCH") ||
+        clientLastErrorCode_ == QLatin1String("BAD_SIG")) {
+      return;
+    }
+    if (reconnectTimer_) reconnectTimer_->stop();
+    reconnectAttempts_ = 0;
+    autoReconnect_ = true;
+    clientLastError_.clear();
+    clientLastErrorCode_.clear();
+    latency_.reset();
+    startClientSocket();
+  }
+
+  void notifyApplicationState(bool active) {
+    const bool wasBackgrounded = clientBackgrounded_;
+    clientBackgrounded_ = !active;
+    if (!active) {
+      // Screen lock or app background on a controller MUST release any held remote
+      // jog gestures cleanly while NEVER pausing or stopping the Windows host.
+      if (role_ == Role::Client && state_ == LinkConnectionState::Connected) {
+        releaseClientActiveScratches();
+      }
+      if (wasBackgrounded != clientBackgrounded_) emitSnapshot();
+      return;
+    }
+
+    // Returning to foreground: verify liveness or resume reconnect immediately.
+    if (role_ == Role::Client) {
+      if (state_ == LinkConnectionState::Connected) {
+        clientLastSeenMonoMs_ = monoMs();
+        sendClientPing();
+      } else if ((state_ == LinkConnectionState::ConnectionLost ||
+                  state_ == LinkConnectionState::Reconnecting) &&
+                 !targetIp_.isEmpty() && targetPort_ > 0 &&
+                 clientLastErrorCode_ != QLatin1String("REVOKED") &&
+                 clientLastErrorCode_ != QLatin1String("REJECTED") &&
+                 clientLastErrorCode_ != QLatin1String("FP_MISMATCH") &&
+                 clientLastErrorCode_ != QLatin1String("BAD_SIG")) {
+        reconnectNow();
+        return;
+      }
+    } else if (state_ == LinkConnectionState::Discovering) {
+      sendDiscoveryProbes();
+    }
+    if (wasBackgrounded != clientBackgrounded_) emitSnapshot();
   }
 
   void sendCommand(const QVariantMap& cmd) {
@@ -456,6 +685,10 @@ public slots:
 
   void sendJogEvent(int deckIdx, bool touching, double velocity, double bend, qint64 gestureTimestampUs) {
     if (role_ != Role::Client || state_ != LinkConnectionState::Connected) return;
+    if (deckIdx >= 0 && deckIdx < 4) {
+      if (touching) clientActiveScratchMask_ |= (1 << deckIdx);
+      else clientActiveScratchMask_ &= ~(1 << deckIdx);
+    }
     const qint64 ts = gestureTimestampUs > 0 ? gestureTimestampUs : monoUs();
     QJsonObject obj{
       {"deck", deckIdx},
@@ -464,7 +697,10 @@ public slots:
       {"bend", bend},
       {"tsUs", ts}
     };
-    if (clientUdpPort_ > 0 && udpSocket_) {
+    // Send release over TCP when possible so a dropped UDP packet never delays release.
+    if (!touching) {
+      sendClientTcpEncrypted(LinkMsgType::JogEvent, obj);
+    } else if (clientUdpPort_ > 0 && udpSocket_) {
       sendClientUdpEncrypted(LinkMsgType::JogEvent, obj);
     } else {
       sendClientTcpEncrypted(LinkMsgType::JogEvent, obj);
@@ -570,6 +806,8 @@ private:
     bool allowLibrary{true};
     bool allowTransfer{false};
     bool revoked{false};
+    // SQLite revoked=2 is still denied auto-trust, including in older builds.
+    bool restorePending{false};
     qint64 lastSeenMs{0};
   };
 
@@ -671,7 +909,14 @@ private:
         rec.allowLibrary = sqlite3_column_int(stmt, 5) != 0;
         // Stored grants from earlier versions cannot enable unverified downloads.
         rec.allowTransfer = false;
-        rec.revoked = sqlite3_column_int(stmt, 7) != 0;
+        const int restriction = sqlite3_column_int(stmt, 7);
+        rec.revoked = restriction != 0;
+        rec.restorePending = restriction == 2;
+        if (rec.restorePending) {
+          rec.deckMask = 0;
+          rec.allowMixer = false;
+          rec.allowLibrary = false;
+        }
         rec.lastSeenMs = sqlite3_column_int64(stmt, 8);
         trusted_[rec.deviceId] = rec;
       }
@@ -752,8 +997,28 @@ private:
         {"fingerprint", fp},
         {"mode", static_cast<int>(mode_)}
       };
-      lanDiscSocket_->writeDatagram(QJsonDocument(ann).toJson(QJsonDocument::Compact),
-                                    QHostAddress::Broadcast, kLanDiscoverPort);
+      const QByteArray raw = QJsonDocument(ann).toJson(QJsonDocument::Compact);
+      for (const auto& target : collectLanBroadcastTargets()) {
+        lanDiscSocket_->writeDatagram(raw, target, kLanDiscoverPort);
+      }
+    }
+  }
+
+  void announceHostGoodbye() {
+    if (role_ != Role::Host || !lanDiscSocket_) return;
+    const QString fp = QString::fromStdString(DeviceIdentity::shortFingerprint(identity_.pubKey));
+    const QJsonObject bye{
+      {"proto", "phantomlink-disc-v1"},
+      {"kind", "goodbye"},
+      {"fingerprint", fp}
+    };
+    const QByteArray raw = QJsonDocument(bye).toJson(QJsonDocument::Compact);
+    for (const auto& target : collectLanBroadcastTargets()) {
+      lanDiscSocket_->writeDatagram(raw, target, kLanDiscoverPort);
+    }
+    lanDiscSocket_->writeDatagram(raw, QHostAddress::LocalHost, kLanDiscoverPort);
+    for (const auto& [addr, port] : recentProbeSenders_) {
+      lanDiscSocket_->writeDatagram(raw, addr, port);
     }
   }
 
@@ -764,7 +1029,9 @@ private:
     if (lanDiscSocket_) {
       const QJsonObject probe{{"proto", "phantomlink-disc-v1"}, {"kind", "probe"}};
       const QByteArray raw = QJsonDocument(probe).toJson(QJsonDocument::Compact);
-      lanDiscSocket_->writeDatagram(raw, QHostAddress::Broadcast, kLanDiscoverPort);
+      for (const auto& target : collectLanBroadcastTargets()) {
+        lanDiscSocket_->writeDatagram(raw, target, kLanDiscoverPort);
+      }
       lanDiscSocket_->writeDatagram(raw, QHostAddress::LocalHost, kLanDiscoverPort);
     }
   }
@@ -781,7 +1048,12 @@ private:
       } else if (state_ == LinkConnectionState::Discovering) {
         QVariantMap host;
         if (parseMdnsTxtAnnouncement(data, host)) {
-          if (host["ip"].toString().isEmpty()) host["ip"] = dg.senderAddress().toString();
+          const QString senderIp = normalizeIpv4Address(dg.senderAddress());
+          if (!senderIp.isEmpty() && senderIp != QLatin1String("0.0.0.0")) {
+            host["ip"] = senderIp;
+          } else if (host["ip"].toString().isEmpty()) {
+            host["ip"] = dg.senderAddress().toString();
+          }
           recordDiscoveredHost(host);
         }
       }
@@ -795,6 +1067,12 @@ private:
       if (obj.value("proto").toString() != QLatin1String("phantomlink-disc-v1")) continue;
       const QString kind = obj.value("kind").toString();
       if (role_ == Role::Host && kind == QLatin1String("probe") && tcpServer_ && udpSocket_) {
+        const auto senderKey = std::make_pair(dg.senderAddress(), static_cast<quint16>(dg.senderPort()));
+        if (senderKey.second > 0 &&
+            std::find(recentProbeSenders_.begin(), recentProbeSenders_.end(), senderKey) == recentProbeSenders_.end()) {
+          if (recentProbeSenders_.size() >= 16) recentProbeSenders_.erase(recentProbeSenders_.begin());
+          recentProbeSenders_.push_back(senderKey);
+        }
         const QJsonObject ann{
           {"proto", "phantomlink-disc-v1"},
           {"kind", "announce"},
@@ -809,19 +1087,45 @@ private:
                                       dg.senderAddress(), dg.senderPort());
       } else if (kind == QLatin1String("announce") && state_ == LinkConnectionState::Discovering) {
         QVariantMap host = obj.toVariantMap();
-        if (host["ip"].toString().isEmpty() || host["ip"].toString() == QLatin1String("0.0.0.0")) {
+        const QString senderIp = normalizeIpv4Address(dg.senderAddress());
+        if (!senderIp.isEmpty() && senderIp != QLatin1String("0.0.0.0")) {
+          // Prefer the actual reachable sender IPv4 from the LAN packet over a
+          // possibly multi-homed host advertisement.
+          host["ip"] = senderIp;
+        } else if (host["ip"].toString().isEmpty() || host["ip"].toString() == QLatin1String("0.0.0.0")) {
           host["ip"] = dg.senderAddress().toString();
         }
         recordDiscoveredHost(host);
+      } else if (kind == QLatin1String("goodbye") && state_ == LinkConnectionState::Discovering) {
+        const QString fp = obj.value("fingerprint").toString().toUpper();
+        if (!fp.isEmpty() && discovered_.erase(fp) > 0) {
+          emitSnapshot();
+        }
       }
     }
   }
 
+  bool isTrustedShortFingerprint(const QString& shortFp) const {
+    const QString target = shortFp.trimmed().toUpper();
+    if (target.isEmpty()) return false;
+    for (const auto& [id, t] : trusted_) {
+      if (t.revoked) continue;
+      if (QString::fromStdString(DeviceIdentity::shortFingerprint(t.pubEd)).toUpper() == target) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void recordDiscoveredHost(const QVariantMap& host) {
-    const QString fp = host.value("fingerprint").toString();
-    if (fp.isEmpty() || fp == QString::fromStdString(DeviceIdentity::shortFingerprint(identity_.pubKey))) return;
+    const QString fp = host.value("fingerprint").toString().trimmed().toUpper();
+    if (fp.isEmpty() || fp == QString::fromStdString(DeviceIdentity::shortFingerprint(identity_.pubKey)).toUpper()) return;
     QVariantMap entry = host;
+    entry["fingerprint"] = fp;
     entry["lastSeenMs"] = monoMs();
+    entry["previouslyPaired"] = isTrustedShortFingerprint(fp);
+    entry["modeLabel"] = PhantomLinkService::modeToString(
+        static_cast<LinkOperatingMode>(std::clamp(entry.value("mode", 1).toInt(), 1, 3)));
     discovered_[fp] = entry;
     emitSnapshot();
   }
@@ -850,9 +1154,47 @@ private:
     qrMatrix_ = QrMatrix::encode(pairingUri_.toStdString());
   }
 
+  void releaseClientActiveScratches() {
+    if (role_ != Role::Client || !clientSocket_ || !clientKeysReady_ || clientActiveScratchMask_ == 0) {
+      clientActiveScratchMask_ = 0;
+      return;
+    }
+    const qint64 ts = monoUs();
+    for (int d = 0; d < 4; ++d) {
+      if ((clientActiveScratchMask_ & (1 << d)) != 0) {
+        sendClientTcpEncrypted(LinkMsgType::JogEvent, {
+          {"deck", d},
+          {"touching", false},
+          {"velocity", 0.0},
+          {"bend", 0.0},
+          {"tsUs", ts}
+        });
+      }
+    }
+    clientActiveScratchMask_ = 0;
+  }
+
+  void closeClientSocketQuietly() {
+    if (clientSocket_) {
+      clientSocket_->disconnect(this);
+      clientSocket_->close();
+      clientSocket_->deleteLater();
+      clientSocket_ = nullptr;
+    }
+    clientKeysReady_ = false;
+    clientRxBuf_.clear();
+    clientActiveScratchMask_ = 0;
+  }
+
   void stopAllInternal() {
-    reconnectTimer_ ? reconnectTimer_->stop() : void();
+    if (reconnectTimer_) reconnectTimer_->stop();
     autoReconnect_ = false;
+
+    if (role_ == Role::Host) {
+      announceHostGoodbye();
+    } else if (role_ == Role::Client && state_ == LinkConnectionState::Connected) {
+      releaseClientActiveScratches();
+    }
 
     // Safely release any active remote scratching on host before shutting down.
     for (auto& [sock, peer] : peersBySocket_) {
@@ -868,23 +1210,26 @@ private:
     peersBySid_.clear();
 
     if (tcpServer_) { tcpServer_->close(); tcpServer_->deleteLater(); tcpServer_ = nullptr; }
-    if (clientSocket_) {
-      clientSocket_->disconnect(this);
-      clientSocket_->close();
-      clientSocket_->deleteLater();
-      clientSocket_ = nullptr;
-    }
+    closeClientSocketQuietly();
     if (udpSocket_) { udpSocket_->close(); udpSocket_->deleteLater(); udpSocket_ = nullptr; }
     stopDiscoverySockets();
+    recentProbeSenders_.clear();
 
-    clientKeysReady_ = false;
     clientSessionId_ = 0;
     clientUdpPort_ = 0;
-    clientRxBuf_.clear();
     clientTxTcpSeq_ = 1;
     clientTxUdpSeq_ = 1;
     clientRxTcpReplay_.reset();
     clientRxUdpReplay_.reset();
+    clientLastSeenMonoMs_ = 0;
+    pendingPings_ = 0;
+    clientPendingApproval_ = false;
+    clientLastError_.clear();
+    clientLastErrorCode_.clear();
+    connectedHostName_.clear();
+    connectedHostFp_.clear();
+    connectedHostDeviceId_.clear();
+    connectedHostPubEd_.fill(0);
     role_ = Role::None;
     mode_ = LinkOperatingMode::Standalone;
     state_ = LinkConnectionState::Disconnected;
@@ -898,6 +1243,16 @@ private:
   void onIncomingTcpConnection() {
     while (tcpServer_ && tcpServer_->hasPendingConnections()) {
       QTcpSocket* sock = tcpServer_->nextPendingConnection();
+      // Cap unauthenticated sockets so stale/flooded handshakes cannot exhaust resources.
+      std::size_t pendingHandshakes = 0;
+      for (const auto& [s, p] : peersBySocket_) {
+        if (!p->authorized && !p->pendingApproval) ++pendingHandshakes;
+      }
+      if (pendingHandshakes >= kMaxPendingHandshakes) {
+        sock->close();
+        sock->deleteLater();
+        continue;
+      }
       sock->setSocketOption(QAbstractSocket::LowDelayOption, 1);
       auto peer = std::make_shared<HostPeer>();
       peer->socket = sock;
@@ -923,8 +1278,16 @@ private:
     if (it == peersBySocket_.end()) return;
     auto peer = it->second;
     releasePeerScratches(*peer);
-    if (!peer->deviceId.isEmpty()) peersById_.erase(peer->deviceId);
-    if (peer->sessionId != 0) peersBySid_.erase(peer->sessionId);
+    if (!peer->deviceId.isEmpty()) {
+      if (auto idIt = peersById_.find(peer->deviceId); idIt != peersById_.end() && idIt->second.get() == peer.get()) {
+        peersById_.erase(idIt);
+      }
+    }
+    if (peer->sessionId != 0) {
+      if (auto sidIt = peersBySid_.find(peer->sessionId); sidIt != peersBySid_.end() && sidIt->second.get() == peer.get()) {
+        peersBySid_.erase(sidIt);
+      }
+    }
     peersBySocket_.erase(it);
     if (sock) {
       sock->disconnect(this);
@@ -1038,7 +1401,7 @@ private:
       {"udpPort", udpSocket_ ? udpSocket_->localPort() : 0},
       {"mode", static_cast<int>(mode_)},
       {"alreadyTrusted", alreadyTrusted},
-      {"requiresApproval", !alreadyTrusted && requireApproval_}
+      {"requiresApproval", !alreadyTrusted && (requireApproval_ || (trIt != trusted_.end() && trIt->second.restorePending))}
     };
     peer.socket->write(packHandshakeFrame(LinkMsgType::HandshakeResp, resp));
     peer.socket->flush();
@@ -1084,7 +1447,8 @@ private:
       const std::string rateKey = peer.socket->peerAddress().toString().toStdString();
       const auto nowSteady = std::chrono::steady_clock::now();
       const auto trIt = trusted_.find(peer.deviceId);
-      if (trIt != trusted_.end() && trIt->second.revoked) {
+      const bool restorePending = trIt != trusted_.end() && trIt->second.restorePending;
+      if (trIt != trusted_.end() && trIt->second.revoked && !restorePending) {
         sendPeerEncrypted(peer, LinkMsgType::Error, {{"code", "REVOKED"}, {"message", "Device access revoked"}});
         return false;
       }
@@ -1122,10 +1486,14 @@ private:
         peer.allowLibrary = true;
         peer.allowTransfer = false;
 
-        if (requireApproval_) {
+        if (requireApproval_ || restorePending) {
+          if (auto old = peersById_.find(peer.deviceId); old != peersById_.end() && old->second->socket != peer.socket) {
+            closeHostPeer(old->second->socket, false);
+          }
           peer.pendingApproval = true;
-          peersById_[peer.deviceId] = peersBySocket_[peer.socket];
-          peersBySid_[peer.sessionId] = peersBySocket_[peer.socket];
+          auto sp = peersBySocket_[peer.socket];
+          peersById_[peer.deviceId] = sp;
+          peersBySid_[peer.sessionId] = sp;
           sendPeerEncrypted(peer, LinkMsgType::OwnershipUpdate, {{"pendingApproval", true}});
           emit notice(QStringLiteral("Pairing request awaiting approval: %1").arg(peer.name));
           emitSnapshot();
@@ -1331,25 +1699,21 @@ private:
   // Client / Mobile Controller TCP & UDP Handling
   // ==========================================================================
   void startClientSocket() {
-    if (clientSocket_) {
-      clientSocket_->disconnect(this);
-      clientSocket_->close();
-      clientSocket_->deleteLater();
-      clientSocket_ = nullptr;
-    }
+    closeClientSocketQuietly();
     if (!udpSocket_) {
       udpSocket_ = new QUdpSocket(this);
       udpSocket_->bind(QHostAddress::AnyIPv4, 0, QUdpSocket::ShareAddress);
       connect(udpSocket_, &QUdpSocket::readyRead, this, &PhantomLinkWorker::onClientUdpReadyRead);
     }
-    clientKeysReady_ = false;
     clientSessionId_ = 0;
     clientUdpPort_ = 0;
-    clientRxBuf_.clear();
     clientTxTcpSeq_ = 1;
     clientTxUdpSeq_ = 1;
     clientRxTcpReplay_.reset();
     clientRxUdpReplay_.reset();
+    clientLastSeenMonoMs_ = monoMs();
+    pendingPings_ = 0;
+    clientPendingApproval_ = false;
     state_ = reconnectAttempts_ > 0 ? LinkConnectionState::Reconnecting : LinkConnectionState::Pairing;
     emitSnapshot();
 
@@ -1358,13 +1722,24 @@ private:
     connect(clientSocket_, &QTcpSocket::connected, this, &PhantomLinkWorker::onClientConnected);
     connect(clientSocket_, &QTcpSocket::readyRead, this, &PhantomLinkWorker::onClientTcpReadyRead);
     connect(clientSocket_, &QTcpSocket::disconnected, this, &PhantomLinkWorker::onClientDisconnected);
-    connect(clientSocket_, &QTcpSocket::errorOccurred, this, [this](QAbstractSocket::SocketError) {
-      if (state_ != LinkConnectionState::Disconnected) scheduleClientReconnect();
+    connect(clientSocket_, &QTcpSocket::errorOccurred, this, [this](QAbstractSocket::SocketError err) {
+      if (role_ != Role::Client || state_ == LinkConnectionState::Disconnected) return;
+      if (err == QAbstractSocket::ConnectionRefusedError ||
+          err == QAbstractSocket::HostNotFoundError ||
+          err == QAbstractSocket::NetworkError ||
+          err == QAbstractSocket::SocketTimeoutError) {
+        if (clientLastErrorCode_.isEmpty()) {
+          clientLastErrorCode_ = QStringLiteral("UNREACHABLE");
+          clientLastError_ = friendlyLinkError(clientLastErrorCode_);
+        }
+      }
+      scheduleClientReconnect();
     });
     clientSocket_->connectToHost(targetIp_, targetPort_);
   }
 
   void onClientConnected() {
+    clientLastSeenMonoMs_ = monoMs();
     clientEph_ = EphemeralKeyPair::generate();
     randomBytes(clientNonce_.data(), clientNonce_.size());
     const QJsonObject init{
@@ -1380,20 +1755,33 @@ private:
   }
 
   void onClientDisconnected() {
-    if (role_ != Role::Client) return;
+    if (role_ != Role::Client || state_ == LinkConnectionState::Disconnected) return;
     clientKeysReady_ = false;
+    clientActiveScratchMask_ = 0;
     scheduleClientReconnect();
   }
 
   void scheduleClientReconnect() {
-    if (!autoReconnect_ || role_ != Role::Client) {
-      state_ = LinkConnectionState::ConnectionLost;
-      emitSnapshot();
+    if (role_ != Role::Client) return;
+    if (reconnectTimer_ && reconnectTimer_->isActive()) return; // Deduplicate simultaneous errorOccurred + disconnected
+    if (!autoReconnect_) {
+      if (state_ != LinkConnectionState::Disconnected) {
+        state_ = LinkConnectionState::ConnectionLost;
+        if (clientLastErrorCode_.isEmpty()) {
+          clientLastErrorCode_ = QStringLiteral("CONNECTION_LOST");
+          clientLastError_ = friendlyLinkError(clientLastErrorCode_);
+        }
+        emitSnapshot();
+      }
       return;
     }
     ++reconnectAttempts_;
-    if (reconnectAttempts_ > 6) {
+    if (reconnectAttempts_ > kMaxReconnectAttempts) {
       state_ = LinkConnectionState::ConnectionLost;
+      if (clientLastErrorCode_.isEmpty()) {
+        clientLastErrorCode_ = QStringLiteral("CONNECTION_LOST");
+        clientLastError_ = friendlyLinkError(clientLastErrorCode_);
+      }
       emit notice(QStringLiteral("Connection lost to PHANTOM host %1:%2").arg(targetIp_).arg(targetPort_));
       emitSnapshot();
       return;
@@ -1417,19 +1805,31 @@ private:
         if (clientRxBuf_.size() < 8) return;
         if (clientRxBuf_[0] != 'P' || clientRxBuf_[1] != 'H') {
           autoReconnect_ = false;
-          clientSocket_->close();
+          clientLastErrorCode_ = QStringLiteral("BAD_SIG");
+          clientLastError_ = friendlyLinkError(clientLastErrorCode_);
+          state_ = LinkConnectionState::Disconnected;
+          closeClientSocketQuietly();
+          emitSnapshot();
           return;
         }
         const auto type = static_cast<LinkMsgType>(static_cast<std::uint8_t>(clientRxBuf_[3]));
         const quint32 len = readU32Be(clientRxBuf_.constData() + 4);
-        if (len > 65536) { autoReconnect_ = false; clientSocket_->close(); return; }
+        if (len > 65536) {
+          autoReconnect_ = false;
+          clientLastErrorCode_ = QStringLiteral("BAD_SIG");
+          clientLastError_ = friendlyLinkError(clientLastErrorCode_);
+          state_ = LinkConnectionState::Disconnected;
+          closeClientSocketQuietly();
+          emitSnapshot();
+          return;
+        }
         if (clientRxBuf_.size() < static_cast<qsizetype>(8 + len)) return;
         const QByteArray body = clientRxBuf_.mid(8, static_cast<int>(len));
         clientRxBuf_.remove(0, static_cast<int>(8 + len));
         if (!handleClientHandshakeResp(type, QJsonDocument::fromJson(body).object())) {
           autoReconnect_ = false;
-          state_ = LinkConnectionState::ConnectionLost;
-          clientSocket_->close();
+          state_ = LinkConnectionState::Disconnected;
+          closeClientSocketQuietly();
           emitSnapshot();
           return;
         }
@@ -1470,12 +1870,16 @@ private:
         !fromHex(obj.value("hostEphX").toString().toStdString(), hEphX.data(), 32) ||
         !fromHex(obj.value("hostNonce").toString().toStdString(), hNonce.data(), 16) ||
         !fromHex(obj.value("hostSig").toString().toStdString(), hSig.data(), 64)) {
+      clientLastErrorCode_ = QStringLiteral("BAD_SIG");
+      clientLastError_ = friendlyLinkError(clientLastErrorCode_);
       return false;
     }
 
     const QString actualShortFp = QString::fromStdString(DeviceIdentity::shortFingerprint(hPubEd));
     const QString actualFullFp = QString::fromStdString(DeviceIdentity::fingerprintHex(hPubEd)).toUpper();
     if (!expectedHostFp_.isEmpty() && expectedHostFp_ != actualShortFp && expectedHostFp_ != actualFullFp) {
+      clientLastErrorCode_ = QStringLiteral("FP_MISMATCH");
+      clientLastError_ = friendlyLinkError(clientLastErrorCode_);
       emit notice(QStringLiteral("Security alert: Host identity fingerprint mismatch (%1 != %2)").arg(actualShortFp, expectedHostFp_));
       return false;
     }
@@ -1486,6 +1890,8 @@ private:
                                             hNonce, clientNonce_,
                                             static_cast<std::uint8_t>(hostMode));
     if (!DeviceIdentity::verify(hPubEd, transcript.data(), transcript.size(), hSig)) {
+      clientLastErrorCode_ = QStringLiteral("BAD_SIG");
+      clientLastError_ = friendlyLinkError(clientLastErrorCode_);
       emit notice(QStringLiteral("Security alert: Invalid host Ed25519 signature."));
       return false;
     }
@@ -1499,6 +1905,8 @@ private:
     clientUdpPort_ = static_cast<quint16>(obj.value("udpPort").toInt(0));
     connectedHostName_ = obj.value("hostName").toString(QStringLiteral("PHANTOM Host"));
     connectedHostFp_ = actualShortFp;
+    connectedHostDeviceId_ = actualFullFp.toLower();
+    connectedHostPubEd_ = hPubEd;
     expectedHostFp_ = actualShortFp; // Pin host identity for subsequent reconnects
     mode_ = static_cast<LinkOperatingMode>(std::clamp(hostMode, 1, 3));
     clientKeysReady_ = true;
@@ -1521,18 +1929,32 @@ private:
   void handleClientEncryptedMsg(LinkMsgType type, const QJsonObject& obj) {
     if (type == LinkMsgType::OwnershipUpdate) {
       if (obj.value("pendingApproval").toBool(false)) {
+        clientPendingApproval_ = true;
+        clientLastError_.clear();
+        clientLastErrorCode_.clear();
         state_ = LinkConnectionState::Pairing;
         emit notice(QStringLiteral("Waiting for host approval on %1...").arg(connectedHostName_));
         emitSnapshot();
         return;
       }
+      clientPendingApproval_ = false;
       clientDeckMask_ = obj.value("deckMask").toInt(0x0F);
       clientAllowMixer_ = obj.value("allowMixer").toBool(true);
       clientAllowLibrary_ = obj.value("allowLibrary").toBool(true);
       // Older hosts may advertise a grant; this build never accepts downloads.
       mode_ = static_cast<LinkOperatingMode>(std::clamp(obj.value("mode").toInt(static_cast<int>(mode_)), 1, 3));
       reconnectAttempts_ = 0;
+      clientLastSeenMonoMs_ = monoMs();
+      pendingPings_ = 0;
+      clientLastError_.clear();
+      clientLastErrorCode_.clear();
       state_ = LinkConnectionState::Connected;
+      // Persist authenticated host identity on the client so future Wi-Fi scans
+      // recognize it as already paired and enable one-tap zero-PIN reconnect.
+      if (!connectedHostDeviceId_.isEmpty()) {
+        saveTrustedDevice(connectedHostDeviceId_, connectedHostName_, connectedHostPubEd_,
+                          clientDeckMask_, clientAllowMixer_, clientAllowLibrary_, false, false);
+      }
       // Prime UDP path immediately with an authenticated ping so Host binds our UDP endpoint
       sendClientPing();
       emitSnapshot();
@@ -1575,8 +1997,11 @@ private:
           code == QLatin1String("PIN_EXPIRED") || code == QLatin1String("RATE_LIMITED") ||
           code == QLatin1String("REJECTED") || code == QLatin1String("BAD_SIG")) {
         autoReconnect_ = false;
+        clientPendingApproval_ = false;
+        clientLastErrorCode_ = code;
+        clientLastError_ = friendlyLinkError(code, msg);
         state_ = LinkConnectionState::Disconnected;
-        if (clientSocket_) clientSocket_->close();
+        closeClientSocketQuietly();
         emitSnapshot();
       }
       return;
@@ -1584,8 +2009,11 @@ private:
 
     if (type == LinkMsgType::Disconnect) {
       autoReconnect_ = false;
+      clientPendingApproval_ = false;
+      clientLastErrorCode_ = QStringLiteral("DISCONNECTED_BY_HOST");
+      clientLastError_ = friendlyLinkError(clientLastErrorCode_, obj.value("reason").toString());
       state_ = LinkConnectionState::Disconnected;
-      if (clientSocket_) clientSocket_->close();
+      closeClientSocketQuietly();
       emit notice(obj.value("reason").toString(QStringLiteral("Disconnected from host")));
       emitSnapshot();
     }
@@ -1652,24 +2080,36 @@ private:
       announceHostOnLan();
       std::vector<QTcpSocket*> dead;
       for (auto& [sock, peer] : peersBySocket_) {
-        if (now - peer->lastSeenMonoMs > kPeerTimeoutMs) dead.push_back(sock);
+        const qint64 limit = (peer->authorized || peer->pendingApproval) ? kPeerTimeoutMs : kHandshakeTimeoutMs;
+        if (now - peer->lastSeenMonoMs > limit) dead.push_back(sock);
       }
       for (auto* sock : dead) closeHostPeer(sock, false);
       if (!dead.empty()) emitSnapshot();
     } else if (role_ == Role::Client && state_ == LinkConnectionState::Connected) {
       sendClientPing();
-      if (clientLastSeenMonoMs_ > 0 && (now - clientLastSeenMonoMs_ > kPeerTimeoutMs)) {
+      if (!clientBackgrounded_ && clientLastSeenMonoMs_ > 0 && (now - clientLastSeenMonoMs_ > kPeerTimeoutMs)) {
         if (clientSocket_) clientSocket_->abort();
       }
     } else if (state_ == LinkConnectionState::Discovering) {
-      sendDiscoveryProbes();
+      bool pruned = false;
+      for (auto it = discovered_.begin(); it != discovered_.end(); ) {
+        const qint64 seen = it->second.value("lastSeenMs").toLongLong();
+        if (seen > 0 && (now - seen) > kDiscoveryStaleMs) {
+          it = discovered_.erase(it);
+          pruned = true;
+        } else {
+          ++it;
+        }
+      }
+      if (!clientBackgrounded_) sendDiscoveryProbes();
+      if (pruned) emitSnapshot();
     }
   }
 
   void onWatchdogTick() {
     if (role_ != Role::Host) return;
     const qint64 now = monoMs();
-    for (auto& [id, peer] : peersById_) {
+    for (auto& [sock, peer] : peersBySocket_) {
       if (peer->activeScratchMask == 0) continue;
       for (int d = 0; d < 4; ++d) {
         if ((peer->activeScratchMask & (1 << d)) != 0 &&
@@ -1700,6 +2140,27 @@ private:
     st["requireApproval"] = requireApproval_;
     st["connectedHostName"] = connectedHostName_;
     st["connectedHostFp"] = connectedHostFp_;
+    st["targetIp"] = targetIp_;
+    st["targetPort"] = static_cast<int>(targetPort_);
+    st["pendingApproval"] = clientPendingApproval_;
+    st["lastError"] = clientLastError_;
+    st["lastErrorCode"] = clientLastErrorCode_;
+    st["reconnectAttempt"] = reconnectAttempts_;
+    st["reconnectMax"] = kMaxReconnectAttempts;
+    const bool blockedError = (clientLastErrorCode_ == QLatin1String("REVOKED") ||
+                               clientLastErrorCode_ == QLatin1String("REJECTED") ||
+                               clientLastErrorCode_ == QLatin1String("FP_MISMATCH") ||
+                               clientLastErrorCode_ == QLatin1String("BAD_SIG") ||
+                               clientLastErrorCode_ == QLatin1String("BAD_PIN") ||
+                               clientLastErrorCode_ == QLatin1String("PIN_EXPIRED") ||
+                               clientLastErrorCode_ == QLatin1String("RATE_LIMITED"));
+    st["canReconnect"] = (role_ == Role::Client &&
+                          (state_ == LinkConnectionState::ConnectionLost ||
+                           state_ == LinkConnectionState::Reconnecting ||
+                           (state_ == LinkConnectionState::Disconnected &&
+                            clientLastErrorCode_ == QLatin1String("DISCONNECTED_BY_HOST"))) &&
+                          !targetIp_.isEmpty() && targetPort_ > 0 && !blockedError);
+    st["clientBackgrounded"] = clientBackgrounded_;
     st["deckMask"] = clientDeckMask_;
     st["allowMixer"] = clientAllowMixer_;
     st["allowLibrary"] = clientAllowLibrary_;
@@ -1727,7 +2188,8 @@ private:
       m["deviceId"] = p->deviceId;
       m["shortFp"] = QString::fromStdString(DeviceIdentity::shortFingerprint(p->pubEd));
       m["name"] = p->name;
-      m["ip"] = p->socket ? p->socket->peerAddress().toString() : QString();
+      m["ip"] = p->socket ? normalizeIpv4Address(p->socket->peerAddress()) : QString();
+      if (m["ip"].toString().isEmpty() && p->socket) m["ip"] = p->socket->peerAddress().toString();
       m["deckMask"] = p->deckMask;
       m["allowMixer"] = p->allowMixer;
       m["allowLibrary"] = p->allowLibrary;
@@ -1748,6 +2210,7 @@ private:
         {"allowLibrary", t.allowLibrary},
         {"allowTransfer", t.allowTransfer},
         {"revoked", t.revoked},
+        {"restorePending", t.restorePending},
         {"lastSeenMs", t.lastSeenMs}
       });
     }
@@ -1795,6 +2258,7 @@ private:
   std::unordered_map<std::uint32_t, std::shared_ptr<HostPeer>> peersBySid_;
   std::map<QString, TrustedRecord> trusted_;
   std::map<QString, QVariantMap> discovered_;
+  std::vector<std::pair<QHostAddress, quint16>> recentProbeSenders_;
 
   // Client state
   QTcpSocket* clientSocket_{nullptr};
@@ -1805,6 +2269,8 @@ private:
   QString expectedHostFp_;
   QString connectedHostName_;
   QString connectedHostFp_;
+  QString connectedHostDeviceId_;
+  std::array<std::uint8_t, 32> connectedHostPubEd_{};
   EphemeralKeyPair clientEph_{};
   std::array<std::uint8_t, 16> clientNonce_{};
   SessionKeys clientKeys_{};
@@ -1822,6 +2288,11 @@ private:
   int reconnectAttempts_{0};
   qint64 clientLastSeenMonoMs_{0};
   int pendingPings_{0};
+  int clientActiveScratchMask_{0};
+  bool clientBackgrounded_{false};
+  bool clientPendingApproval_{false};
+  QString clientLastError_;
+  QString clientLastErrorCode_;
   LatencyStats latency_;
 };
 
@@ -1986,6 +2457,10 @@ void PhantomLinkService::revokeDevice(const QString& deviceId) {
   QMetaObject::invokeMethod(worker_, "revokeDevice", Qt::QueuedConnection, Q_ARG(QString, deviceId));
 }
 
+void PhantomLinkService::restoreDevice(const QString& deviceId) {
+  QMetaObject::invokeMethod(worker_, "restoreDevice", Qt::QueuedConnection, Q_ARG(QString, deviceId));
+}
+
 void PhantomLinkService::startDiscovery() {
   QMetaObject::invokeMethod(worker_, "startDiscovery", Qt::QueuedConnection);
 }
@@ -2003,14 +2478,26 @@ void PhantomLinkService::connectManual(const QString& hostIp, quint16 tcpPort, c
 
 void PhantomLinkService::connectFromQrUri(const QString& qrUri, int requestedMode) {
   const auto parsed = parseQrUri(qrUri);
-  const QString ip = parsed.value("ip").toString();
+  const QString ip = parsed.value("ip").toString().trimmed();
   const int port = parsed.value("port").toInt();
   if (ip.isEmpty() || port <= 0 || port > 65535) {
-    emit linkNotice(QStringLiteral("Invalid Phantom Link QR pairing URI."));
+    QMetaObject::invokeMethod(
+        worker_, "reportClientError", Qt::QueuedConnection,
+        Q_ARG(QString, QStringLiteral("INVALID_QR")),
+        Q_ARG(QString, QStringLiteral("Invalid Phantom Link pairing URI. Copy the full phantomlink:// link from the Windows host.")));
     return;
   }
   connectManual(ip, static_cast<quint16>(port), parsed.value("pin").toString(),
                 parsed.value("fp").toString(), requestedMode);
+}
+
+void PhantomLinkService::reconnectNow() {
+  QMetaObject::invokeMethod(worker_, "reconnectNow", Qt::QueuedConnection);
+}
+
+void PhantomLinkService::notifyApplicationState(bool active) {
+  QMetaObject::invokeMethod(worker_, "notifyApplicationState", Qt::QueuedConnection,
+                            Q_ARG(bool, active));
 }
 
 void PhantomLinkService::sendCommand(const QVariantMap& cmd) {

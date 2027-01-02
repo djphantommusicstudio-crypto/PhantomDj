@@ -41,6 +41,7 @@
 #include <QDir>
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlProperty>
 #include <QQuickStyle>
@@ -2033,7 +2034,15 @@ private slots:
     const auto dragTrack=studio.deckTransportState(0);
     const auto speed=dragTrack.value("speed").toDouble();
     const auto rate=dragTrack.value("rate").toDouble();
-    const double expected=48000.+20.*10.*rate*speed/scope->height();
+    // The seek must move by the same source-frame distance as the displayed
+    // lane, independently calculated from the current workstation or legacy scale.
+    const double zoom=std::max(1.,live->property("zoom").toDouble());
+    const double bpm=dragTrack.value("bpm").toDouble();
+    const bool beatScale=live->property("desktopWorkstation").toBool();
+    const double span=(beatScale ? ((std::isfinite(bpm) && bpm>0. && bpm<=400.) ? 32.*rate*60./bpm : 16.*rate)
+                                 : 10.*rate*std::max(.1,speed))/zoom;
+    QVERIFY(std::abs(scope->property("sourceSpan").toDouble()-span)<1.);
+    const double expected=std::clamp(48000.+20.*span/scope->height(),0.,dragTrack.value("count").toDouble());
     QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,dragStart);
     QTest::mouseMove(window,dragStart-QPoint(0,20),50);
     QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,dragStart-QPoint(0,20));
@@ -5087,6 +5096,132 @@ private slots:
       for (const auto& w : warnings) qWarning() << "ReleaseReadiness QML warning:" << w.toString();
     }
     QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings in release-readiness UI audit");
+  }
+
+  void testPhantomLinkUiPortraitLandscapeThemesAndPairingFlow() {
+    auto studioStorage = std::make_unique<djfila::StudioBackend>();
+    auto& studio = *studioStorage;
+    struct RestoreThemeAndLink {
+      djfila::StudioBackend& s;
+      QSettings& settings;
+      const bool had = settings.contains(QStringLiteral("screen/theme"));
+      const QVariant prior = settings.value(QStringLiteral("screen/theme"));
+      ~RestoreThemeAndLink() {
+        s.linkStopSession();
+        if (had) settings.setValue(QStringLiteral("screen/theme"), prior);
+        else settings.remove(QStringLiteral("screen/theme"));
+        settings.sync();
+      }
+    } cleanup{studio, studio.settings_};
+    studio.setScreenValue(QStringLiteral("theme"), QStringLiteral("spectre"));
+
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &studio);
+    engine.addImportPath(QStringLiteral(DJFILA_QML_STAGE_DIR));
+    QList<QQmlError> warnings;
+    connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError>& w) {
+      warnings.append(w);
+    });
+    engine.load(QUrl::fromLocalFile(QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("AppRoot.qml"))));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "AppRoot.qml failed to load in Phantom Link UI test");
+    auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    QVERIFY(window);
+    window->setProperty("splashVisible", false);
+    window->resize(1200, 760);
+    window->show();
+    window->setProperty("activeWorkspace", 7);
+    QTest::qWait(60);
+
+    auto findVisual = [](auto&& self, QQuickItem* root, const QString& name) -> QQuickItem* {
+      if (!root) return nullptr;
+      if (root->objectName() == name) return root;
+      for (auto* child : root->childItems()) {
+        if (auto* found = self(self, child, name)) return found;
+      }
+      return nullptr;
+    };
+
+    auto* linkPage = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomLinkPage"));
+    auto* statusCard = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomLinkStatusCard"));
+    auto* advToggle = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomLinkAdvancedToggle"));
+    auto* advBody = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomLinkAdvancedBody"));
+    auto* hostPinLabel = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomLinkHostPinLabel"));
+    auto* errorBanner = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomLinkErrorBanner"));
+    auto* errorText = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomLinkErrorText"));
+    auto* pinInput = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomLinkPinInput"));
+    auto* stopBtn = findVisual(findVisual, window->contentItem(), QStringLiteral("phantomLinkStopButton"));
+    QVERIFY(linkPage && statusCard && advToggle && advBody && hostPinLabel && errorBanner && errorText && pinInput && stopBtn);
+
+    // 1. Advanced network settings MUST be collapsed by default and toggle cleanly.
+    QVERIFY(!linkPage->property("showAdvanced").toBool());
+    QVERIFY(!advBody->isVisible());
+    QVERIFY(QMetaObject::invokeMethod(advToggle, "click"));
+    QTRY_VERIFY_WITH_TIMEOUT(linkPage->property("showAdvanced").toBool() && advBody->isVisible(), 1000);
+    QVERIFY(QMetaObject::invokeMethod(advToggle, "click"));
+    QTRY_VERIFY_WITH_TIMEOUT(!linkPage->property("showAdvanced").toBool() && !advBody->isVisible(), 1000);
+
+    // 2. Starting Host Session shows formatted 6-digit PIN ("XXX XXX") and Stop button.
+    studio.linkStartHost(1, QStringLiteral("WindowsBooth"), 0, false);
+    QTRY_COMPARE_WITH_TIMEOUT(studio.linkState().value(QStringLiteral("role")).toString(),
+                              QStringLiteral("host"), 3000);
+    const QString rawPin = studio.linkPairingInfo().value(QStringLiteral("pin")).toString();
+    QCOMPARE(rawPin.size(), 6);
+    const QString formattedPin = rawPin.left(3) + QLatin1Char(' ') + rawPin.mid(3);
+    QTRY_COMPARE_WITH_TIMEOUT(hostPinLabel->property("text").toString(), formattedPin, 2000);
+    QVERIFY(stopBtn->isVisible());
+
+    // 3. Stopping Host and entering invalid connection triggers clear inline error banner.
+    studio.linkStopSession();
+    QTRY_COMPARE_WITH_TIMEOUT(studio.linkState().value(QStringLiteral("role")).toString(),
+                              QStringLiteral("standalone"), 3000);
+    studio.linkConnectManual(QString(), 0, QString());
+    QTRY_VERIFY_WITH_TIMEOUT(errorBanner->isVisible(), 3000);
+    QVERIFY(!errorText->property("text").toString().isEmpty());
+
+    // 4. Typed PIN and selected host MUST survive portrait/landscape rotations and all 5 themes.
+    linkPage->setProperty("selectedHostIp", QStringLiteral("192.168.1.42"));
+    linkPage->setProperty("selectedHostPort", 48200);
+    linkPage->setProperty("selectedHostName", QStringLiteral("BoothPC"));
+    linkPage->setProperty("selectedHostPaired", false);
+    pinInput->setProperty("text", QStringLiteral("4829"));
+    QTest::qWait(20);
+
+    const QList<QSize> viewports = {
+      QSize(390, 844),  // Android portrait
+      QSize(844, 390),  // Android landscape
+      QSize(1200, 760)  // Windows desktop
+    };
+    const QStringList themes = {
+      QStringLiteral("spectre"),
+      QStringLiteral("club_classic"),
+      QStringLiteral("ice"),
+      QStringLiteral("ember"),
+      QStringLiteral("mono")
+    };
+    for (int i = 0; i < themes.size(); ++i) {
+      window->resize(viewports[i % viewports.size()]);
+      QVERIFY(QMetaObject::invokeMethod(window, "setTheme", Q_ARG(QVariant, themes[i])));
+      QTest::qWait(35);
+      QCOMPARE(pinInput->property("text").toString(), QStringLiteral("4829"));
+      QCOMPARE(linkPage->property("selectedHostIp").toString(), QStringLiteral("192.168.1.42"));
+      QVERIFY(statusCard->width() > 200 && statusCard->width() <= window->width());
+    }
+
+    // 5. Verify components/LinkPanel.qml loads cleanly with PhantomTheme and zero warnings.
+    QObject* themeObj = window->property("theme").value<QObject*>();
+    QVERIFY(themeObj);
+    QQmlComponent panelComp(&engine, QUrl::fromLocalFile(
+        QDir(QStringLiteral(DJFILA_QML_STAGE_DIR)).filePath(QStringLiteral("components/LinkPanel.qml"))));
+    QVERIFY2(panelComp.isReady(), qPrintable(panelComp.errorString()));
+    std::unique_ptr<QObject> panelObj(panelComp.createWithInitialProperties({
+      {QStringLiteral("theme"), QVariant::fromValue(themeObj)}
+    }));
+    QVERIFY(panelObj != nullptr);
+
+    if (!warnings.isEmpty()) {
+      for (const auto& w : warnings) qWarning() << "PhantomLink UI QML warning:" << w.toString();
+    }
+    QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings across PhantomLink themes and viewports");
   }
 
 };

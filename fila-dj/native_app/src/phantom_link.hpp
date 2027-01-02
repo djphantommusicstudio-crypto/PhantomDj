@@ -66,6 +66,7 @@ public:
   void setControllerAssignment(const QString& deviceId, int deckMask, bool allowMixer, bool allowLibrary, bool allowTransfer);
   void disconnectController(const QString& deviceId);
   void revokeDevice(const QString& deviceId);
+  void restoreDevice(const QString& deviceId);
 
   // Client / Mobile Controller operations
   void startDiscovery();
@@ -73,6 +74,8 @@ public:
   void connectManual(const QString& hostIp, quint16 tcpPort, const QString& pin,
                      const QString& expectedFingerprint = QString(), int requestedMode = 1);
   void connectFromQrUri(const QString& qrUri, int requestedMode = 1);
+  void reconnectNow();
+  void notifyApplicationState(bool active);
   void sendCommand(const QVariantMap& cmd);
   void sendContinuousControl(const QVariantMap& cmd);
   void sendJogEvent(int deckIdx, bool touching, double velocity, double bend, qint64 gestureTimestampUs = 0);

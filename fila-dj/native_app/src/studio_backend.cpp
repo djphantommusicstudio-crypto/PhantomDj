@@ -363,6 +363,7 @@ StudioBackend::StudioBackend(QObject* parent)
   // Release a local momentary cue even if the QML control loses its grab.
   connect(qGuiApp,&QGuiApplication::applicationStateChanged,this,[this](Qt::ApplicationState state) {
     if (state!=Qt::ApplicationActive) releaseTransportCues();
+    link_.notifyApplicationState(state == Qt::ApplicationActive);
   });
   // Default mixer values: 0=crossfade(0.5), 1=master(0.8), 2+4*d={vol,low,mid,high}
   mixerValues_.fill(1.0);
@@ -2281,6 +2282,7 @@ void StudioBackend::linkAssignController(const QString& deviceId, int deckMask, 
 }
 void StudioBackend::linkDisconnectController(const QString& deviceId) { link_.disconnectController(deviceId); }
 void StudioBackend::linkRevokeDevice(const QString& deviceId) { link_.revokeDevice(deviceId); }
+void StudioBackend::linkRestoreDevice(const QString& deviceId) { link_.restoreDevice(deviceId); }
 void StudioBackend::linkStartDiscovery() { link_.startDiscovery(); }
 void StudioBackend::linkStopDiscovery() { link_.stopDiscovery(); }
 void StudioBackend::prepareForRemoteControl() {
@@ -2304,9 +2306,12 @@ void StudioBackend::prepareForRemoteControl() {
   }
 }
 void StudioBackend::linkConnectManual(const QString& ip, int port, const QString& pin, const QString& expectedFp, int mode) {
-  prepareForRemoteControl();
-  linkClientRequested_ = true;
-  link_.connectManual(ip, static_cast<quint16>(std::clamp(port, 1, 65535)), pin, expectedFp, mode);
+  const QString trimmedIp = ip.trimmed();
+  if (!trimmedIp.isEmpty() && port >= 1 && port <= 65535) {
+    prepareForRemoteControl();
+    linkClientRequested_ = true;
+  }
+  link_.connectManual(trimmedIp, static_cast<quint16>(std::clamp(port, 0, 65535)), pin, expectedFp, mode);
   emit linkUpdated();
 }
 void StudioBackend::linkConnectQr(const QString& qrUri, int mode) {
@@ -2317,6 +2322,10 @@ void StudioBackend::linkConnectQr(const QString& qrUri, int mode) {
     linkClientRequested_ = true;
   }
   link_.connectFromQrUri(qrUri, mode);
+  emit linkUpdated();
+}
+void StudioBackend::linkReconnect() {
+  link_.reconnectNow();
   emit linkUpdated();
 }
 void StudioBackend::linkSendJog(int deckIdx, bool touching, double velocity, double bend) {
