@@ -70,12 +70,9 @@ ColumnLayout {
             }
         }
     }
-    onActiveChanged: {
-        if (active) refreshDevices()
-        else {
-            hwRefreshThrottle.stop()
-            if (confirm && confirm.visible) confirm.close()
-        }
+    function suspend() {
+        hwRefreshThrottle.stop()
+        if (confirm && confirm.visible) confirm.close()
     }
     Connections {
         target: studio

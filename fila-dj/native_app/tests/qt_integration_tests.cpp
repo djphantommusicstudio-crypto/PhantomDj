@@ -5384,7 +5384,9 @@ private slots:
     QVERIFY(studio.openTrack(1, trackB));
     QTRY_VERIFY_WITH_TIMEOUT(loadedSpy.count() >= 2, 10000);
     QTRY_VERIFY_WITH_TIMEOUT(!studio.deckTransportState(0).value(QStringLiteral("waveProvisional")).toBool() &&
-                             !studio.deckTransportState(1).value(QStringLiteral("waveProvisional")).toBool(), 10000);
+                             !studio.deckTransportState(1).value(QStringLiteral("waveProvisional")).toBool() &&
+                             !studio.deckTransportState(0).value(QStringLiteral("bpmPending")).toBool() &&
+                             !studio.deckTransportState(1).value(QStringLiteral("bpmPending")).toBool(), 10000);
 
     QVERIFY(live->setProperty("touchMixer", true));
     window->resize(390, 844);
