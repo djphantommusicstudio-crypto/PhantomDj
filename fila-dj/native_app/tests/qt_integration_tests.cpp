@@ -1813,6 +1813,12 @@ private slots:
     QVERIFY(!laneBounds.intersects(wheel->mapRectToScene(wheel->boundingRect())));
     QVERIFY(!laneBounds.intersects(wheelB->mapRectToScene(wheelB->boundingRect())));
     QVERIFY(live->property("desktopWorkstation").toBool());
+    // Calm beat-scaled workstation motion is independent of instantaneous
+    // playback rate; the real transport frames determine movement.
+    const double bpmA = studio.deckTransportState(0).value("bpm").toDouble();
+    QVERIFY(bpmA > 0);
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(scope->property("sourceSpan").toDouble() - 32.0*48000.0*60.0/bpmA/live->property("zoom").toDouble()) < 1.0, 1000);
+    QCOMPARE(overviewA->property("sourceSpan").toDouble(), studio.deckTransportState(0).value("count").toDouble());
     auto* nav=findVisual(findVisual,live,QStringLiteral("phantomDesktopNav"));
     auto* list=findVisual(findVisual,dock,QStringLiteral("phantomPrepareTracks"));
     auto* columns=findVisual(findVisual,dock,QStringLiteral("phantomDesktopLibraryColumns"));
@@ -1843,6 +1849,7 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(tempoSlider->isVisible() && tempoSlider->isEnabled(),1000);
     QSignalSpy tempoMoved(tempoSlider,SIGNAL(moved()));QVERIFY(tempoMoved.isValid());
     const double beforeTempo=studio.state(0).value("baseSpeed").toDouble();
+    const double beforeWaveSpan=scope->property("sourceSpan").toDouble();
     const auto p0=tempoSlider->mapToScene(QPointF(tempoSlider->width()/2,tempoSlider->height()*.48)).toPoint();
     const auto p1=tempoSlider->mapToScene(QPointF(tempoSlider->width()/2,tempoSlider->height()*.77)).toPoint();
     QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,p0);
@@ -1853,6 +1860,7 @@ private slots:
     QVERIFY2(std::abs(requestedRate-beforeTempo)>.02,"Pointer drag did not change requested rate");
     QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("baseSpeed").toDouble()-requestedRate)<.002,1500);
     QTRY_VERIFY_WITH_TIMEOUT(std::abs(tempoSlider->property("shown").toDouble()-requestedRate)<.002,1500);
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(scope->property("sourceSpan").toDouble()-beforeWaveSpan)<1.0,1000);
     studio.perform({{"id",0},{"op","tempo"},{"value",beforeTempo}});
     QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("baseSpeed").toDouble()-beforeTempo)<.002,1500);
 #endif

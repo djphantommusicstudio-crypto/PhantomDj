@@ -1065,6 +1065,7 @@ ApplicationWindow {
                         prefs: djPrefs
                         theme: phantomTheme
                         desktopLayoutAllowed: true
+                        desktopBrandSource: Qt.resolvedUrl("assets/Phantom_Emblem.png")
                         onWorkspaceRequested: workspace => appWindow.selectWorkspace(workspace)
                         onLibraryRequested: {
                             if (appWindow.canDockLibrary) {

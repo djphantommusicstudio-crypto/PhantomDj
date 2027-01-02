@@ -13,6 +13,7 @@ Rectangle {
     signal libraryRequested()
     signal settingsRequested()
     property bool desktopLayoutAllowed: false
+    property url desktopBrandSource: ""
     color: th.bg
 
     // Self-contained Spectre fallback so legacy compatibility shells (e.g. Main.qml)
@@ -301,6 +302,16 @@ Rectangle {
         if(library.opened && liveView.remote && !liveView.libraryAllowed && library.rows.length) library.rows = []
     }
     property int zoom: 1
+    // Workstation time scale is measured in source beats, never a cosmetic animation.
+    // It stays stable when the rate changes, and both synced decks cover the same beat count.
+    function waveSourceSpan(t, beatScale) {
+        const rate = Math.max(1, Number(t && t.rate || 48000))
+        const z = Math.max(1, Number(liveView.zoom || 1))
+        if (!beatScale) return 10 * rate * Math.max(0.1, Number(t && t.speed || 1)) / z
+        const bpm = Number(t && t.bpm || 0)
+        // No invented 120 BPM grid: unknown tempo uses a calm source-time window.
+        return (isFinite(bpm) && bpm > 0 && bpm <= 400 ? 32 * rate * 60 / bpm : 16 * rate) / z
+    }
     property int big: -1
     property int selected: 0
     property bool hubOpen: false
@@ -505,6 +516,8 @@ Rectangle {
         property bool vertical: false
         readonly property real timeLength: vertical ? height : width
         readonly property real amplitudeDepth: vertical ? width : height
+        readonly property real sourceSpan: overview ? Math.max(1, Number(dataNow && dataNow.count || 1))
+            : liveView.waveSourceSpan(dataNow, liveView.desktopWorkstation)
         property int paintCount: 0
         property int paintRequestCount: 0
         readonly property bool desktopMotionBudget: !liveView.phone && !liveView.touchMixer
@@ -536,18 +549,16 @@ Rectangle {
         readonly property string renderKey: {
             const t = dataNow || ({})
             const wPx = Math.max(1, Math.round(timeLength))
-            const span = overview
-                ? Math.max(1, t.count || 1)
-                : (10 * Math.max(1, t.rate || 48000) * Math.max(0.1, t.speed || 1) / Math.max(1, liveView.zoom))
+            const span = sourceSpan
             const framesPerPx = Math.max(1, span / wPx)
             const framePx = Math.round((t.frame || 0) / framesPerPx)
-            return [t.count, framePx, t.rate, t.speed, t.bpm, t.beatFrame,
+            return [t.count, framePx, sourceSpan, t.rate, t.speed, t.bpm, t.beatFrame,
                     t.loop, t.start, t.end, String(t.cues || ""), liveView.zoom, overview,
                     vertical, waveFrameCount, logicalWaveBins, Number(mediaNow && mediaNow.mediaRev || 0), liveView.th.activeId].join("|")
         }
         readonly property string staticRenderKey: {
             const t = dataNow || ({})
-            return [t.count,t.rate,t.speed,t.bpm,t.beatFrame,t.loop,t.start,t.end,
+            return [t.count,sourceSpan,t.rate,t.speed,t.bpm,t.beatFrame,t.loop,t.start,t.end,
                     t.playing,t.scratching,String(t.cues || ""),liveView.zoom,overview,
                     vertical,waveFrameCount,logicalWaveBins,Number(mediaNow && mediaNow.mediaRev || 0),liveView.th.activeId].join("|")
         }
@@ -561,7 +572,7 @@ Rectangle {
                 requestPaint()
             }
         }
-        // The desktop sink and Canvas share a GUI event loop. Coalesce only
+        // Keep Canvas work bounded even with the independent Windows audio worker. Coalesce only
         // routine playing motion; geometry, content and gestures stay immediate.
         function scheduleMotionPaint() {
             if (!desktopMotionBudget || overview || !dataNow || !dataNow.playing ||
@@ -607,7 +618,7 @@ Rectangle {
                 rect(0, depth/2, len, 1)
                 return
             }
-            let span = overview ? t.count : (10 * t.rate * t.speed / Math.max(1, liveView.zoom))
+            let span = sourceSpan
             if(!(span > 0)) return
             let start = overview ? 0 : (t.frame - span / 2)
             function px(v){ return (v - start) * len / span }
@@ -769,8 +780,9 @@ Rectangle {
         Row {
             anchors.left: parent.left; anchors.leftMargin: 12
             anchors.verticalCenter: parent.verticalCenter; spacing: 5
+            Image { width: 24; height: 24; visible: source.toString().length > 0; source: liveView.desktopBrandSource; fillMode: Image.PreserveAspectFit; anchors.verticalCenter: parent.verticalCenter }
             Text { text: "PHANTOM"; color: liveView.th.textPrimary; font.bold: true; font.pixelSize: 17; anchors.verticalCenter: parent.verticalCenter }
-            Item { width: 35; height: 1 }
+            Item { width: 24; height: 1 }
             Key { text: "DJ"; width: 64; height: 28; highlighted: true; tint: liveView.th.accent; onClicked: liveView.workspaceRequested(0) }
             Key { text: "Library"; width: 76; height: 28; onClicked: liveView.libraryRequested() }
             Key { text: "Prepare"; width: 76; height: 28; onClicked: liveView.workspaceRequested(8) }
@@ -836,7 +848,7 @@ Rectangle {
                     let t = waveA.dataNow
                     const len = waveA.timeLength
                     if(pressed && startVertical === waveA.vertical && len > 0 && t && t.count > 0 && t.rate > 0 && t.speed > 0){
-                        let spanFrac = (10 * t.rate * t.speed / Math.max(1, liveView.zoom)) / t.count
+                        let spanFrac = waveA.sourceSpan / t.count
                         const pos = startVertical ? m.y : m.x
                         liveView.send(0, "seek", 0, Math.max(0, Math.min(1, startFrac - ((pos - startPos) / len) * spanFrac)))
                     }
@@ -864,7 +876,7 @@ Rectangle {
                     const b = liveView.deckSnapshots[1] || liveView.emptyTrack
                     return [a.count,a.rate,a.speed,a.bpm,a.beatFrame,a.syncState,a.gridConfirmed,a.playing,a.scratching,
                             b.count,b.rate,b.speed,b.bpm,b.beatFrame,b.syncState,b.gridConfirmed,b.playing,b.scratching,
-                            liveView.zoom,waveArena.vertical,liveView.th.activeId].join("|")
+                            liveView.zoom,waveArena.vertical,liveView.desktopWorkstation,liveView.th.activeId].join("|")
                 }
                 Timer { id: seamMotionTimer; repeat: false; onTriggered: phaseSeam.safeRequestPaint() }
                 readonly property string paintKey: {
@@ -879,11 +891,11 @@ Rectangle {
                     const a = liveView.deckSnapshots[0] || liveView.emptyTrack
                     const b = liveView.deckSnapshots[1] || liveView.emptyTrack
                     const wPx = Math.max(1, Math.round(waveArena.laneTimeLength))
-                    const spanA = 10 * Math.max(1, a.rate || 48000) * Math.max(0.1, a.speed || 1) / Math.max(1, liveView.zoom)
-                    const spanB = 10 * Math.max(1, b.rate || 48000) * Math.max(0.1, b.speed || 1) / Math.max(1, liveView.zoom)
+                    const spanA = liveView.waveSourceSpan(a, liveView.desktopWorkstation)
+                    const spanB = liveView.waveSourceSpan(b, liveView.desktopWorkstation)
                     const fpxA = Math.max(1, spanA / wPx)
                     const fpxB = Math.max(1, spanB / wPx)
-                    return [Math.round((a.frame || 0) / fpxA), a.count, a.rate, a.speed, a.bpm, a.beatFrame, a.syncState, a.gridConfirmed,
+                    return [Math.round((a.frame || 0) / fpxA), spanA, spanB, a.count, a.rate, a.speed, a.bpm, a.beatFrame, a.syncState, a.gridConfirmed,
                             Math.round((b.frame || 0) / fpxB), b.count, b.rate, b.speed, b.bpm, b.beatFrame, b.syncState, b.gridConfirmed,
                             liveView.zoom, waveArena.vertical, liveView.th.activeId].join("|")
                 }
@@ -933,7 +945,7 @@ Rectangle {
                     for(let dIdx = 0; dIdx < 2; dIdx++){
                         let t = liveView.deckSnapshots[dIdx]
                         if(!t || !t.count || !t.bpm || !(t.rate > 0) || !(t.speed > 0)) continue
-                        let span = 10 * t.rate * t.speed / Math.max(1, liveView.zoom)
+                        let span = liveView.waveSourceSpan(t, liveView.desktopWorkstation)
                         let start = t.frame - span / 2
                         let beat = t.rate * 60 / t.bpm
                         if(!(beat >= 100 && isFinite(beat))) continue
@@ -990,7 +1002,7 @@ Rectangle {
                     let t = waveB.dataNow
                     const len = waveB.timeLength
                     if(pressed && startVertical === waveB.vertical && len > 0 && t && t.count > 0 && t.rate > 0 && t.speed > 0){
-                        let spanFrac = (10 * t.rate * t.speed / Math.max(1, liveView.zoom)) / t.count
+                        let spanFrac = waveB.sourceSpan / t.count
                         const pos = startVertical ? m.y : m.x
                         liveView.send(1, "seek", 0, Math.max(0, Math.min(1, startFrac - ((pos - startPos) / len) * spanFrac)))
                     }
@@ -1510,8 +1522,9 @@ Rectangle {
                             readonly property color cueCol: liveView.cuePalette[index]
                             readonly property bool fxLit: d.mode === 3 && index < 6 && d.track.fxSlot === index
                             readonly property bool fxQueued: d.mode === 3 && ((index < 6 && d.track.fxPendingSlot === index) || (index === 6 && !!d.track.backJumpPending))
-                            ToolTip.visible: hovered && d.mode === 3 && (index < 6 || index === 6)
-                            ToolTip.text: index === 5 ? "Vinyl half speed; Key Lock off, base tempo at least 1×. FX Off restores base." : index === 6 ? (d.track.backJumpResult === 4 ? "Jump unavailable; retry when earlier audio is cached" : "Jump back two beats (known tempo and enough history)") : index === 2 ? "3/4 beat filtered delay" :
+                            readonly property string cueLabel: String((d.labels && d.labels[index]) || ("Cue " + (index + 1)))
+                            ToolTip.visible: hovered && ((d.workstation && d.mode === 0) || (d.mode === 3 && index < 7))
+                            ToolTip.text: d.mode === 0 ? cueLabel : index === 5 ? "Vinyl half speed; Key Lock off, base tempo at least 1×. FX Off restores base." : index === 6 ? (d.track.backJumpResult === 4 ? "Jump unavailable; retry when earlier audio is cached" : "Jump back two beats (known tempo and enough history)") : index === 2 ? "3/4 beat filtered delay" :
                                 (index === 3 || index === 4 ? "Four-beat sweep; holds until FX Off" : "Beat-based delay")
                             readonly property bool classicCue: d.mode === 0 && liveView.th.padSolidCueFill
                             enabled: d.mode === 3 ? (!liveView.remote && (index === 7 ||
@@ -1525,7 +1538,8 @@ Rectangle {
                             activeBorder: d.mode === 0 ? Qt.lighter(cueCol, 1.25) : d.ink
                             activeTextColor: classicCue && (index === 1 || index === 3) ? "#0B0D12" : "#FFFFFF"
                             highlighted: (d.mode === 0 && hasCue) || fxLit
-                            text: d.mode === 0 ? String((d.labels && d.labels[index]) || ("Cue " + (index + 1))).toUpperCase()
+                            Accessible.name: d.mode === 0 ? ("Hot cue " + (index + 1) + ": " + cueLabel) : text
+                            text: d.mode === 0 ? (d.workstation ? String(index + 1) : cueLabel.toUpperCase())
                                 : d.mode === 1 ? ("L " + d.loops[index])
                                 : d.mode === 2 ? ((d.jumps[index] > 0 ? "+" : "") + d.jumps[index])
                                 : d.mode === 3 ? (liveView.padFxNames[index] + (index === 5 && d.track.keyLock ? "\nKey Off" : index === 5 && Number(d.track.baseSpeed || 1)<1 ? "\n≥1×" : "") + (fxQueued ? "…" : (index === 6 && d.track.backJumpResult === 4 ? "\nRetry" : "")))
