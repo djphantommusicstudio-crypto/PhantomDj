@@ -1,3 +1,4 @@
+#include <sqlite3.h>
 #include <memory> // Heavy native engine fixtures must not exhaust the Windows thread stack.
 #include "phantom_link.hpp"
 #include "studio_backend.hpp"
@@ -172,6 +173,63 @@ private slots:
     QVERIFY(!grants.value("allowMixer").toBool() && !grants.value("allowLibrary").toBool());
     QTRY_VERIFY_WITH_TIMEOUT(!host->trustedDevices().first().toMap().value("revoked").toBool(),3000);
     QVERIFY(!host->trustedDevices().first().toMap().value("restorePending").toBool());
+  }
+
+  void testRevocationPersistsThroughDatabaseWriteFailure() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString hostDb=tmp.filePath(QStringLiteral("revoke-host.sqlite"));
+    auto host=std::make_unique<djfila::PhantomLinkService>(hostDb,QStringLiteral("Revocation Host"));
+    djfila::PhantomLinkService phone(tmp.filePath(QStringLiteral("revoke-phone.sqlite")),QStringLiteral("Phone"));
+    auto start=[&]{host->startHost(static_cast<int>(djfila::LinkOperatingMode::RemoteController),QStringLiteral("Revoke"),0,false);};
+    auto connectPhone=[&]{
+      phone.connectManual(QStringLiteral("127.0.0.1"),quint16(host->status().value("tcpPort").toUInt()),
+                           host->pairingInfo().value("pin").toString(),host->status().value("fingerprint").toString(),1);
+    };
+    start();
+    QTRY_VERIFY_WITH_TIMEOUT(host->status().value("tcpPort").toInt()>0,3000);
+    connectPhone();
+    QTRY_COMPARE_WITH_TIMEOUT(host->connectedControllers().size(),1,4000);
+    const QString id=host->connectedControllers().first().toMap().value("deviceId").toString();
+    QVERIFY(!id.isEmpty());
+    // Local test fixture: a deterministic SQLite write failure, independent
+    // of platform permissions or timing of a concurrent transaction.
+    sqlite3* db=nullptr;
+    const int opened=sqlite3_open(hostDb.toUtf8().constData(),&db);
+    std::unique_ptr<sqlite3,decltype(&sqlite3_close)> close(db,sqlite3_close);
+    QCOMPARE(opened,SQLITE_OK);
+    sqlite3_busy_timeout(db,1000);
+    QCOMPARE(sqlite3_exec(db,"CREATE TRIGGER test_revoke_failure BEFORE INSERT ON phantom_link_trusted_v1 "
+                            "WHEN NEW.revoked=1 BEGIN SELECT RAISE(ABORT,'simulated storage error'); END;",
+                            nullptr,nullptr,nullptr),SQLITE_OK);
+    host->revokeDevice(id);
+    QTRY_COMPARE_WITH_TIMEOUT(host->connectedControllers().size(),0,3000);
+    QTRY_VERIFY_WITH_TIMEOUT(host->status().value("revocationSavePending").toBool() && !host->status().value("revocationNotDurable").toBool(),3000);
+    QVERIFY(host->trustedDevices().first().toMap().value("revoked").toBool());
+    QVERIFY(host->trustedDevices().first().toMap().value("revocationDurable").toBool());
+    // Even before recovery of the database, the durable local safety record
+    // survives rehosting and keeps the controller blocked.
+    host.reset();
+    host=std::make_unique<djfila::PhantomLinkService>(hostDb,QStringLiteral("Revocation Host"));
+    start();
+    QTRY_VERIFY_WITH_TIMEOUT(host->status().value("tcpPort").toInt()>0,3000);
+    QTRY_VERIFY_WITH_TIMEOUT(!host->trustedDevices().isEmpty()&&host->trustedDevices().first().toMap().value("revoked").toBool(),3000);
+    QSignalSpy notice(&phone,&djfila::PhantomLinkService::linkNotice);
+    connectPhone();
+    QTRY_VERIFY_WITH_TIMEOUT(!notice.isEmpty()&&notice.last().first().toString().contains(QStringLiteral("REVOKED")),3000);
+    QCOMPARE(host->connectedControllers().size(),0);
+    host->restoreDevice(id); // cannot erase safety record while database write is pending
+    QTRY_VERIFY_WITH_TIMEOUT(!host->trustedDevices().first().toMap().value("restorePending").toBool(),1000);
+    QCOMPARE(sqlite3_exec(db,"DROP TRIGGER test_revoke_failure",nullptr,nullptr,nullptr),SQLITE_OK);
+    QTRY_VERIFY_WITH_TIMEOUT(!host->status().value("revocationSavePending").toBool(),4000);
+    host->restoreDevice(id);
+    QTRY_VERIFY_WITH_TIMEOUT(host->trustedDevices().first().toMap().value("restorePending").toBool(),3000);
+    connectPhone();
+    QTRY_COMPARE_WITH_TIMEOUT(host->pendingApprovals().size(),1,4000);
+    QCOMPARE(host->connectedControllers().size(),0);
+    host->approvePending(id,1,false,false,false);
+    QTRY_COMPARE_WITH_TIMEOUT(host->connectedControllers().size(),1,4000);
+    QVERIFY(!host->trustedDevices().first().toMap().value("revoked").toBool());
   }
 
   void testExplicitApprovalAndCollaborativeOwnership() {

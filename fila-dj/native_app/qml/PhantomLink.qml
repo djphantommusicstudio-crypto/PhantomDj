@@ -333,6 +333,19 @@ ScrollView {
                     }
                 }
 
+                // Storage failures must never look like a completed durable revoke.
+                Label {
+                    objectName: "phantomLinkRevocationSaveNotice"
+                    visible: !!root.st.revocationSavePending
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    color: root.tok("danger", "#EF4444")
+                    font.pixelSize: 12
+                    text: root.st.revocationNotDurable
+                        ? "A revoked device is blocked in this session, but its revocation could not be saved. Keep PHANTOM open while storage is restored."
+                        : "Revocation is saved locally. The trusted-device database update will retry."
+                }
+
                 // Quick session recovery / exit controls
                 Flow {
                     visible: root.isHost || root.isClient
@@ -1170,17 +1183,17 @@ ScrollView {
                                 Layout.fillWidth: true
                                 spacing: 8
                                 Label {
-                                    text: modelData.name + " [" + modelData.shortFp + "]" + (modelData.restorePending ? " · PAIR AGAIN" : (modelData.revoked ? " · REVOKED" : " · Trusted"))
+                                    text: modelData.name + " [" + modelData.shortFp + "]" + (modelData.revocationPending ? " · REVOKED / SAVING" : (modelData.restorePending ? " · PAIR AGAIN" : (modelData.revoked ? " · REVOKED" : " · Trusted")))
                                     color: modelData.revoked ? root.tok("danger", "#EF4444") : root.tok("textSecondary", "#B5BDD0")
                                     Layout.fillWidth: true
                                     elide: Text.ElideRight
                                 }
                                 Button {
                                     visible: root.isHost
-                                    text: modelData.revoked && !modelData.restorePending ? "Restore Access" : "Revoke Access"
+                                    text: modelData.revocationPending ? "Retry save" : (modelData.revoked && !modelData.restorePending ? "Restore Access" : "Revoke Access")
                                     implicitHeight: 44
                                     onClicked: {
-                                        if (modelData.revoked && !modelData.restorePending) {
+                                        if (modelData.revoked && !modelData.restorePending && !modelData.revocationPending) {
                                             restoreAccessDialog.deviceId = modelData.deviceId
                                             restoreAccessDialog.deviceName = modelData.name
                                             restoreAccessDialog.open()

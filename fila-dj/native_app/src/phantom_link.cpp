@@ -1,6 +1,8 @@
 #include "phantom_link.hpp"
 
 #include <QDateTime>
+#include <QCryptographicHash>
+#include <QSaveFile>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -509,18 +511,28 @@ public slots:
 
   void revokeDevice(const QString& deviceId) {
     if (role_ != Role::Host) return;
-    if (auto tr = trusted_.find(deviceId); tr != trusted_.end()) {
-      tr->second.revoked = true;
-      tr->second.restorePending = false;
-      saveTrustedDevice(tr->second.deviceId, tr->second.name, tr->second.pubEd,
-                        tr->second.deckMask, tr->second.allowMixer, tr->second.allowLibrary,
-                        tr->second.allowTransfer, true);
-    }
+    auto tr = trusted_.find(deviceId);
+    if (tr == trusted_.end()) return;
+    // Release and deny in memory before attempting storage. A failed write
+    // must never leave a live remote controller authorized.
+    auto& rec = tr->second;
+    rec.revoked = true;
+    rec.restorePending = false;
+    rec.deckMask = 0;
+    rec.allowMixer = rec.allowLibrary = rec.allowTransfer = false;
+    rec.revocationPending = true;
+    rec.revocationDurable = false;
     if (auto it = peersById_.find(deviceId); it != peersById_.end()) {
       sendPeerEncrypted(*it->second, LinkMsgType::Error, {{"code", "REVOKED"}, {"message", "Access revoked by host"}});
-      closeHostPeer(it->second->socket, true);
+      closeHostPeer(it->second->socket, false);
     }
-    emit notice(QStringLiteral("Revoked device access: %1").arg(deviceId.left(12)));
+    tryPersistRevocation(rec);
+    if (!rec.revocationDurable)
+      emit notice(QStringLiteral("Controller disconnected and blocked for this session. Revocation could not be saved; keep PHANTOM open until storage is writable."));
+    else if (rec.revocationPending)
+      emit notice(QStringLiteral("Device revoked. Local safety record saved; database update will retry."));
+    else
+      emit notice(QStringLiteral("Revoked device access: %1").arg(deviceId.left(12)));
     emitSnapshot();
   }
 
@@ -528,13 +540,13 @@ public slots:
     // Only the local host operator can make a revoked device eligible to pair again.
     if (role_ != Role::Host) return;
     auto it = trusted_.find(deviceId);
-    if (it == trusted_.end() || !it->second.revoked || it->second.restorePending) return;
+    if (it == trusted_.end() || !it->second.revoked || it->second.restorePending || it->second.revocationPending) return;
     sqlite3_stmt* stmt = nullptr;
     const QByteArray id = deviceId.toUtf8();
     // State 2 allows a *new* PIN-authenticated request, but never old grants.
     // Persist before changing memory: a write failure must leave access revoked.
     const bool saved = db_ && sqlite3_prepare_v2(db_,
-      "UPDATE phantom_link_trusted_v1 SET revoked=2, deck_mask=0, allow_mixer=0, allow_library=0, allow_transfer=0 WHERE device_id=? AND revoked=1",
+      "UPDATE phantom_link_trusted_v1 SET revoked=2, deck_mask=0, allow_mixer=0, allow_library=0, allow_transfer=0 WHERE device_id=? AND revoked IN (1,2)",
       -1, &stmt, nullptr) == SQLITE_OK &&
       sqlite3_bind_text(stmt, 1, id.constData(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
       sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db_) == 1;
@@ -543,8 +555,16 @@ public slots:
       emit notice(QStringLiteral("Could not restore device access. The device remains revoked."));
       return;
     }
+    // Only discard the durable safety record after SQLite has persisted an
+    // approval-required state. Failed removal leaves the device revoked.
+    const auto marker = revocationMarkerPath(deviceId);
+    if (!marker.isEmpty() && QFileInfo::exists(marker) && !QFile::remove(marker)) {
+      emit notice(QStringLiteral("Could not clear the local revocation record. Device remains revoked."));
+      return;
+    }
     auto& rec = it->second;
     rec.restorePending = true;
+    rec.revocationDurable = false;
     rec.deckMask = 0;
     rec.allowMixer = rec.allowLibrary = rec.allowTransfer = false;
     // Discard any held prior session. Re-pairing never adopts old permissions.
@@ -808,6 +828,8 @@ private:
     bool revoked{false};
     // SQLite revoked=2 is still denied auto-trust, including in older builds.
     bool restorePending{false};
+    bool revocationPending{false};
+    bool revocationDurable{false};
     qint64 lastSeenMs{0};
   };
 
@@ -851,6 +873,7 @@ private:
       return;
     }
     if (sqlite3_open(sqlitePath_.toUtf8().constData(), &db_) != SQLITE_OK) {
+      if (db_) sqlite3_close(db_);
       db_ = nullptr;
       identity_ = DeviceIdentity::generate();
       return;
@@ -912,7 +935,16 @@ private:
         const int restriction = sqlite3_column_int(stmt, 7);
         rec.revoked = restriction != 0;
         rec.restorePending = restriction == 2;
-        if (rec.restorePending) {
+        const bool safetyRecord = hasRevocationMarker(rec.deviceId);
+        if (safetyRecord) {
+          rec.revoked = true;
+          rec.restorePending = false;
+          rec.revocationPending = restriction != 1;
+          rec.revocationDurable = true;
+        } else {
+          rec.revocationDurable = restriction == 1;
+        }
+        if (rec.revoked) {
           rec.deckMask = 0;
           rec.allowMixer = false;
           rec.allowLibrary = false;
@@ -922,6 +954,66 @@ private:
       }
     }
     sqlite3_finalize(stmt);
+  }
+
+  QString revocationMarkerPath(const QString& deviceId) const {
+    if (sqlitePath_.isEmpty() || sqlitePath_ == QLatin1String(":memory:")) return {};
+    // Hash even internally generated IDs before using them in a file path.
+    const auto suffix = QCryptographicHash::hash(deviceId.toUtf8(), QCryptographicHash::Sha256).toHex();
+    return sqlitePath_ + QStringLiteral(".revoked-") + QString::fromLatin1(suffix);
+  }
+
+  bool hasRevocationMarker(const QString& deviceId) const {
+    const auto path = revocationMarkerPath(deviceId);
+    return !path.isEmpty() && QFileInfo::exists(path);
+  }
+
+  bool writeRevocationMarker(const QString& deviceId) const {
+    const auto path = revocationMarkerPath(deviceId);
+    if (path.isEmpty()) return false;
+    if (QFileInfo::exists(path)) return true;
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    const QByteArray record("revoked\n");
+    return file.open(QIODevice::WriteOnly) && file.write(record) == record.size() && file.commit();
+  }
+
+  bool persistTrustedRecord(const TrustedRecord& rec, bool nonBlocking = false) {
+    if (!db_) return false;
+    // Retry revocations without waiting on a busy SQLite writer. This
+    // worker also handles controller heartbeat and gesture cleanup.
+    if (nonBlocking) sqlite3_busy_timeout(db_, 0);
+    sqlite3_stmt* stmt = nullptr;
+    const auto id = rec.deviceId.toUtf8(), name = rec.name.toUtf8();
+    const bool saved = sqlite3_prepare_v2(db_,
+      "INSERT OR REPLACE INTO phantom_link_trusted_v1 VALUES(?,?,?,?,?,?,?,?,?)",
+      -1, &stmt, nullptr) == SQLITE_OK &&
+      sqlite3_bind_text(stmt, 1, id.constData(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+      sqlite3_bind_text(stmt, 2, name.constData(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+      sqlite3_bind_blob(stmt, 3, rec.pubEd.data(), 32, SQLITE_TRANSIENT) == SQLITE_OK &&
+      sqlite3_bind_int(stmt, 4, rec.deckMask) == SQLITE_OK &&
+      sqlite3_bind_int(stmt, 5, rec.allowMixer ? 1 : 0) == SQLITE_OK &&
+      sqlite3_bind_int(stmt, 6, rec.allowLibrary ? 1 : 0) == SQLITE_OK &&
+      sqlite3_bind_int(stmt, 7, rec.allowTransfer ? 1 : 0) == SQLITE_OK &&
+      sqlite3_bind_int(stmt, 8, rec.revoked ? (rec.restorePending ? 2 : 1) : 0) == SQLITE_OK &&
+      sqlite3_bind_int64(stmt, 9, rec.lastSeenMs) == SQLITE_OK &&
+      sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db_) == 1;
+    sqlite3_finalize(stmt);
+    if (nonBlocking) sqlite3_busy_timeout(db_, 1000);
+    return saved;
+  }
+
+  void tryPersistRevocation(TrustedRecord& rec) {
+    if (!rec.revocationPending) return;
+    if (persistTrustedRecord(rec, true)) {
+      rec.revocationPending = false;
+      rec.revocationDurable = true;
+    } else if (!rec.revocationDurable) {
+      // SQLite may be locked or its schema unavailable while the local
+      // directory remains writable. An atomic record denies auto-trust
+      // across restart; it is cleared only after explicit Restore Access.
+      rec.revocationDurable = writeRevocationMarker(rec.deviceId);
+    }
   }
 
   void saveTrustedDevice(const QString& deviceId, const QString& name, const std::array<std::uint8_t, 32>& pubEd,
@@ -938,25 +1030,8 @@ private:
     rec.lastSeenMs = QDateTime::currentMSecsSinceEpoch();
     trusted_[deviceId] = rec;
 
-    if (!db_) return;
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_,
-                           "INSERT OR REPLACE INTO phantom_link_trusted_v1 VALUES(?,?,?,?,?,?,?,?,?)",
-                           -1, &stmt, nullptr) == SQLITE_OK) {
-      const QByteArray idUtf = deviceId.toUtf8();
-      const QByteArray nmUtf = name.toUtf8();
-      sqlite3_bind_text(stmt, 1, idUtf.constData(), -1, SQLITE_TRANSIENT);
-      sqlite3_bind_text(stmt, 2, nmUtf.constData(), -1, SQLITE_TRANSIENT);
-      sqlite3_bind_blob(stmt, 3, pubEd.data(), 32, SQLITE_TRANSIENT);
-      sqlite3_bind_int(stmt, 4, deckMask);
-      sqlite3_bind_int(stmt, 5, allowMixer ? 1 : 0);
-      sqlite3_bind_int(stmt, 6, allowLibrary ? 1 : 0);
-      sqlite3_bind_int(stmt, 7, allowTransfer ? 1 : 0);
-      sqlite3_bind_int(stmt, 8, revoked ? 1 : 0);
-      sqlite3_bind_int64(stmt, 9, rec.lastSeenMs);
-      sqlite3_step(stmt);
-    }
-    sqlite3_finalize(stmt);
+    if (!persistTrustedRecord(rec))
+      emit notice(QStringLiteral("Could not save trusted device changes to local storage."));
   }
 
   void stopDiscoverySockets() {
@@ -1389,7 +1464,7 @@ private:
     peer.keysReady = true;
 
     const auto trIt = trusted_.find(peer.deviceId);
-    const bool alreadyTrusted = (trIt != trusted_.end() && !trIt->second.revoked);
+    const bool alreadyTrusted = (trIt != trusted_.end() && !trIt->second.revoked && !hasRevocationMarker(peer.deviceId));
 
     const QJsonObject resp{
       {"hostName", deviceName_},
@@ -1448,7 +1523,7 @@ private:
       const auto nowSteady = std::chrono::steady_clock::now();
       const auto trIt = trusted_.find(peer.deviceId);
       const bool restorePending = trIt != trusted_.end() && trIt->second.restorePending;
-      if (trIt != trusted_.end() && trIt->second.revoked && !restorePending) {
+      if (hasRevocationMarker(peer.deviceId) || (trIt != trusted_.end() && trIt->second.revoked && !restorePending)) {
         sendPeerEncrypted(peer, LinkMsgType::Error, {{"code", "REVOKED"}, {"message", "Device access revoked"}});
         return false;
       }
@@ -1952,8 +2027,13 @@ private:
       // Persist authenticated host identity on the client so future Wi-Fi scans
       // recognize it as already paired and enable one-tap zero-PIN reconnect.
       if (!connectedHostDeviceId_.isEmpty()) {
-        saveTrustedDevice(connectedHostDeviceId_, connectedHostName_, connectedHostPubEd_,
-                          clientDeckMask_, clientAllowMixer_, clientAllowLibrary_, false, false);
+        const auto prior = trusted_.find(connectedHostDeviceId_);
+        // Acting as a client must not silently undo a prior host-side
+        // revocation of that identity. Only local Restore Access may do so.
+        if (!hasRevocationMarker(connectedHostDeviceId_) &&
+            (prior == trusted_.end() || !prior->second.revoked))
+          saveTrustedDevice(connectedHostDeviceId_, connectedHostName_, connectedHostPubEd_,
+                            clientDeckMask_, clientAllowMixer_, clientAllowLibrary_, false, false);
       }
       // Prime UDP path immediately with an authenticated ping so Host binds our UDP endpoint
       sendClientPing();
@@ -2076,6 +2156,17 @@ private:
   // ==========================================================================
   void onHeartbeatTick() {
     const qint64 now = monoMs();
+    for (auto& [id, rec] : trusted_) {
+      if (!rec.revocationPending) continue;
+      const bool wasDurable = rec.revocationDurable;
+      tryPersistRevocation(rec);
+      if (!rec.revocationPending || rec.revocationDurable != wasDurable) {
+        emit notice(rec.revocationPending ? QStringLiteral("Local revocation record saved. Database update will retry.")
+                                         : QStringLiteral("Device revocation saved."));
+        emitSnapshot();
+      }
+      break; // bound storage work per heartbeat
+    }
     if (role_ == Role::Host) {
       announceHostOnLan();
       std::vector<QTcpSocket*> dead;
@@ -2138,6 +2229,10 @@ private:
     st["port"] = st["tcpPort"]; // legacy alias
     st["offline"] = true;
     st["requireApproval"] = requireApproval_;
+    st["revocationSavePending"] = std::any_of(trusted_.begin(), trusted_.end(),
+        [](const auto& item){ return item.second.revocationPending; });
+    st["revocationNotDurable"] = std::any_of(trusted_.begin(), trusted_.end(),
+        [](const auto& item){ return item.second.revocationPending && !item.second.revocationDurable; });
     st["connectedHostName"] = connectedHostName_;
     st["connectedHostFp"] = connectedHostFp_;
     st["targetIp"] = targetIp_;
@@ -2211,6 +2306,8 @@ private:
         {"allowTransfer", t.allowTransfer},
         {"revoked", t.revoked},
         {"restorePending", t.restorePending},
+        {"revocationPending", t.revocationPending},
+        {"revocationDurable", t.revocationDurable},
         {"lastSeenMs", t.lastSeenMs}
       });
     }
