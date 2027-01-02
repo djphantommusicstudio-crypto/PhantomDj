@@ -145,7 +145,7 @@ Drawer {
             color: midiDrawer.tok("textSecondary", "#B5BDD0")
             text: "Profile: " + (midiDrawer.statusData.profileName || "Default Controller")
                 + " · " + (midiDrawer.statusData.mappingCount || 0) + " mapped controls"
-                + (midiDrawer.statusData.profileName === "Vestax VCI-300 - Basic" ? "\nBasic mixer, play, sync and hot cues ready. Pitch, jog and LEDs require full controller support." : "")
+                + (midiDrawer.statusData.profileName === "Vestax VCI-300 - Basic" ? "\nNative paired jog, touch and pitch decode; factory mixer and transport controls. Pitch Shift buttons use momentary bend. LED feedback not supported. Custom mappings take priority; remove only a conflicting jog/pitch mapping if needed." : "")
         }
         // Device selection
         GridLayout {
@@ -370,7 +370,7 @@ Drawer {
             model: midiDrawer.monitorData
             delegate: Label {
                 width: ListView.view ? ListView.view.width : 0
-                text: (modelData.outgoing ? "OUT " : "IN  ") + modelData.key + " val=" + modelData.data2 + " [" + modelData.device + "]"
+                text: (modelData.outgoing ? "OUT " : "IN  ") + modelData.hex + " (" + modelData.key + " val=" + modelData.data2 + ") t=" + modelData.timestampMs + "ms [" + modelData.device + "]"
                 color: modelData.outgoing ? midiDrawer.tok("ok", "#22C55E") : midiDrawer.tok("textMuted", "#8793A8")
                 font.family: "monospace"
                 font.pixelSize: 11

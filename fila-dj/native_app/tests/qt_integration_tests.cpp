@@ -3097,7 +3097,7 @@ private slots:
     // Same manager and actual backend dispatch used when VCI-300 connects.
     studio.clearMidiMappings();
     QVERIFY(studio.midi_.installVestaxVci300BasicIfEmpty("VCI 300 DJ Controller"));
-    QCOMPARE(studio.midiMappings().size(),19);
+    QCOMPARE(studio.midiMappings().size(),40);
     studio.injectMidiMessage(0xB0,0x18,0,"VCI 300 DJ Controller");
     QVERIFY(std::abs(studio.value(0)) < 1e-3);
     studio.injectMidiMessage(0xB0,0x18,127,"Unrelated USB MIDI");
@@ -3108,33 +3108,57 @@ private slots:
     // Exercise physical VCI-300 messages through the same Qt backend used
     // for WinMM, rather than mapping either half to the generic encoder.
     const auto originalRate=studio.state(0).value("speed").toDouble();
-    studio.injectMidiMessage(0xb0,0x1c,0,"VCI 300 DJ Controller");
-    studio.injectMidiMessage(0xb0,0x3c,0,"VCI 300 DJ Controller");
-    studio.injectMidiMessage(0x90,0x53,127,"VCI 300 DJ Controller");
+    studio.injectMidiMessage(0xb0,0x1c,0,"2- Vestax VCI-300");
+    studio.injectMidiMessage(0xb0,0x3c,0,"2- Vestax VCI-300");
+    studio.injectMidiMessage(0x90,0x53,127,"2- Vestax VCI-300");
     QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("scratching").toBool(),1000);
-    studio.injectMidiMessage(0xb0,0x1c,0,"VCI 300 DJ Controller");
-    studio.injectMidiMessage(0xb0,0x3c,2,"VCI 300 DJ Controller");
+    studio.injectMidiMessage(0xb0,0x1c,0,"2- Vestax VCI-300");
+    studio.injectMidiMessage(0xb0,0x3c,2,"2- Vestax VCI-300");
     QTest::qWait(70); // stationary held finger freezes rather than auto-releases
     QVERIFY(studio.state(0).value("scratching").toBool());
     studio.audioIo().beginDeckChange();
     const auto frozenVelocity=studio.audioEngine().deck(0).scratchVelocity;
     studio.audioIo().endDeckChange();
     QVERIFY(std::abs(frozenVelocity)<1e-6f);
-    studio.injectMidiMessage(0x80,0x53,64,"VCI 300 DJ Controller");
+    studio.injectMidiMessage(0x80,0x53,64,"2- Vestax VCI-300");
     QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0).value("scratching").toBool(),1000);
     QVERIFY(studio.state(0).value("playing").toBool());
     QVERIFY(std::abs(studio.state(0).value("speed").toDouble()-originalRate)<.001);
-    studio.injectMidiMessage(0xb0,0x1c,0,"VCI 300 DJ Controller");
-    studio.injectMidiMessage(0xb0,0x3c,4,"VCI 300 DJ Controller"); // rim nudge
+    studio.injectMidiMessage(0xb0,0x1c,0,"2- Vestax VCI-300");
+    studio.injectMidiMessage(0xb0,0x3c,4,"2- Vestax VCI-300"); // rim nudge
     QVERIFY(!studio.state(0).value("scratching").toBool());
     QVERIFY(std::abs(studio.state(0).value("speed").toDouble()-originalRate)<.001);
-    studio.injectMidiMessage(0xb0,0x0d,0,"VCI 300 DJ Controller");
-    studio.injectMidiMessage(0xb0,0x2d,0,"VCI 300 DJ Controller");
-    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("speed").toDouble()-1.06)<.001,1000);
-    studio.injectMidiMessage(0xb0,0x0d,64,"VCI 300 DJ Controller");
-    studio.injectMidiMessage(0xb0,0x2d,0,"VCI 300 DJ Controller");
+    studio.injectMidiMessage(0xb0,0x0d,0,"2- Vestax VCI-300");
+    studio.injectMidiMessage(0xb0,0x2d,0,"2- Vestax VCI-300");
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("speed").toDouble()-.94)<.001,1000);
+    studio.injectMidiMessage(0xb0,0x0d,64,"2- Vestax VCI-300");
+    studio.injectMidiMessage(0xb0,0x2d,0,"2- Vestax VCI-300");
     QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("speed").toDouble()-1.0)<.001,1000);
-    studio.injectMidiMessage(0x90,0x54,127,"VCI 300 DJ Controller");
+    // Raw diagnostics, fine fader steps, and stage lock release a stationary
+    // hold without changing either deck's rate or transport.
+    const auto packetLog=studio.midiMonitorLog();
+    QVERIFY(!packetLog.isEmpty());
+    QVERIFY(packetLog.last().toMap().contains("hex"));
+    QVERIFY(packetLog.last().toMap().contains("timestampMs"));
+    studio.injectMidiMessage(0xb0,0x2d,96,"2- Vestax VCI-300");
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("speed").toDouble()>1.0005,1000);
+    studio.injectMidiMessage(0xb0,0x2d,0,"2- Vestax VCI-300");
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("speed").toDouble()-1.0)<.001,1000);
+    studio.injectMidiMessage(0xb0,0x19,64,"2- Vestax VCI-300");
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("cueMix").toDouble()-64./127.)<.01,1000);
+    studio.injectMidiMessage(0xb0,0x0e,100,"2- Vestax VCI-300");
+    QTRY_VERIFY_WITH_TIMEOUT(std::abs(studio.state(0).value("trim").toDouble()-200./127.)<.01,1000);
+    const auto oldKey=studio.state(0).value("keyLock").toBool();
+    studio.injectMidiMessage(0x90,0x26,127,"2- Vestax VCI-300");
+    studio.injectMidiMessage(0x80,0x26,0,"2- Vestax VCI-300");
+    QTRY_COMPARE_WITH_TIMEOUT(studio.state(0).value("keyLock").toBool(),!oldKey,1000);
+    studio.injectMidiMessage(0x90,0x53,127,"2- Vestax VCI-300");
+    QTRY_VERIFY_WITH_TIMEOUT(studio.state(0).value("scratching").toBool(),1000);
+    studio.setStageView(true);
+    QTRY_VERIFY_WITH_TIMEOUT(!studio.state(0).value("scratching").toBool(),1000);
+    studio.setStageView(false);
+    studio.injectMidiMessage(0x80,0x53,64,"2- Vestax VCI-300");
+    studio.injectMidiMessage(0x90,0x54,127,"2- Vestax VCI-300");
     QTRY_VERIFY_WITH_TIMEOUT(studio.state(1).value("scratching").toBool(),1000);
     studio.disconnectMidi(); // even a stationary top touch must release
     QTRY_VERIFY_WITH_TIMEOUT(!studio.state(1).value("scratching").toBool(),1000);

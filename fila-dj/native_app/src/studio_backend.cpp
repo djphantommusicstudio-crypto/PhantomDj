@@ -429,8 +429,10 @@ StudioBackend::StudioBackend(QObject* parent)
 #endif
 
   connect(qGuiApp,&QGuiApplication::applicationStateChanged,this,[this](Qt::ApplicationState state){
-    if(state==Qt::ApplicationSuspended || state==Qt::ApplicationHidden)
+    if(state==Qt::ApplicationSuspended || state==Qt::ApplicationHidden) {
+      releaseMidiJogs();
       for(int i=0;i<4;++i)submitControl({AudioControlOp::PadFxReset,i});
+    }
   });
 
   // Embedded local Phantom Link networking callbacks (never blocks real-time audio thread)
@@ -685,7 +687,7 @@ void StudioBackend::setConcertMode(bool on) {
   // Switching DJ Mode <-> Concert Mode NEVER stops playback or recreates the audio device.
   if (on && ghostEnabled_) stopGhostMix(QStringLiteral("Ghost Mix off: Concert Mode"));
   if (on && automix_) endAutomix("Concert Mode");
-  if (on) {releaseTransportCues();for(int i=0;i<4;++i)submitControl({AudioControlOp::PadFxReset,i});}
+  if (on) {releaseMidiJogs();releaseTransportCues();for(int i=0;i<4;++i)submitControl({AudioControlOp::PadFxReset,i});}
   concertMode_ = on;
   pauseIndex_=platformBackground_ || on || cooldownTicks_>0 || recorder_.active();
   emit modeChanged();
@@ -694,7 +696,7 @@ void StudioBackend::setConcertMode(bool on) {
 void StudioBackend::setStageView(bool on) {
   if (stageView_ == on) return;
   if (on && ghostEnabled_) stopGhostMix(QStringLiteral("Ghost Mix off: Stage View"));
-  if (on) {releaseTransportCues();for(int i=0;i<4;++i)submitControl({AudioControlOp::PadFxReset,i});}
+  if (on) {releaseMidiJogs();releaseTransportCues();for(int i=0;i<4;++i)submitControl({AudioControlOp::PadFxReset,i});}
   stageView_ = on;
   emit modeChanged();
 }
@@ -702,7 +704,7 @@ void StudioBackend::setStageView(bool on) {
 void StudioBackend::setControlsLocked(bool on) {
   if (controlsLocked_ == on) return;
   if (on && ghostEnabled_) stopGhostMix(QStringLiteral("Ghost Mix off: controls locked"));
-  if (on) {releaseTransportCues();for(int i=0;i<4;++i)submitControl({AudioControlOp::PadFxReset,i});}
+  if (on) {releaseMidiJogs();releaseTransportCues();for(int i=0;i<4;++i)submitControl({AudioControlOp::PadFxReset,i});}
   controlsLocked_ = on;
   emit safetyChanged();
 }
@@ -932,6 +934,7 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
     return false;
   }
   const auto librarySnapshot=library_;
+  releaseMidiVciDeck(id);
   transportCue(id,false,cuePressToken_[id]);
   if (previewDeck_ == id) stopTransitionPreview();
   if (automix_ && !mixInternalLoad_ && id<2) endAutomix("Manual track load");
@@ -1029,6 +1032,7 @@ bool StudioBackend::openTrackInternal(int id,const QString& file,bool explicitIm
       if (!ok) ghostTrackLoaded(id,gen,false);
       if (!ok && mixLoading_==id) endAutomix("Queued track unavailable");
       if (!ok) { recoveryLoaded(id,gen,false); emit problem("Decode failed. Check file and local FFmpeg tools: "+path); return; }
+      releaseMidiVciDeck(id);
       transportCue(id,false,cuePressToken_[id]);
       audioIo_.beginDeckChange();
       // For an unattended load, validate the actual render-owned deck under
@@ -1292,6 +1296,7 @@ bool StudioBackend::loadDemoTracks() {
     }
     const QString nm = d == 0 ? QStringLiteral("DjFila_Native_Groove_A.wav") : QStringLiteral("DjFila_Native_Synth_B.wav");
     const auto analysis = smart_.analyzeSync(L, R, sr, nm.toStdString(), nm.toStdString());
+    releaseMidiVciDeck(d);
     ++generation_[d];
     deckMeta_[d].path.clear();
     deckMeta_[d].cover.clear();

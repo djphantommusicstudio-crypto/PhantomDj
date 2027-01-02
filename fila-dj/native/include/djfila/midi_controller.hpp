@@ -153,7 +153,7 @@ private:
                              uint64_t timestampMs,MidiControlEvent& event);
   struct VestaxJogState {
     int high{-1}, position{-1}, pitchHigh{-1};
-    uint64_t highTime{}, positionTime{}, pitchHighTime{};
+    uint64_t highTime{}, positionTime{}, pitchHighTime{}, lastInterval{4};
     bool scratchMode{true}, touched{}, scratchButtonDown{};
   };
   std::array<VestaxJogState,2> vestaxJogs_{};

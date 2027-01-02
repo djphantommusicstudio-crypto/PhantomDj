@@ -1225,9 +1225,9 @@ void testVestaxVci300Platter() {
   send(0xb0,0x2d,0,212);send(0xb0,0x33,96,212);
   assert(events.size()==count+2);
   assert(events[count].target=="deckA.vciTempo" && events[count].normalizedValue==.5f);
-  assert(events[count+1].target=="deckB.vciTempo" && events[count+1].normalizedValue==0.f);
+  assert(events[count+1].target=="deckB.vciTempo" && events[count+1].normalizedValue==1.f);
   send(0xb0,0x0d,0,213);send(0xb0,0x2d,0,213);
-  assert(events.back().normalizedValue==1.f);
+  assert(events.back().normalizedValue==0.f);
   count=events.size();send(0xb0,0x0d,12,214);send(0xb0,0x2d,3,214);
   assert(events.size()==count);
 
@@ -1236,6 +1236,39 @@ void testVestaxVci300Platter() {
   send(0xb0,0x1c,65,215);
   assert(events.back().target=="deckA.jog" && events.back().relativeDelta==1.f);
   count=events.size();send(0xb0,0x3c,0,215);assert(events.size()==count);
+
+  // A Windows USB instance/suffix and existing non-factory profile do
+  // not disable the native gestures. Explicit custom packet ownership wins.
+  MidiControllerManager saved;
+  saved.addOrUpdateMapping({"b0:1:24","mixer.master",MidiControlType::Fader});
+  std::vector<MidiControlEvent> native;
+  saved.setControlCallback([&](const MidiControlEvent& e){native.push_back(e);});
+  auto vin=[&](int st,int k,int v,uint64_t ts){saved.processIncomingMessage(st,k,v,"2- Vestax VCI-300",ts);};
+  vin(0x90,0x53,127,300);assert(native.back().target=="deckA.vciTouch");
+  vin(0xb0,0x1c,0,301);vin(0xb0,0x3c,0,301);
+  vin(0xb0,0x1c,0,305);vin(0xb0,0x3c,3,305);
+  const auto ordinary=native.back().platterVelocity;
+  vin(0xb0,0x1c,0,305);vin(0xb0,0x3c,6,305);
+  assert(native.back().target=="deckA.vciScratch" && native.back().platterVelocity==ordinary);
+  vin(0x80,0x53,64,306);assert(!native.back().pressed);
+  vin(0xb0,0x0d,64,310);vin(0xb0,0x2d,0,311);
+  assert(native.back().normalizedValue==.5f);
+  vin(0xb0,0x2d,32,800);assert(native.back().normalizedValue>.5f);
+  vin(0xb0,0x18,64,801);assert(native.back().target=="mixer.master");
+  assert(saved.mappings().size()==1);
+  for(const auto name:{"2- Vestax VCI-300","2- VCI 300 DJ Controlle","VCI-300 MIDI","VESTAX VCI-300 (1)"})
+    assert(MidiControllerManager::isVestaxVci300DeviceName(name));
+  for(const auto name:{"VCI-3000","VCI-3000 (1)","Vestax VCI-100","VCI-380","VCI-400","Other VCI-300"})
+    assert(!MidiControllerManager::isVestaxVci300DeviceName(name));
+
+  MidiControllerManager oldFactory;
+  oldFactory.setProfileMetadata("Vestax VCI-300 - Basic","Vestax","VCI-300");
+  oldFactory.addOrUpdateMapping({"b0:1:24","mixer.master",MidiControlType::Fader});
+  assert(oldFactory.installVestaxVci300BasicIfEmpty("2- Vestax VCI-300"));
+  assert(oldFactory.mappings().size()==40);
+  const auto upgraded=oldFactory.mappings();
+  assert(std::any_of(upgraded.begin(),upgraded.end(),[](const auto& e){return e.midiKey=="b0:1:24" && e.target=="mixer.master";}));
+  assert(!oldFactory.installVestaxVci300BasicIfEmpty("2- Vestax VCI-300"));
 
   // Render-owner test: starting/holding/releasing scratching, preserving
   // generic scratch ownership, nudge expiry and track epoch guards.
@@ -1356,7 +1389,7 @@ void testMidiControllerAndLearn() {
   assert(MidiControllerManager::preferredVestaxVci300Input({{7,"VCI 300 DJ Controller",true,false},{8,"Other",true,true}})==-1);
   assert(!factory.installVestaxVci300BasicIfEmpty("Unknown Controller"));
   assert(factory.installVestaxVci300BasicIfEmpty("VCI 300 DJ Controller"));
-  assert(factory.mappings().size()==19);
+  assert(factory.mappings().size()==40);
   assert(!factory.installVestaxVci300BasicIfEmpty("VCI 300 DJ Controller"));
   std::vector<MidiControlEvent> factoryEvents;
   factory.setControlCallback([&](const MidiControlEvent& e){factoryEvents.push_back(e);});

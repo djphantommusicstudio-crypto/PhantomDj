@@ -169,8 +169,30 @@ MidiControllerManager::~MidiControllerManager() {
 bool MidiControllerManager::isVestaxVci300DeviceName(const std::string& name) {
   std::string key;
   for (unsigned char c:name) if (std::isalnum(c)) key.push_back(char(std::tolower(c)));
-  return key=="vci300djcontroller" || key=="vci300" || key=="vestaxvci300" ||
-         key=="vci300mkii" || key=="vci300mkiidjcontroller" || key=="vestaxvci300mkii";
+  // WinMM may prepend a numeric USB instance and append a port suffix.
+  // Accept only explicit model tokens and known/truncated descriptor suffixes.
+  const auto first=key.find_first_not_of("0123456789");
+  if(first==std::string::npos)return false;
+  key.erase(0,first);
+  if(key.starts_with("vestax"))key.erase(0,6);
+  if(!key.starts_with("vci300"))return false;
+  key.erase(0,6);
+  if(key.starts_with("mkii"))key.erase(0,4);
+  if(key.starts_with("djcontroller"))key.erase(0,12);
+  else if(key=="djcontrolle" || key=="djcontroll" || key=="djcontrol")return true;
+  bool portSuffix=false;
+  if(key.starts_with("midi")){key.erase(0,4);portSuffix=true;}
+  if(key.starts_with("port")){key.erase(0,4);portSuffix=true;}
+  if(key.empty())return true;
+  if(key.find_first_not_of("0123456789")!=std::string::npos)return false;
+  // A bare trailing digit would admit VCI-3000. Require that the digits
+  // come from the explicit port suffix or a matching parenthesized instance.
+  if(portSuffix)return true;
+  const auto left=name.rfind('('),right=name.rfind(')');
+  if(left==std::string::npos || right==std::string::npos || right<=left)return false;
+  std::string instance;
+  for(size_t x=left+1;x<right;++x)if(std::isdigit(static_cast<unsigned char>(name[x])))instance.push_back(name[x]);
+  return key==instance;
 }
 
 int MidiControllerManager::preferredVestaxVci300Input(const std::vector<MidiDeviceInfo>& devices) {
@@ -189,7 +211,9 @@ int MidiControllerManager::preferredVestaxVci300Input(const std::vector<MidiDevi
 bool MidiControllerManager::installVestaxVci300BasicIfEmpty(const std::string& deviceName) {
   if (!isVestaxVci300DeviceName(deviceName)) return false;
   std::lock_guard<std::mutex> lock(mu_);
-  if (!byKey_.empty()) return false;
+  const bool factory=profileName_=="Vestax VCI-300 - Basic" && profileVendor_=="Vestax" && profileModel_=="VCI-300";
+  if (!byKey_.empty() && !factory) return false;
+  const auto oldSize=byKey_.size();
   resetVestaxJogLocked();
   profileName_="Vestax VCI-300 - Basic";
   profileVendor_="Vestax";
@@ -199,10 +223,13 @@ bool MidiControllerManager::installVestaxVci300BasicIfEmpty(const std::string& d
   // Reference: https://github.com/mixxxdj/mixxx/wiki/Vestax-Vci-300
   auto add=[&](uint8_t status,uint8_t number,std::string target,MidiControlType type) {
     const auto key=makeMidiKey(status,number);
-    byKey_[key]={key,std::move(target),type,false,1.f,0,0};
+    // Migrate old factory profiles additively, never overwrite Learn.
+    if(!byKey_.contains(key) && ((status&0xf0)!=0x90 || !byKey_.contains(makeMidiKey(0x80,number))))
+      byKey_.emplace(key,MidiMappingEntry{key,std::move(target),type,false,1.f,0,0});
   };
   using T=MidiControlType;
   add(0xb0,0x18,"mixer.crossfader",T::Fader);
+  add(0xb0,0x19,"mixer.cueMix",T::Knob);
   for (int i=0;i<2;++i) {
     const std::string deck=i==0?"deckA.":"deckB.";
     const uint8_t volume=i==0?0x0c:0x12, eq=i==0?0x0f:0x15;
@@ -213,9 +240,19 @@ bool MidiControllerManager::installVestaxVci300BasicIfEmpty(const std::string& d
     add(0xb0,eq+2,deck+"eqLow",T::Knob);
     add(0x90,play,deck+"play",T::Button);
     add(0x90,sync,deck+"sync",T::Button);
-    for(int j=0;j<3;++j) add(0x90,pad+j,deck+"pad"+std::to_string(j+1),T::Pad);
+    add(0xb0,i==0?0x0e:0x14,deck+"trim",T::Knob);
+    add(0x90,i==0?0x24:0x37,deck+"vciTransportCue",T::Button);
+    add(0x90,i==0?0x26:0x39,deck+"vciKeyLock",T::Button);
+    add(0x90,i==0?0x36:0x49,deck+"vciPfl",T::Button);
+    add(0x90,i==0?0x33:0x46,deck+"vciLoop",T::Button);
+    add(0x90,i==0?0x27:0x3a,deck+"vciBendDown",T::Button);
+    add(0x90,i==0?0x28:0x3b,deck+"vciBendUp",T::Button);
+    for(int j=0;j<3;++j) {
+      add(0x90,pad+j,deck+"pad"+std::to_string(j+1),T::Pad);
+      add(0x90,(i==0?0x2e:0x41)+j,deck+"vciLoopOut"+std::to_string(j+1),T::Button);
+    }
   }
-  return true;
+  return byKey_.size()!=oldSize;
 }
 
 std::uint64_t MidiControllerManager::receivedInputPackets() const noexcept {
@@ -694,13 +731,14 @@ bool MidiControllerManager::decodeVestaxControlsLocked(uint8_t status,uint8_t da
         fader.pitchHighTime=time;
         return true;
       }
-      const int highValue=fader.pitchHigh;fader.pitchHigh=-1;
-      if(highValue<0 || data2>127 || (data2&31) || time<fader.pitchHighTime ||
-         time-fader.pitchHighTime>100)return true;
+      const int highValue=fader.pitchHigh;
+      if(highValue<0 || data2>127 || (data2&31) || time<fader.pitchHighTime)return true;
+      // An unchanged high byte need not be retransmitted. Keep it for fine
+      // steps until disconnect, reprofile, packet loss, or a new high byte.
       const int value=(highValue<<2)|(data2>>5);
       // The factory slider's midpoint is an exact neutral, with unequal
       // endpoint step counts (256 below, 255 above).
-      const float signedSpeed=float(256-value)/float(value<=256?256:255);
+      const float signedSpeed=float(value-256)/float(value<=256?256:255);
       event.target=d==0?"deckA.vciTempo":"deckB.vciTempo";
       event.type=MidiControlType::Fader;event.normalizedValue=.5f*(1.f+signedSpeed);
       return true;
@@ -769,7 +807,11 @@ bool MidiControllerManager::decodeVestaxControlsLocked(uint8_t status,uint8_t da
     event.relativeDelta=float(delta);
     // 1600 counts/revolution at 33 1/3 RPM = 8/9 counts/ms.
     // Bound both timer jitter and playback velocity; no discontinuous seek.
-    const auto dt=std::clamp<uint64_t>(time-previousTime,1,20);
+    const auto elapsed=time-previousTime;
+    // Two independently delivered USB pairs can share one WinMM millisecond.
+    // Reuse the previous measured interval rather than treating it as 1 ms.
+    if(elapsed>0)jog.lastInterval=std::clamp<uint64_t>(elapsed,1,20);
+    const auto dt=elapsed>0?jog.lastInterval:std::max<uint64_t>(2,jog.lastInterval);
     event.platterVelocity=std::clamp(float(delta)/(float(dt)*(8.f/9.f)),-4.f,4.f);
     return true;
   }
@@ -817,7 +859,7 @@ void MidiControllerManager::processIncomingMessage(uint8_t status, uint8_t data1
 #else
       const auto controlTime=timestampMs?timestampMs:msg.timestampMs;
 #endif
-      if(namedVciProfile && decodeVestaxControlsLocked(status,data1,data2,controlTime,ctrlEvent)) {
+      if(isVestaxVci300DeviceName(deviceName) && decodeVestaxControlsLocked(status,data1,data2,controlTime,ctrlEvent)) {
         if(!ctrlEvent.target.empty()) {
           ctrlEvent.deviceName=deviceName;ctrlCb=onControl_;emitCtrl=true;
         }
