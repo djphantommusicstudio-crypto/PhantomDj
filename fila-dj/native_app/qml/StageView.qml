@@ -34,31 +34,29 @@ Item {
     }
     readonly property bool anyActive: !!(decks[0] && (decks[0].playing || decks[0].waveProvisional || decks[0].bpmPending)) ||
                                       !!(decks[1] && (decks[1].playing || decks[1].waveProvisional || decks[1].bpmPending))
-    onVisibleChanged: {
-        if (visible && appForeground) refreshDecks()
+    property bool workspaceActive: visible
+    readonly property bool isActive: workspaceActive && visible && appForeground
+    onIsActiveChanged: {
+        if (isActive) refreshDecks()
         else stageRefreshThrottle.stop()
     }
-    onAppForegroundChanged: {
-        if (visible && appForeground) refreshDecks()
-        else stageRefreshThrottle.stop()
-    }
-    Component.onCompleted: Qt.callLater(function() { if (root && root.visible && root.appForeground) root.refreshDecks() })
+    Component.onCompleted: Qt.callLater(function() { if (root && root.isActive) root.refreshDecks() })
     Timer {
         id: stageRefreshThrottle
         interval: 60
         repeat: false
-        onTriggered: if (root.visible && root.appForeground) root.refreshDecks()
+        onTriggered: if (root.isActive) root.refreshDecks()
     }
     Timer {
         interval: root.anyActive ? 150 : 500
-        running: root.visible && root.appForeground
+        running: root.isActive
         repeat: true
         onTriggered: root.refreshDecks()
     }
     Connections {
         target: studio
-        function onLoaded(deck) { if (root.visible && root.appForeground) root.refreshDecks() }
-        function onChanged() { if (root.visible && root.appForeground && !stageRefreshThrottle.running) stageRefreshThrottle.start() }
+        function onLoaded(deck) { if (root.isActive) root.refreshDecks() }
+        function onChanged() { if (root.isActive && !stageRefreshThrottle.running) stageRefreshThrottle.start() }
     }
 
     ColumnLayout {

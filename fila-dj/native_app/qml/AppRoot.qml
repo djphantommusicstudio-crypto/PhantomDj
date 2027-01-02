@@ -1119,13 +1119,13 @@ ApplicationWindow {
             }
 
             // 1: Native Concert Mode Dashboard
-            ConcertMode { theme: phantomTheme }
+            ConcertMode { theme: phantomTheme; workspaceActive: appWindow.activeWorkspace === 1 }
 
             // 2: Simplified Stage View
-            StageView { theme: phantomTheme }
+            StageView { theme: phantomTheme; workspaceActive: appWindow.activeWorkspace === 2 }
 
             // 3: Soundcheck Workflow
-            Soundcheck { theme: phantomTheme }
+            Soundcheck { theme: phantomTheme; workspaceActive: appWindow.activeWorkspace === 3 }
 
             // 4: Native Quantum DSP Smart Engine Panel
             SmartPanel {
@@ -1134,7 +1134,7 @@ ApplicationWindow {
             }
 
             // 5: Real Measured Audio Diagnostics & Multitrack Recording
-            Diagnostics { theme: phantomTheme }
+            Diagnostics { theme: phantomTheme; workspaceActive: appWindow.activeWorkspace === 5 }
 
             // 6: Four-Deck Overview
             FourDeckView { theme: phantomTheme }

@@ -31,11 +31,13 @@ ScrollView {
     property var presetList: []
     property var builtInPluginList: []
     readonly property bool appForeground: Qt.application.state !== Qt.ApplicationSuspended && Qt.application.state !== Qt.ApplicationHidden
+    property bool workspaceActive: visible
+    readonly property bool isActive: workspaceActive && visible && appForeground
     Timer {
         id: hwRefreshThrottle
         interval: 400
         repeat: false
-        onTriggered: if (root.visible && root.appForeground) root.refreshHardware()
+        onTriggered: if (root.isActive) root.refreshHardware()
     }
     function refreshView() {
         root.liveInput = studio.micConnected()
@@ -47,27 +49,23 @@ ScrollView {
         if (m.input !== undefined) root.meters = m
         root.refreshHardware()
     }
-    Component.onCompleted: Qt.callLater(function() { if (root && root.visible && root.appForeground) root.refreshView() })
-    onVisibleChanged: {
-        if (visible && appForeground) refreshView()
-        else if (!visible) {
+    Component.onCompleted: Qt.callLater(function() { if (root && root.isActive) root.refreshView() })
+    onIsActiveChanged: {
+        if (isActive) refreshView()
+        else {
             hwRefreshThrottle.stop()
             if (confirmInput && confirmInput.visible) confirmInput.close()
             if (editor && editor.visible) editor.close()
         }
     }
-    onAppForegroundChanged: {
-        if (appForeground && visible) refreshView()
-        else hwRefreshThrottle.stop()
-    }
     onLiveInputChanged: {
-        if (visible && appForeground) {
+        if (isActive) {
             const m = studio.micMeters()
             if (m.input !== undefined) root.meters = m
         }
     }
     Timer {
-        interval: 80; running: root.visible && root.appForeground && root.liveInput; repeat: true
+        interval: 80; running: root.isActive && root.liveInput; repeat: true
         onTriggered: {
             let m = studio.micMeters()
             if (m.input !== undefined) root.meters = m
@@ -88,8 +86,8 @@ ScrollView {
 
     Connections {
         target: studio
-        function onConcertUpdated() { if (root.visible && root.appForeground) { root.liveInput=studio.micConnected(); root.rackModel = studio.micRackSlots(root.activeMic); root.sceneList = studio.concertScenes() } }
-        function onChanged() { if (root.visible && root.appForeground && !hwRefreshThrottle.running) hwRefreshThrottle.start() }
+        function onConcertUpdated() { if (root.isActive) { root.liveInput=studio.micConnected(); root.rackModel = studio.micRackSlots(root.activeMic); root.sceneList = studio.concertScenes() } }
+        function onChanged() { if (root.isActive && !hwRefreshThrottle.running) hwRefreshThrottle.start() }
     }
 
     GridLayout {
